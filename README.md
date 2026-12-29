@@ -72,7 +72,7 @@ A crate receives a `pub_fanout` finding when its public item count times its dow
 
 **Bazel (Bzlmod):**
 ```starlark
-bazel_dep(name = "carnage", version = "0.1.0")
+bazel_dep(name = "carnage", version = "0.2.0")
 git_override(module_name = "carnage", remote = "https://github.com/stefanpenner/carnage.git", commit = "5c65c71")
 # Build/test `@carnage//crates/carnage:carnage_header` natively on any exec platform (macOS arm64, Linux x86_64 RBE)
 ```
