@@ -22,6 +22,7 @@
 3. [`.rmeta` Early Cutoff](docs/techniques/rmeta-early-cutoff.md)
 4. [`pub` Pruning](docs/techniques/pub-symbol-pruning.md)
 5. [Velocity Ratchet](docs/techniques/velocity-ratchet.md)
+6. [Registry-Only CoW Seed](docs/techniques/cow-dep-seed.md)
 
 Read [why Rust does not do this by default and how `carnage` stays sound](docs/why-not-by-default.md).
 

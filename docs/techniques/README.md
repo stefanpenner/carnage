@@ -8,7 +8,7 @@ Each page explains one mechanism inside `carnage`. Each page also documents how 
 
 - **[Primer: How Rust Compiles, Links, and Relocates Code](how-rust-compiles-and-links.md)**: Defines `.rmeta`, `.rlib`, `SVH`, symbols, relocations, and body-edit cascades.
 
-## The 5 Core Techniques
+## The 6 Core Techniques
 
 Each technique removes one specific class of redundant compilation or linking work.
 
@@ -19,12 +19,16 @@ Each technique removes one specific class of redundant compilation or linking wo
 | 3 | **[`.rmeta` Header Stripping & `SVH` Early Cutoff](rmeta-early-cutoff.md)** | Cascading CI and Bazel RBE rebuilds when concrete function bodies change (with `0` `E0460` link errors) | `starlift` (`2.33M` LOC RBE): `521 → 6` remote compiles (**-98.8%**), `120.3 s → 28.7 s` (**4.2×**, `1,003 PR/hr`) |
 | 4 | **[Per-Consumer `pub` Pruning & `pub`-Fanout](pub-symbol-pruning.md)** | Rebuilding every downstream crate of a shared crate when an unused `pub` signature changes | `starlift-win32-core` (`1,389` `pub` items, `28` rdeps): **98.7%** of symbols prunable per downstream crate |
 | 5 | **[Velocity Ratchet & Monolith Splitting (`carnage ratchet`)](velocity-ratchet.md)** | Regression into monolithic crates, `.rmeta` leaks, panics, unsafe sprawl, and slow hot loops | `6.9–15.2 ms` warm `--check` (**23–41×**) · 4 packs (`fast`, `safe`, `live`, `verify`) + per-rule toggles |
+| 6 | **[Registry-Only CoW Seed](cow-dep-seed.md)** | Recompiling immutable external crates across fresh git worktrees, `git-mq` slots, and shadow targets (`0` hardlinks) | `git-mq` `17.5 s → 4.1 s` (**4.2×**, 85/88 skipped) · `bazel.rs` `30.4 s → 16.7 s` (**1.8×**, 427 MiB CoW saved) |
 
 ## How the Techniques Stack
 
-The five techniques run at different stages of the local and CI build pipeline.
+The six techniques run at different stages of the local and CI build pipeline.
 
 ```text
+Fresh worktree / shadow target
+  └─ Registry-Only CoW Seed ─► 1-syscall clonefile/FICLONE (10–45 ms, 0 hardlinks, 0 false greens)
+
 1-line edit
   ├─ Concrete body? ──► Local:  AST Isolation Gate ─► resident rustc check (12–60 ms)
   │                                                ─► Cranelift JIT + AtomicPtr test (48–69 ms)
