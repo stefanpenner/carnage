@@ -15,6 +15,10 @@ pub struct FileFingerprint {
     /// Map from qualified `#[test]` function name -> BLAKE3 hash of its body tokens.
     #[serde(default)]
     pub test_bodies: BTreeMap<String, String>,
+    /// BLAKE3 hash of all external-file references (`use` items, `#[path]`/`#[cfg_attr]` attrs,
+    /// and macro invocations in any position) so unchanged external refs skip workspace re-parses.
+    #[serde(default)]
+    pub external_refs_hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,6 +380,38 @@ fn hash_block(block: &Block) -> String {
     hash_bytes(s.as_bytes())
 }
 
+struct ExternalRefHasher {
+    hasher: blake3::Hasher,
+}
+
+impl<'ast> Visit<'ast> for ExternalRefHasher {
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        self.hasher.update(b"USE:");
+        self.hasher
+            .update(node.to_token_stream().to_string().as_bytes());
+        self.hasher.update(b"\n");
+        syn::visit::visit_item_use(self, node);
+    }
+
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        if attr.path().is_ident("path") || attr.path().is_ident("cfg_attr") {
+            self.hasher.update(b"ATTR:");
+            self.hasher
+                .update(attr.to_token_stream().to_string().as_bytes());
+            self.hasher.update(b"\n");
+        }
+        syn::visit::visit_attribute(self, attr);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.hasher.update(b"MAC:");
+        self.hasher
+            .update(mac.to_token_stream().to_string().as_bytes());
+        self.hasher.update(b"\n");
+        syn::visit::visit_macro(self, mac);
+    }
+}
+
 /// Computes a deterministic `FileFingerprint` for Rust source code.
 /// Fails closed (returns `Err`) if the file does not parse as valid Rust.
 pub fn fingerprint_source(source: &str) -> Result<FileFingerprint, String> {
@@ -403,11 +439,17 @@ pub fn fingerprint_source(source: &str) -> Result<FileFingerprint, String> {
         &mut test_bodies,
     );
 
+    let mut ext_hasher = ExternalRefHasher {
+        hasher: blake3::Hasher::new(),
+    };
+    ext_hasher.visit_file(&file);
+
     Ok(FileFingerprint {
         interface_hash: iface_hasher.finalize().to_hex().to_string(),
         private_bodies,
         private_sigs,
         test_bodies,
+        external_refs_hash: ext_hasher.hasher.finalize().to_hex().to_string(),
     })
 }
 

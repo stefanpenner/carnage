@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::build_inputs::diff_build_inputs;
 use crate::callgraph::{
     CallGraph, SymbolIndex, TestId, TestTarget, collect_unresolved_test_macro_crates,
-    file_mod_prefix, impacted_crates_for_symbol_diff,
+    file_mod_prefix, has_opaque_symbol_change, impacted_crates_for_symbol_diff,
 };
 use crate::check::{
-    CheckReport, run_cargo_check_with_capture, run_cargo_check_with_capture_with_color,
+    CheckReport, run_cargo_check_with_capture, run_cargo_check_with_capture_opts,
     run_direct_rustc_check_with_color,
 };
 use crate::cranelift_cache::CraneliftCache;
@@ -30,11 +30,15 @@ pub enum DaemonRequest {
     Check {
         #[serde(default)]
         color: bool,
+        #[serde(default)]
+        client_env: Option<BTreeMap<String, String>>,
     },
     CheckScoped {
         package: String,
         #[serde(default)]
         color: bool,
+        #[serde(default)]
+        client_env: Option<BTreeMap<String, String>>,
     },
     Test {
         #[serde(default)]
@@ -43,6 +47,8 @@ pub enum DaemonRequest {
         stream: bool,
         #[serde(default)]
         color: bool,
+        #[serde(default)]
+        client_env: Option<BTreeMap<String, String>>,
     },
     TestScoped {
         package: String,
@@ -52,6 +58,8 @@ pub enum DaemonRequest {
         stream: bool,
         #[serde(default)]
         color: bool,
+        #[serde(default)]
+        client_env: Option<BTreeMap<String, String>>,
     },
     Status,
     Shutdown,
@@ -271,6 +279,7 @@ pub fn format_fast_path_test_output(report: &TestReport, color: bool) -> Option<
 struct StreamOptions<'a> {
     sink: Option<&'a Mutex<UnixStream>>,
     color: bool,
+    client_env: Option<&'a BTreeMap<String, String>>,
 }
 
 fn write_stream_chunk(sink: &Mutex<UnixStream>, is_stderr: bool, data: &str) {
@@ -397,6 +406,15 @@ struct ScanChanges {
     /// (crate_name, target, libtest_path, callgraph_qualified)
     changed_tests: Vec<(String, TestTarget, String, String)>,
     fallback: Option<String>,
+    /// Crates whose `.rs` files triggered a pure interface-gate fallback.
+    fallback_crates: Vec<String>,
+    /// Parsed fingerprints for `.rs` files that triggered an interface-gate fallback.
+    fallback_fps: Vec<(PathBuf, String, crate::gate::FileFingerprint)>,
+    /// True only when EVERY dirty path in scope was a clean `.rs` file (no build-input/env
+    /// change, no missing/included/`#[path]`/non-`.rs`/parse-error file, no build-dep edit).
+    symbol_cutoff_eligible: bool,
+    /// True if any edited `.rs` file changed its `external_refs_hash` (requiring `collect_extras`).
+    external_refs_changed: bool,
 }
 
 /// Compute the exact `libtest` filter path for a `#[test]` inside `path` of `cinfo`.
@@ -781,13 +799,17 @@ struct ResidentWorker {
     clif: CraneliftCache,
     hot_runner: Option<HotRunner>,
     hot_runner_error: Option<String>,
-    hot_runner_rx: Option<std::sync::mpsc::Receiver<Result<HotRunner, String>>>,
+    hot_runner_rx: Option<std::sync::mpsc::Receiver<(u64, Result<HotRunner, String>)>>,
     hot_runner_thread: Option<std::thread::JoinHandle<()>>,
+    hot_runner_gen: u64,
+    hot_runner_dirty: bool,
     driver: Option<DriverClient>,
     driver_issue: Option<String>,
     driver_bin_stamp: Option<(PathBuf, FileStamp)>,
     driver_warning_cache: Option<String>,
     edits_handled: u64,
+    extras_rebuilds: u64,
+    capture_enabled: bool,
     /// Fail-closed per-scope test baseline and failure tracker.
     test_session: TestSession,
 }
@@ -812,7 +834,11 @@ impl ResidentWorker {
             crate::workspace::snapshot_cargo_configs(&root, &state.crates);
         let callgraph = CallGraph::default();
         let unresolved_test_macro_crates = BTreeSet::new();
-        let symbols = SymbolIndex::build(&state);
+        let symbols = if state.crates.len() > 1 {
+            SymbolIndex::build(&state)
+        } else {
+            SymbolIndex::default()
+        };
         let clif = CraneliftCache::new()?;
         let (driver, driver_issue) = match DriverClient::spawn(&root, &scratch_dir) {
             Ok(driver) => (driver, None),
@@ -840,11 +866,15 @@ impl ResidentWorker {
             hot_runner_error: None,
             hot_runner_rx: None,
             hot_runner_thread: None,
+            hot_runner_gen: 0,
+            hot_runner_dirty: true,
             driver,
             driver_issue,
             driver_bin_stamp: None,
             driver_warning_cache: None,
             edits_handled: 0,
+            extras_rebuilds: 0,
+            capture_enabled: true,
             test_session: TestSession::default(),
         };
         worker.refresh_driver_health_cache();
@@ -880,7 +910,7 @@ impl ResidentWorker {
     }
 
     fn verified_driver_health(&self) -> DaemonDriverHealth {
-        if self.build_input_change().is_some() {
+        if self.build_input_change(None).is_some() {
             return DaemonDriverHealth::Unknown;
         }
         let current_stamp = crate::driver_client::locate_driver_binary()
@@ -929,85 +959,118 @@ impl ResidentWorker {
     /// Invalidate any loaded or in-flight `HotRunner` harness so stale compiled test or
     /// production bodies can never execute on a subsequent hot-patch run.
     fn invalidate_hot_runner(&mut self) {
+        self.hot_runner_gen = self.hot_runner_gen.wrapping_add(1);
         self.hot_runner = None;
         self.hot_runner_error = None;
         self.hot_runner_rx = None;
+        self.hot_runner_dirty = true;
     }
 
-    /// Spawn a background thread to compile & load `HotRunner` without blocking daemon startup.
+    /// Spawn a background thread to compile & load `HotRunner` lazily for `handle_test`
+    /// without ever blocking the request path on an in-flight build.
     fn start_hot_runner_build(&mut self) {
-        if let Some(handle) = self.hot_runner_thread.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.hot_runner_thread.as_ref() {
+            if !handle.is_finished() {
+                return;
+            }
+            if let Some(finished) = self.hot_runner_thread.take() {
+                let _ = finished.join();
+            }
         }
+        let build_gen = self.hot_runner_gen;
         let state_clone = self.state.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.hot_runner_rx = Some(rx);
+        self.hot_runner_dirty = false;
         self.hot_runner_thread = Some(std::thread::spawn(move || {
             let res = HotRunner::build_and_load(&state_clone);
-            let _ = tx.send(res);
+            let _ = tx.send((build_gen, res));
         }));
+    }
+
+    /// Start background `HotRunner` compilation only when `handle_test` actually needs it.
+    fn ensure_hot_runner_warming(&mut self) {
+        self.poll_hot_runner();
+        if self.hot_runner.is_none()
+            && self.hot_runner_error.is_none()
+            && self.hot_runner_rx.is_none()
+            && self.hot_runner_dirty
+        {
+            self.start_hot_runner_build();
+        }
+    }
+
+    fn apply_hot_runner_result(&mut self, build_gen: u64, res: Result<HotRunner, String>) {
+        if let Some(handle) = self.hot_runner_thread.take() {
+            let _ = handle.join();
+        }
+        if build_gen != self.hot_runner_gen || self.build_input_change(None).is_some() {
+            return;
+        }
+        match res {
+            Ok(hr) => {
+                eprintln!(
+                    "carnage daemon: hot_runner ready (patchable={}, tests={})",
+                    hr.patchable_fns.len(),
+                    hr.registered_tests.len()
+                );
+                self.hot_runner = Some(hr);
+                self.hot_runner_error = None;
+            }
+            Err(e) => {
+                eprintln!("carnage daemon: hot_runner disabled: {e}");
+                self.hot_runner = None;
+                self.hot_runner_error = Some(e);
+            }
+        }
+    }
+
+    fn handle_hot_runner_disconnect(&mut self) {
+        if let Some(handle) = self.hot_runner_thread.take() {
+            let _ = handle.join();
+        }
+        self.hot_runner = None;
+        self.hot_runner_error = Some("hot_runner builder thread terminated unexpectedly".into());
     }
 
     /// Non-blocking poll for background `HotRunner` build completion.
     fn poll_hot_runner(&mut self) {
-        if let Some(rx) = &self.hot_runner_rx {
-            match rx.try_recv() {
-                Ok(Ok(hr)) => {
-                    eprintln!(
-                        "carnage daemon: hot_runner ready (patchable={}, tests={})",
-                        hr.patchable_fns.len(),
-                        hr.registered_tests.len()
-                    );
-                    self.hot_runner = Some(hr);
-                    self.hot_runner_error = None;
-                    self.hot_runner_rx = None;
-                    if let Some(handle) = self.hot_runner_thread.take() {
-                        let _ = handle.join();
-                    }
-                }
-                Ok(Err(e)) => {
-                    eprintln!("carnage daemon: hot_runner disabled: {e}");
-                    self.hot_runner = None;
-                    self.hot_runner_error = Some(e);
-                    self.hot_runner_rx = None;
-                    if let Some(handle) = self.hot_runner_thread.take() {
-                        let _ = handle.join();
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.hot_runner_rx = None;
-                    if let Some(handle) = self.hot_runner_thread.take() {
-                        let _ = handle.join();
-                    }
-                }
+        let Some(rx) = self.hot_runner_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((build_gen, res)) => self.apply_hot_runner_result(build_gen, res),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.hot_runner_rx = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.handle_hot_runner_disconnect();
             }
         }
     }
 
-    /// Wait for an in-flight background `HotRunner` build to finish (used once after
-    /// verifying the initial test baseline so the very next edit hits the 48 ms fast path).
+    /// Optionally wait for an in-flight background `HotRunner` build after verifying a baseline.
+    /// Defaults to 0s (non-blocking) so large workspaces never stall after `cargo test`;
+    /// callers can opt into bounded synchronous waiting via `CARNAGE_HOT_RUNNER_WAIT_SECS`.
     fn wait_hot_runner(&mut self) {
-        if let Some(rx) = self.hot_runner_rx.take() {
-            match rx.recv() {
-                Ok(Ok(hr)) => {
-                    eprintln!(
-                        "carnage daemon: hot_runner ready (patchable={}, tests={})",
-                        hr.patchable_fns.len(),
-                        hr.registered_tests.len()
-                    );
-                    self.hot_runner = Some(hr);
-                    self.hot_runner_error = None;
-                }
-                Ok(Err(e)) => {
-                    eprintln!("carnage daemon: hot_runner disabled: {e}");
-                    self.hot_runner = None;
-                    self.hot_runner_error = Some(e);
-                }
-                Err(_) => {}
+        let timeout_secs: u64 = std::env::var("CARNAGE_HOT_RUNNER_WAIT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if timeout_secs == 0 {
+            self.poll_hot_runner();
+            return;
+        }
+        let Some(rx) = self.hot_runner_rx.take() else {
+            return;
+        };
+        match rx.recv_timeout(std::time::Duration::from_secs(timeout_secs)) {
+            Ok((build_gen, res)) => self.apply_hot_runner_result(build_gen, res),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.hot_runner_rx = Some(rx);
             }
-            if let Some(handle) = self.hot_runner_thread.take() {
-                let _ = handle.join();
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.handle_hot_runner_disconnect();
             }
         }
     }
@@ -1023,19 +1086,23 @@ impl ResidentWorker {
         affected
     }
 
-    /// Transitive dependency closure of `scope` (`{pkg} ∪ transitive_deps(pkg)`),
-    /// or `None` for workspace scope (or an unknown package).
-    fn scope_closure(&self, scope: &TestScope) -> Option<BTreeSet<String>> {
-        let pkg = scope.package.as_ref()?;
+    fn package_closure(&self, pkg: &str) -> Option<BTreeSet<String>> {
         if !self.state.crates.contains_key(pkg) {
             return None;
         }
         let mut closure = BTreeSet::new();
-        closure.insert(pkg.clone());
+        closure.insert(pkg.to_string());
         for dep in self.state.transitive_deps(pkg) {
             closure.insert(dep);
         }
         Some(closure)
+    }
+
+    /// Transitive dependency closure of `scope` (`{pkg} ∪ transitive_deps(pkg)`),
+    /// or `None` for workspace scope (or an unknown package).
+    fn scope_closure(&self, scope: &TestScope) -> Option<BTreeSet<String>> {
+        let pkg = scope.package.as_ref()?;
+        self.package_closure(pkg)
     }
 
     /// True if any crate inside `scope` (or any workspace crate for workspace scope) belongs
@@ -1055,33 +1122,137 @@ impl ResidentWorker {
             != self.cargo_config_hashes
     }
 
-    fn build_input_change(&self) -> Option<String> {
+    fn build_input_change(
+        &self,
+        client_env: Option<&BTreeMap<String, String>>,
+    ) -> Option<String> {
         if self.cargo_config_changed() {
             return Some("Cargo config (.cargo/config.toml) changed".into());
         }
-        let curr = self.state.current_build_inputs();
+        let mut curr = self.state.current_build_inputs();
+        if let Some(env_map) = client_env {
+            curr.env = crate::build_inputs::filter_build_env(
+                env_map.iter().map(|(k, v)| (k.clone(), v.clone())),
+            );
+            for var in self.state.build_inputs.watched_env.keys() {
+                curr.watched_env
+                    .insert(var.clone(), env_map.get(var).cloned());
+            }
+        }
         diff_build_inputs(&self.state.build_inputs, &curr)
     }
 
-    /// Refresh workspace extras synchronously after absorbing body-only or test-only edits
-    /// so newly added includes or `#[path]` files are never missed, and mark call-graph and
-    /// test-macro analysis dirty so the next `handle_test` rebuilds them lazily before any read.
-    fn refresh_analysis_after_edit(&mut self) {
-        let extras = self.state.collect_extras();
-        for p in extras.file_to_crates.keys() {
-            if !self.stamps.contains_key(p)
-                && let Some(st) = read_stamp(p)
+    fn closure_has_external_rdeps(&self, closure: &BTreeSet<String>) -> bool {
+        closure.iter().any(|c| {
+            self.state
+                .transitive_rdeps(c)
+                .iter()
+                .any(|r| !closure.contains(r))
+        })
+    }
+
+    /// True if any tracked generator input (`included_files` or non-`.rs` file) in `scope_crates`
+    /// is missing or has drifted from `self.stamps`.
+    fn generator_inputs_drifted(&self, scope_crates: Option<&BTreeSet<String>>) -> bool {
+        for (path, owners) in &self.file_to_crates {
+            if let Some(allowed) = scope_crates
+                && !owners.iter().any(|c| allowed.contains(c))
             {
-                self.stamps.insert(p.clone(), st);
+                continue;
+            }
+            let is_gen = path.extension().and_then(|s| s.to_str()) != Some("rs")
+                || self.included_files.contains(path);
+            if !is_gen {
+                continue;
+            }
+            match read_stamp(path) {
+                Some(st) if self.stamps.get(path) == Some(&st) => {}
+                _ => return true,
             }
         }
-        self.file_to_crates = extras.file_to_crates;
-        self.included_files = extras.included_files;
-        self.path_attr_files = extras.path_attr_files;
-        self.dynamic_include_crates = extras.dynamic_include_crates;
-        self.unresolved_path_crates = extras.unresolved_path_crates;
-        self.ambiguous_test_target_crates = extras.ambiguous_test_target_crates;
+        false
+    }
+
+    /// Refresh workspace extras after absorbing body-only or test-only edits.
+    /// When `external_refs_changed` is false (all edited files kept identical `external_refs_hash`),
+    /// skip re-parsing unchanged workspace files completely (0 files parsed) and mark test
+    /// analysis dirty for lazy rebuild on the next `handle_test`.
+    fn refresh_analysis_after_edit(&mut self, external_refs_changed: bool) {
+        if external_refs_changed {
+            let extras = self.state.collect_extras();
+            self.extras_rebuilds += 1;
+            for p in extras.file_to_crates.keys() {
+                if !self.stamps.contains_key(p)
+                    && let Some(st) = read_stamp(p)
+                {
+                    self.stamps.insert(p.clone(), st);
+                }
+            }
+            self.file_to_crates = extras.file_to_crates;
+            self.included_files = extras.included_files;
+            self.path_attr_files = extras.path_attr_files;
+            self.dynamic_include_crates = extras.dynamic_include_crates;
+            self.unresolved_path_crates = extras.unresolved_path_crates;
+            self.ambiguous_test_target_crates = extras.ambiguous_test_target_crates;
+        }
         self.test_analysis_dirty = true;
+    }
+
+    /// Refresh stamps and fingerprints ONLY for files owned exclusively by crates in `scope_closure`
+    /// so a package-scoped fallback never absorbs unverified dirty edits in unrelated crates.
+    fn refresh_scoped_after_fallback(
+        &mut self,
+        scope_closure: &BTreeSet<String>,
+    ) -> Result<Vec<String>, String> {
+        let mut changed_crates = Vec::new();
+        let mut external_refs_changed = false;
+        let scoped_paths: Vec<(PathBuf, BTreeSet<String>)> = self
+            .file_to_crates
+            .iter()
+            .filter(|(_, owners)| {
+                !owners.is_empty() && owners.iter().all(|c| scope_closure.contains(c))
+            })
+            .map(|(p, o)| (p.clone(), o.clone()))
+            .collect();
+        for (path, owners) in scoped_paths {
+            let Some(new_stamp) = read_stamp(&path) else {
+                continue;
+            };
+            if self.stamps.get(&path) == Some(&new_stamp) {
+                continue;
+            }
+            if path.extension().and_then(|s| s.to_str()) == Some("rs")
+                && let Ok(src) = fs::read_to_string(&path)
+                && let Ok(fp) = fingerprint_source(&src)
+            {
+                if self
+                    .state
+                    .fingerprints
+                    .get(&path)
+                    .is_none_or(|prev| {
+                        prev.external_refs_hash.is_empty()
+                            || prev.external_refs_hash != fp.external_refs_hash
+                    })
+                {
+                    external_refs_changed = true;
+                }
+                self.state.fingerprints.insert(path.clone(), fp);
+            }
+            self.stamps.insert(path, new_stamp);
+            for c in owners {
+                if !changed_crates.contains(&c) {
+                    changed_crates.push(c);
+                }
+            }
+        }
+        if !changed_crates.is_empty() {
+            self.refresh_analysis_after_edit(external_refs_changed);
+            if self.state.crates.len() > 1 {
+                self.symbols = SymbolIndex::build(&self.state);
+            }
+            self.invalidate_hot_runner();
+        }
+        Ok(changed_crates)
     }
 
     fn ensure_test_analysis_fresh(&mut self) {
@@ -1099,14 +1270,17 @@ impl ResidentWorker {
     /// the files whose `(mtime, len)` actually changed, skipping `cargo metadata`
     /// and re-parsing all unchanged workspace files. Falls back to `refresh_full()`
     /// if any manifest changed, any file disappeared, or any parse fails.
-    fn refresh_after_fallback(&mut self) -> Result<Vec<String>, String> {
-        if self.build_input_change().is_some() {
-            return self.refresh_full();
+    fn refresh_after_fallback(
+        &mut self,
+        client_env: Option<&BTreeMap<String, String>>,
+    ) -> Result<Vec<String>, String> {
+        if self.build_input_change(client_env).is_some() {
+            return self.refresh_full(client_env);
         }
         let mut changed_files: Vec<(PathBuf, BTreeSet<String>)> = Vec::new();
         for (path, owners) in &self.file_to_crates {
             let Some(new_stamp) = read_stamp(path) else {
-                return self.refresh_full();
+                return self.refresh_full(client_env);
             };
             if self.stamps.get(path) != Some(&new_stamp) {
                 changed_files.push((path.clone(), owners.clone()));
@@ -1123,19 +1297,26 @@ impl ResidentWorker {
                     || self.path_attr_files.contains(p)
             })
         {
-            return self.refresh_full();
+            return self.refresh_full(client_env);
         }
         let mut changed_crates: Vec<String> = Vec::new();
+        let mut external_refs_changed = false;
         for (path, owners) in &changed_files {
             let Ok(src) = fs::read_to_string(path) else {
-                return self.refresh_full();
+                return self.refresh_full(client_env);
             };
             let Ok(fp) = fingerprint_source(&src) else {
-                return self.refresh_full();
+                return self.refresh_full(client_env);
             };
             let Some(stamp) = read_stamp(path) else {
-                return self.refresh_full();
+                return self.refresh_full(client_env);
             };
+            if self.state.fingerprints.get(path).is_none_or(|prev| {
+                prev.external_refs_hash.is_empty()
+                    || prev.external_refs_hash != fp.external_refs_hash
+            }) {
+                external_refs_changed = true;
+            }
             self.state.fingerprints.insert(path.clone(), fp);
             self.stamps.insert(path.clone(), stamp);
             for crate_name in owners {
@@ -1144,24 +1325,35 @@ impl ResidentWorker {
                 }
             }
         }
-        // Rebuild extras/symbols synchronously; callgraph/test-macro refresh stays lazy until `handle_test`.
-        let extras = self.state.collect_extras();
-        self.file_to_crates = extras.file_to_crates;
-        self.included_files = extras.included_files;
-        self.path_attr_files = extras.path_attr_files;
-        self.dynamic_include_crates = extras.dynamic_include_crates;
-        self.unresolved_path_crates = extras.unresolved_path_crates;
-        self.ambiguous_test_target_crates = extras.ambiguous_test_target_crates;
-        self.test_analysis_dirty = true;
-        self.symbols = SymbolIndex::build(&self.state);
+        // Rebuild extras only when external refs changed; callgraph/test-macro refresh stays lazy.
+        self.refresh_analysis_after_edit(external_refs_changed);
+        if self.state.crates.len() > 1 {
+            self.symbols = SymbolIndex::build(&self.state);
+        }
         self.invalidate_hot_runner();
-        self.start_hot_runner_build();
         Ok(changed_crates)
     }
 
-    fn refresh_full(&mut self) -> Result<Vec<String>, String> {
-        let state = WorkspaceState::discover(&self.root)?;
+    fn refresh_full(
+        &mut self,
+        client_env: Option<&BTreeMap<String, String>>,
+    ) -> Result<Vec<String>, String> {
+        let mut state = WorkspaceState::discover(&self.root)?;
+        if let Some(env_map) = client_env {
+            state.build_inputs.env = crate::build_inputs::filter_build_env(
+                env_map.iter().map(|(k, v)| (k.clone(), v.clone())),
+            );
+            let watched_keys: Vec<String> =
+                state.build_inputs.watched_env.keys().cloned().collect();
+            for var in watched_keys {
+                state
+                    .build_inputs
+                    .watched_env
+                    .insert(var.clone(), env_map.get(&var).cloned());
+            }
+        }
         let extras = state.collect_extras();
+        self.extras_rebuilds += 1;
         let changed_crates = diff_changed_crates(
             &self.state,
             &self.file_to_crates,
@@ -1179,36 +1371,49 @@ impl ResidentWorker {
         self.unresolved_path_crates = extras.unresolved_path_crates;
         self.ambiguous_test_target_crates = extras.ambiguous_test_target_crates;
         self.test_analysis_dirty = true;
-        self.symbols = SymbolIndex::build(&state);
+        self.symbols = if state.crates.len() > 1 {
+            SymbolIndex::build(&state)
+        } else {
+            SymbolIndex::default()
+        };
         self.invalidate_hot_runner();
         self.state = state;
         self.refresh_driver_health_cache();
-        self.start_hot_runner_build();
         Ok(changed_crates)
     }
 
     /// Scan ONLY files whose mtime/len changed since last check, then run T1 gate.
     /// When `scope_crates` is `Some`, only files belonging to crates in that closure are scanned
     /// so unrelated crates keep their unabsorbed disk edits intact.
+    /// Never returns early on an interface-gate fallback before verifying all remaining files in scope.
     fn scan_changes_for(
         &self,
         scope_crates: Option<&BTreeSet<String>>,
+        client_env: Option<&BTreeMap<String, String>>,
     ) -> Result<ScanChanges, String> {
-        if let Some(reason) = self.build_input_change() {
-            return Ok(ScanChanges {
-                updated_fps: Vec::new(),
-                edited_crates: Vec::new(),
-                changed_fn_details: Vec::new(),
-                changed_tests: Vec::new(),
-                fallback: Some(reason),
-            });
+        let ineligible_fallback = |reason: String| ScanChanges {
+            updated_fps: Vec::new(),
+            edited_crates: Vec::new(),
+            changed_fn_details: Vec::new(),
+            changed_tests: Vec::new(),
+            fallback: Some(reason),
+            fallback_crates: Vec::new(),
+            fallback_fps: Vec::new(),
+            symbol_cutoff_eligible: false,
+            external_refs_changed: true,
+        };
+        if let Some(reason) = self.build_input_change(client_env) {
+            return Ok(ineligible_fallback(reason));
         }
         let mut updated_fps = Vec::new();
         let mut edited_crates = Vec::new();
-        // (qual_fn_name, file_path, new_body_hash)
         let mut changed_fn_details = Vec::new();
-        // (crate_name, target, libtest_path, callgraph_qualified)
         let mut changed_tests = Vec::new();
+        let mut first_fallback: Option<String> = None;
+        let mut fallback_crates = Vec::new();
+        let mut fallback_fps = Vec::new();
+        let mut symbol_cutoff_eligible = true;
+        let mut external_refs_changed = false;
 
         for (path, owners) in &self.file_to_crates {
             if let Some(allowed) = scope_crates
@@ -1217,45 +1422,30 @@ impl ResidentWorker {
                 continue;
             }
             let Some(new_stamp) = read_stamp(path) else {
-                return Ok(ScanChanges {
-                    updated_fps: Vec::new(),
-                    edited_crates: Vec::new(),
-                    changed_fn_details: Vec::new(),
-                    changed_tests: Vec::new(),
-                    fallback: Some(format!("file missing: {}", path.display())),
-                });
+                return Ok(ineligible_fallback(format!("file missing: {}", path.display())));
             };
             if self.stamps.get(path) == Some(&new_stamp) {
                 continue;
             }
             if owners.len() > 1 {
-                return Ok(ScanChanges {
-                    updated_fps: Vec::new(),
-                    edited_crates: Vec::new(),
-                    changed_fn_details: Vec::new(),
-                    changed_tests: Vec::new(),
-                    fallback: Some(format!("shared included file changed: {}", path.display())),
-                });
+                return Ok(ineligible_fallback(format!(
+                    "shared included file changed: {}",
+                    path.display()
+                )));
             }
             if path.extension().and_then(|s| s.to_str()) != Some("rs")
                 || self.included_files.contains(path)
             {
-                return Ok(ScanChanges {
-                    updated_fps: Vec::new(),
-                    edited_crates: Vec::new(),
-                    changed_fn_details: Vec::new(),
-                    changed_tests: Vec::new(),
-                    fallback: Some(format!("included file changed: {}", path.display())),
-                });
+                return Ok(ineligible_fallback(format!(
+                    "included file changed: {}",
+                    path.display()
+                )));
             }
             if self.path_attr_files.contains(path) {
-                return Ok(ScanChanges {
-                    updated_fps: Vec::new(),
-                    edited_crates: Vec::new(),
-                    changed_fn_details: Vec::new(),
-                    changed_tests: Vec::new(),
-                    fallback: Some(format!("#[path] module file changed: {}", path.display())),
-                });
+                return Ok(ineligible_fallback(format!(
+                    "#[path] module file changed: {}",
+                    path.display()
+                )));
             }
             let Some(crate_name) = owners.iter().next() else {
                 continue;
@@ -1264,29 +1454,30 @@ impl ResidentWorker {
             let curr_fp = match fingerprint_source(&src) {
                 Ok(fp) => fp,
                 Err(e) => {
-                    return Ok(ScanChanges {
-                        updated_fps: Vec::new(),
-                        edited_crates: Vec::new(),
-                        changed_fn_details: Vec::new(),
-                        changed_tests: Vec::new(),
-                        fallback: Some(format!("parse error in {}: {e}", path.display())),
-                    });
+                    return Ok(ineligible_fallback(format!(
+                        "parse error in {}: {e}",
+                        path.display()
+                    )));
                 }
             };
             let Some(prev_fp) = self.state.fingerprints.get(path) else {
-                return Ok(ScanChanges {
-                    updated_fps: Vec::new(),
-                    edited_crates: Vec::new(),
-                    changed_fn_details: Vec::new(),
-                    changed_tests: Vec::new(),
-                    fallback: Some("missing fingerprint".into()),
-                });
+                return Ok(ineligible_fallback("missing fingerprint".into()));
             };
+            if prev_fp.external_refs_hash.is_empty()
+                || prev_fp.external_refs_hash != curr_fp.external_refs_hash
+            {
+                external_refs_changed = true;
+            }
             match evaluate_gate(prev_fp, &curr_fp) {
                 GateDecision::NoChange => {
                     updated_fps.push((path.clone(), crate_name.clone(), curr_fp));
                 }
                 GateDecision::BodyOnly { changed_fns } => {
+                    if self.state.has_build_rdeps(crate_name) {
+                        return Ok(ineligible_fallback(format!(
+                            "build-dependency crate `{crate_name}` edited"
+                        )));
+                    }
                     if !edited_crates.contains(crate_name) {
                         edited_crates.push(crate_name.clone());
                     }
@@ -1313,16 +1504,10 @@ impl ResidentWorker {
                     {
                         let Some((target, mod_prefix)) = c.integration_test_target_and_prefix(path)
                         else {
-                            return Ok(ScanChanges {
-                                updated_fps: Vec::new(),
-                                edited_crates: Vec::new(),
-                                changed_fn_details: Vec::new(),
-                                changed_tests: Vec::new(),
-                                fallback: Some(format!(
-                                    "test edit in integration helper module: {}",
-                                    path.display()
-                                )),
-                            });
+                            return Ok(ineligible_fallback(format!(
+                                "test edit in integration helper module: {}",
+                                path.display()
+                            )));
                         };
                         let test_target = TestTarget::Integration(target);
                         for t in tests {
@@ -1375,13 +1560,22 @@ impl ResidentWorker {
                     updated_fps.push((path.clone(), crate_name.clone(), curr_fp));
                 }
                 GateDecision::Fallback { reason } => {
-                    return Ok(ScanChanges {
-                        updated_fps: Vec::new(),
-                        edited_crates: Vec::new(),
-                        changed_fn_details: Vec::new(),
-                        changed_tests: Vec::new(),
-                        fallback: Some(reason),
-                    });
+                    if self.state.has_build_rdeps(crate_name)
+                        || self
+                            .state
+                            .crates
+                            .get(crate_name)
+                            .is_some_and(|c| c.is_integration_test_file(path))
+                    {
+                        symbol_cutoff_eligible = false;
+                    }
+                    if first_fallback.is_none() {
+                        first_fallback = Some(reason);
+                    }
+                    if !fallback_crates.contains(crate_name) {
+                        fallback_crates.push(crate_name.clone());
+                    }
+                    fallback_fps.push((path.clone(), crate_name.clone(), curr_fp));
                 }
             }
         }
@@ -1390,26 +1584,76 @@ impl ResidentWorker {
             edited_crates,
             changed_fn_details,
             changed_tests,
-            fallback: None,
+            fallback: first_fallback,
+            fallback_crates,
+            fallback_fps,
+            symbol_cutoff_eligible,
+            external_refs_changed,
         })
     }
 
-    fn handle_check(&mut self, color: bool) -> Result<CheckReport, String> {
+    fn handle_check(
+        &mut self,
+        package: Option<&str>,
+        color: bool,
+        client_env: Option<&BTreeMap<String, String>>,
+    ) -> Result<CheckReport, String> {
         let total_t0 = Instant::now();
         let gate_t0 = Instant::now();
+        let scope_closure = match package {
+            Some(pkg) => match self.package_closure(pkg) {
+                Some(c) => Some(c),
+                None => {
+                    let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
+                    let rustc_t0 = Instant::now();
+                    let (ok, stderr) =
+                        run_cargo_check_with_capture_opts(&self.root, Some(pkg), color, client_env)?;
+                    let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
+                    return Ok(CheckReport {
+                        mode: "fallback-full".into(),
+                        elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+                        gate_ms,
+                        rustc_ms,
+                        edited_crates: Vec::new(),
+                        skipped_rdeps: Vec::new(),
+                        changed_fns: Vec::new(),
+                        fallback_reason: Some(format!("unknown package: {pkg}")),
+                        ok,
+                        stderr,
+                    });
+                }
+            },
+            None => None,
+        };
         let ScanChanges {
             updated_fps,
             edited_crates,
             changed_fn_details,
             changed_tests,
             fallback,
-        } = self.scan_changes_for(None)?;
+            fallback_crates,
+            fallback_fps,
+            symbol_cutoff_eligible,
+            external_refs_changed,
+        } = self.scan_changes_for(scope_closure.as_ref(), client_env)?;
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
         let is_test_only = !changed_tests.is_empty() && changed_fn_details.is_empty();
+        let has_dynamic_in_scope = match &scope_closure {
+            Some(closure) => closure
+                .iter()
+                .any(|c| self.dynamic_include_crates.contains(c)),
+            None => !self.dynamic_include_crates.is_empty(),
+        };
+        let has_unresolved_path_in_scope = match &scope_closure {
+            Some(closure) => closure
+                .iter()
+                .any(|c| self.unresolved_path_crates.contains(c)),
+            None => !self.unresolved_path_crates.is_empty(),
+        };
         let fallback = fallback.or_else(|| {
-            if !self.dynamic_include_crates.is_empty() {
+            if has_dynamic_in_scope {
                 Some("workspace uses dynamic or missing include!(...)".into())
-            } else if !self.unresolved_path_crates.is_empty() {
+            } else if has_unresolved_path_in_scope {
                 Some("workspace uses unresolved #[path = ...]".into())
             } else {
                 None
@@ -1418,20 +1662,46 @@ impl ResidentWorker {
 
         if let Some(reason) = fallback {
             // Salsa-style early cutoff (credit: https://salsa-rs.github.io/salsa/):
-            // if only exported symbol signatures changed and a strict subset of downstream
-            // crates reference them, run scoped `cargo check -p ...` instead of `--workspace`.
-            // Skip full workspace SymbolIndex rebuild on single-crate workspaces.
-            let (new_symbols, scoped) =
-                if self.state.crates.len() > 1 && self.build_input_change().is_none() {
+            // ONLY permitted on full workspace checks when EVERY dirty file was a clean `.rs`
+            // interface-gate edit, NO dynamic includes or unresolved `#[path]` crates exist,
+            // NO opaque interface changed, and NO edited crate is a build-dependency.
+            let can_try_symbol_cutoff = package.is_none()
+                && symbol_cutoff_eligible
+                && self.state.crates.len() > 1
+                && !has_dynamic_in_scope
+                && !has_unresolved_path_in_scope
+                && !fallback_crates.is_empty()
+                && !external_refs_changed;
+            let (new_symbols, scoped) = if can_try_symbol_cutoff {
                 let ns = SymbolIndex::build(&self.state);
-                let impacted = impacted_crates_for_symbol_diff(&self.symbols, &ns);
-                let mut sc: Vec<String> = edited_crates.clone();
-                for c in impacted {
-                    if !sc.contains(&c) {
-                        sc.push(c);
+                if has_opaque_symbol_change(&self.symbols, &ns) {
+                    (None, Vec::new())
+                } else {
+                    let impacted = impacted_crates_for_symbol_diff(&self.symbols, &ns);
+                    let mut all_dirty: BTreeSet<String> = edited_crates.iter().cloned().collect();
+                    all_dirty.extend(fallback_crates.iter().cloned());
+                    // Every fallback crate MUST be explained by the exported symbol diff;
+                    // otherwise an untracked interface surface changed -> fail closed.
+                    let all_explained = fallback_crates.iter().all(|c| impacted.contains(c));
+                    if !all_explained || impacted.is_empty() {
+                        (None, Vec::new())
+                    } else {
+                        let mut sc_set: BTreeSet<String> = all_dirty.clone();
+                        for c in &impacted {
+                            sc_set.insert(c.clone());
+                            // Propagate transitive rdeps of impacted downstream crates
+                            // (e.g. re-export chains) while keeping 0-ref defining crates isolated.
+                            if !fallback_crates.contains(c) {
+                                sc_set.extend(self.state.transitive_rdeps(c));
+                            }
+                        }
+                        if sc_set.iter().any(|c| self.state.has_build_rdeps(c)) {
+                            (None, Vec::new())
+                        } else {
+                            (Some(ns), sc_set.into_iter().collect())
+                        }
                     }
                 }
-                (Some(ns), sc)
             } else {
                 (None, Vec::new())
             };
@@ -1444,8 +1714,6 @@ impl ResidentWorker {
                     && let Some(cinfo) = self.state.crates.get(&scoped[0])
                     && self.state.captured_rustc_for(cinfo).is_some()
                 {
-                    // Single-crate signature edit with zero impacted downstream crates:
-                    // bypass Cargo completely and run direct `rustc --emit=metadata` to scratch/.
                     let scratch_dir = crate::workspace::cache_dir(&self.root).join("scratch");
                     let _ = fs::create_dir_all(&scratch_dir);
                     let (ok, stderr) =
@@ -1463,6 +1731,9 @@ impl ResidentWorker {
                     if color {
                         cmd.arg("--color=always");
                     }
+                    if let Some(env_map) = client_env {
+                        crate::check::apply_build_env(&mut cmd, env_map);
+                    }
                     crate::check::apply_cached_macos_sdkroot(&mut cmd);
                     let out = cmd
                         .current_dir(&self.root)
@@ -1477,7 +1748,17 @@ impl ResidentWorker {
                 let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
                 if ok {
                     self.symbols = new_symbols;
-                    self.stamps = collect_stamps(&self.state, &self.file_to_crates);
+                    // Commit ONLY stamps & fingerprints for files verified in `scoped` —
+                    // never absorb unverified files from skipped crates.
+                    for (p, cname, fp) in updated_fps.into_iter().chain(fallback_fps) {
+                        if scoped.contains(&cname) {
+                            if let Some(st) = read_stamp(&p) {
+                                self.stamps.insert(p.clone(), st);
+                            }
+                            self.state.fingerprints.insert(p, fp);
+                        }
+                    }
+                    self.test_analysis_dirty = true;
                     self.invalidate_hot_runner();
                     let affected = self.affected_crates(&scoped);
                     self.test_session.demote_affected(&affected, None);
@@ -1504,11 +1785,32 @@ impl ResidentWorker {
             }
 
             let rustc_t0 = Instant::now();
-            let (ok, stderr) = run_cargo_check_with_capture_with_color(&self.root, color)?;
+            let (ok, stderr) =
+                run_cargo_check_with_capture_opts(&self.root, package, color, client_env)?;
             let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
             if ok {
-                let _ = self.refresh_after_fallback()?;
-                self.test_session.demote_all_verified();
+                if let Some(ref closure) = scope_closure {
+                    // Only commit interface-changed stamps on `-p <pkg>` fallback when no
+                    // workspace crate outside `closure` depends on any crate in `closure`;
+                    // otherwise leave `closure` unabsorbed so the next workspace check validates
+                    // downstream consumers.
+                    if !self.closure_has_external_rdeps(closure)
+                        && self.build_input_change(client_env).is_none()
+                    {
+                        let changed = self.refresh_scoped_after_fallback(closure)?;
+                        let affected = if changed.is_empty() {
+                            closure.clone()
+                        } else {
+                            self.affected_crates(&changed)
+                        };
+                        self.test_session.demote_affected(&affected, None);
+                    } else {
+                        self.test_session.demote_affected(closure, None);
+                    }
+                } else {
+                    let _ = self.refresh_after_fallback(client_env)?;
+                    self.test_session.demote_all_verified();
+                }
             }
             return Ok(CheckReport {
                 mode: "fallback-full".into(),
@@ -1618,8 +1920,8 @@ impl ResidentWorker {
             }
             self.state.fingerprints.insert(p, fp);
         }
-        // Refresh call graph and workspace extras so any newly added callees/includes stay live.
-        self.refresh_analysis_after_edit();
+        // Refresh workspace extras only when external refs changed; test analysis stays lazy.
+        self.refresh_analysis_after_edit(external_refs_changed);
         // Disk source changed without patching HotRunner; evict so next test run never uses stale code.
         self.invalidate_hot_runner();
         self.edits_handled += 1;
@@ -1653,6 +1955,7 @@ impl ResidentWorker {
     fn handle_test(&mut self, scope: TestScope, stream_opts: StreamOptions<'_>) -> Result<TestReport, String> {
         let total_t0 = Instant::now();
         let gate_t0 = Instant::now();
+        self.poll_hot_runner();
         let filter = TestFilter::parse(&scope.test_args);
         let scope_closure = self.scope_closure(&scope);
         let ScanChanges {
@@ -1661,7 +1964,9 @@ impl ResidentWorker {
             changed_fn_details,
             changed_tests,
             fallback,
-        } = self.scan_changes_for(scope_closure.as_ref())?;
+            external_refs_changed,
+            ..
+        } = self.scan_changes_for(scope_closure.as_ref(), stream_opts.client_env)?;
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
 
         if let Some(reason) = fallback {
@@ -1771,6 +2076,7 @@ impl ResidentWorker {
                     stream_opts,
                 )?;
                 if rep.ok {
+                    self.ensure_hot_runner_warming();
                     self.wait_hot_runner();
                 }
                 return Ok(rep);
@@ -1781,6 +2087,7 @@ impl ResidentWorker {
                 updated_fps,
                 edited_crates,
                 changed_tests,
+                external_refs_changed,
                 total_t0,
                 gate_ms,
                 stream_opts,
@@ -1801,6 +2108,7 @@ impl ResidentWorker {
                         stream_opts,
                     )?;
                     if rep.ok {
+                        self.ensure_hot_runner_warming();
                         self.wait_hot_runner();
                     }
                     return Ok(rep);
@@ -1874,6 +2182,7 @@ impl ResidentWorker {
                 stream_opts,
             )?;
             if rep.ok {
+                self.ensure_hot_runner_warming();
                 self.wait_hot_runner();
             }
             return Ok(rep);
@@ -2101,7 +2410,7 @@ impl ResidentWorker {
                     }
                     self.state.fingerprints.insert(p, fp);
                 }
-                self.refresh_analysis_after_edit();
+                self.refresh_analysis_after_edit(external_refs_changed);
                 self.edits_handled += 1;
                 let affected = self.affected_crates(&edited_crates);
                 self.test_session.record_hot_patch_test(
@@ -2154,6 +2463,7 @@ impl ResidentWorker {
                 &changed_fn_names,
                 &scoped_test_ids,
                 had_impacted_in_scope,
+                external_refs_changed,
                 total_t0,
                 gate_ms,
                 rustc_ms,
@@ -2637,6 +2947,7 @@ impl ResidentWorker {
         changed_fn_names: &[String],
         scoped_test_ids: &[TestId],
         had_impacted_in_scope: bool,
+        external_refs_changed: bool,
         total_t0: Instant,
         gate_ms: f64,
         rustc_ms: f64,
@@ -2656,7 +2967,7 @@ impl ResidentWorker {
                 }
                 worker.state.fingerprints.insert(p.clone(), fp.clone());
             }
-            worker.refresh_analysis_after_edit();
+            worker.refresh_analysis_after_edit(external_refs_changed);
             worker.invalidate_hot_runner();
             let _ = worker.state.save();
             worker.edits_handled += 1;
@@ -2886,7 +3197,7 @@ impl ResidentWorker {
             }
             self.state.fingerprints.insert(p.clone(), fp.clone());
         }
-        self.refresh_analysis_after_edit();
+        self.refresh_analysis_after_edit(external_refs_changed);
         // Disk source changed without patching HotRunner; evict so next edit never uses stale bodies.
         self.invalidate_hot_runner();
         let _ = self.state.save();
@@ -2931,6 +3242,7 @@ impl ResidentWorker {
         updated_fps: Vec<(PathBuf, String, crate::gate::FileFingerprint)>,
         edited_crates: Vec<String>,
         changed_tests: Vec<(String, TestTarget, String, String)>,
+        external_refs_changed: bool,
         total_t0: Instant,
         gate_ms: f64,
         stream_opts: StreamOptions<'_>,
@@ -3138,7 +3450,7 @@ impl ResidentWorker {
                 }
                 self.state.fingerprints.insert(p, fp);
             }
-            self.refresh_analysis_after_edit();
+            self.refresh_analysis_after_edit(external_refs_changed);
             self.edits_handled += 1;
             self.affected_crates(&edited_crates)
         } else {
@@ -3215,7 +3527,13 @@ impl ResidentWorker {
             cmd.args(&scope.test_args);
         }
         cmd.current_dir(&self.root);
+        if let Some(env_map) = stream_opts.client_env {
+            crate::check::apply_build_env(&mut cmd, env_map);
+        }
         crate::check::apply_cached_macos_sdkroot(&mut cmd);
+        let scope_closure = self.scope_closure(scope);
+        let config_changed = self.build_input_change(stream_opts.client_env).is_some();
+        let gen_inputs_drifted = self.generator_inputs_drifted(scope_closure.as_ref());
         let (status, stdout, stderr_raw) =
             run_command_capturing(&mut cmd, stream_opts.sink, "cargo test")?;
         let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
@@ -3235,22 +3553,70 @@ impl ResidentWorker {
         } else {
             format!("{stdout}\n{stderr_raw}")
         };
-        let config_changed = self.build_input_change().is_some();
         let affected = if ok && refresh_state {
-            if config_changed && !self.state.rustc_invocations.is_empty() {
-                let _ = run_cargo_check_with_capture(&self.root);
-            }
-            let changed = self.refresh_after_fallback()?;
-            if config_changed || (was_fallback && changed.is_empty()) {
-                self.state.crates.keys().cloned().collect()
+            if let Some(ref closure) = scope_closure {
+                // Scoped `test -p <pkg>` NEVER runs workspace-wide `refresh_full()` (which could
+                // absorb unrelated dirty/broken edits outside `closure`) and NEVER commits an
+                // interface change when downstream rdeps exist outside `closure`.
+                if config_changed || gen_inputs_drifted {
+                    self.state.rustc_invocations.clear();
+                    self.state.crates.keys().cloned().collect()
+                } else if !self.closure_has_external_rdeps(closure) {
+                    let changed = self.refresh_scoped_after_fallback(closure)?;
+                    if was_fallback && changed.is_empty() {
+                        closure.clone()
+                    } else {
+                        self.affected_crates(&changed)
+                    }
+                } else {
+                    closure.clone()
+                }
             } else {
-                self.affected_crates(&changed)
+                let mut recapture_ok = true;
+                if (config_changed || gen_inputs_drifted) && self.capture_enabled {
+                    recapture_ok = matches!(
+                        run_cargo_check_with_capture_opts(
+                            &self.root,
+                            None,
+                            stream_opts.color,
+                            stream_opts.client_env,
+                        ),
+                        Ok((true, _))
+                    );
+                }
+                if !recapture_ok {
+                    // Fail closed: do NOT run `refresh_full()` (which would reload stale captures
+                    // from disk and commit unverified stamps).
+                    self.state.rustc_invocations.clear();
+                    self.state.crates.keys().cloned().collect()
+                } else {
+                    let changed = self.refresh_after_fallback(stream_opts.client_env)?;
+                    if config_changed || gen_inputs_drifted || (was_fallback && changed.is_empty())
+                    {
+                        self.state.crates.keys().cloned().collect()
+                    } else {
+                        self.affected_crates(&changed)
+                    }
+                }
             }
         } else {
             if ok {
                 // Baseline `cargo test` may generate `Cargo.lock`; sync build inputs
                 // with the workspace state that `cargo test` just verified as green.
-                self.state.build_inputs = self.state.current_build_inputs();
+                let mut synced = self.state.current_build_inputs();
+                if let Some(env_map) = stream_opts.client_env {
+                    synced.env = crate::build_inputs::filter_build_env(
+                        env_map.iter().map(|(k, v)| (k.clone(), v.clone())),
+                    );
+                    let watched_keys: Vec<String> =
+                        synced.watched_env.keys().cloned().collect();
+                    for var in watched_keys {
+                        synced
+                            .watched_env
+                            .insert(var.clone(), env_map.get(&var).cloned());
+                    }
+                }
+                self.state.build_inputs = synced;
             }
             BTreeSet::new()
         };
@@ -3394,9 +3760,8 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
         let _ = fs::remove_file(&sock);
     }
     let listener = UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
-    worker.start_hot_runner_build();
     eprintln!(
-        "carnage daemon listening on {} (pid={}, hot_runner=warming)",
+        "carnage daemon listening on {} (pid={}, hot_runner=lazy)",
         sock.display(),
         std::process::id(),
     );
@@ -3425,8 +3790,8 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
 
         let mut should_shutdown = false;
         let resp = match req {
-            DaemonRequest::Check { color } | DaemonRequest::CheckScoped { color, .. } => {
-                match worker.handle_check(color) {
+            DaemonRequest::Check { color, client_env } => {
+                match worker.handle_check(None, color, client_env.as_ref()) {
                     Ok(report) => DaemonResponse::CheckWithHealth {
                         report,
                         driver_health: worker.verified_driver_health(),
@@ -3434,14 +3799,27 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
                     Err(e) => DaemonResponse::Error(e),
                 }
             }
+            DaemonRequest::CheckScoped {
+                package,
+                color,
+                client_env,
+            } => match worker.handle_check(Some(&package), color, client_env.as_ref()) {
+                Ok(report) => DaemonResponse::CheckWithHealth {
+                    report,
+                    driver_health: worker.verified_driver_health(),
+                },
+                Err(e) => DaemonResponse::Error(e),
+            },
             DaemonRequest::Test {
                 test_args,
                 stream: do_stream,
                 color,
+                client_env,
             } => {
                 let opts = StreamOptions {
                     sink: do_stream.then_some(&sink_mutex),
                     color,
+                    client_env: client_env.as_ref(),
                 };
                 match worker.handle_test(TestScope::new(None, test_args), opts) {
                     Ok(report) => DaemonResponse::TestWithHealth {
@@ -3456,10 +3834,12 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
                 test_args,
                 stream: do_stream,
                 color,
+                client_env,
             } => {
                 let opts = StreamOptions {
                     sink: do_stream.then_some(&sink_mutex),
                     color,
+                    client_env: client_env.as_ref(),
                 };
                 match worker.handle_test(TestScope::new(Some(package), test_args), opts) {
                     Ok(report) => DaemonResponse::TestWithHealth {
@@ -3525,17 +3905,36 @@ impl TestDaemonHarness {
             hot_runner_error: None,
             hot_runner_rx: None,
             hot_runner_thread: None,
+            hot_runner_gen: 0,
+            hot_runner_dirty: false,
             driver: None,
             driver_issue: None,
             driver_bin_stamp: None,
             driver_warning_cache: None,
             edits_handled: 0,
+            extras_rebuilds: 0,
+            capture_enabled: false,
             test_session: TestSession::default(),
         }))
     }
 
     pub(crate) fn check(&mut self) -> Result<CheckReport, String> {
-        self.0.handle_check(false)
+        self.0.handle_check(None, false, None)
+    }
+
+    pub(crate) fn check_scoped(&mut self, package: &str) -> Result<CheckReport, String> {
+        self.0.handle_check(Some(package), false, None)
+    }
+
+    pub(crate) fn check_with_env(
+        &mut self,
+        client_env: &BTreeMap<String, String>,
+    ) -> Result<CheckReport, String> {
+        self.0.handle_check(None, false, Some(client_env))
+    }
+
+    pub(crate) fn extras_rebuilds(&self) -> u64 {
+        self.0.extras_rebuilds
     }
 
     pub(crate) fn test(&mut self) -> Result<TestReport, String> {
@@ -3721,11 +4120,23 @@ mod tests {
     #[test]
     fn daemon_request_check_deserializes_with_default_color() {
         let req: DaemonRequest = serde_json::from_str(r#"{"Check":{}}"#).unwrap();
-        assert!(matches!(req, DaemonRequest::Check { color: false }));
+        assert!(matches!(
+            req,
+            DaemonRequest::Check {
+                color: false,
+                client_env: None,
+            }
+        ));
 
         let req_colored: DaemonRequest =
             serde_json::from_str(r#"{"Check":{"color":true}}"#).unwrap();
-        assert!(matches!(req_colored, DaemonRequest::Check { color: true }));
+        assert!(matches!(
+            req_colored,
+            DaemonRequest::Check {
+                color: true,
+                client_env: None,
+            }
+        ));
 
         let scoped: DaemonRequest =
             serde_json::from_str(r#"{"CheckScoped":{"package":"spacetime"}}"#).unwrap();
@@ -3734,6 +4145,7 @@ mod tests {
             DaemonRequest::CheckScoped {
                 package,
                 color: false,
+                client_env: None,
             } if package == "spacetime"
         ));
     }
@@ -3747,6 +4159,7 @@ mod tests {
                 test_args,
                 stream: false,
                 color: false,
+                client_env: None,
             } if test_args.is_empty()
         ));
 
@@ -3759,6 +4172,7 @@ mod tests {
                 test_args,
                 stream: false,
                 color: false,
+                client_env: None,
             } if package == "spacetime" && test_args.is_empty()
         ));
 
@@ -3773,6 +4187,7 @@ mod tests {
                 test_args,
                 stream: true,
                 color: true,
+                client_env: None,
             } if package == "spacetime" && test_args == vec!["--skip", "gpu::"]
         ));
     }
@@ -3864,6 +4279,7 @@ mod tests {
                 test_args: Vec::new(),
                 stream: true,
                 color: true,
+                client_env: None,
             },
             |is_stderr, data| {
                 received.push((is_stderr, data.to_string()));
@@ -5520,7 +5936,7 @@ mod tests {
             format!("{manifest}\n[lints.rust]\nunused_variables = \"deny\"\n"),
         )
         .unwrap();
-        let scan_manifest = harness.0.scan_changes_for(None).unwrap();
+        let scan_manifest = harness.0.scan_changes_for(None, None).unwrap();
         assert!(
             scan_manifest
                 .fallback
@@ -5534,7 +5950,7 @@ mod tests {
         assert_eq!(harness.check().unwrap().mode, "daemon-no-change");
 
         fs::write(ws.join("build.rs"), "fn main() {}\n").unwrap();
-        let scan_build = harness.0.scan_changes_for(None).unwrap();
+        let scan_build = harness.0.scan_changes_for(None, None).unwrap();
         assert!(
             scan_build
                 .fallback
@@ -5548,7 +5964,7 @@ mod tests {
 
         fs::create_dir_all(ws.join("tests")).unwrap();
         fs::write(ws.join("tests/new_broken.rs"), "#[test] fn t() {}\n").unwrap();
-        let scan_test = harness.0.scan_changes_for(None).unwrap();
+        let scan_test = harness.0.scan_changes_for(None, None).unwrap();
         assert!(
             scan_test
                 .fallback
@@ -5559,6 +5975,105 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn body_edit_skips_workspace_extras_rebuild_and_client_env_fails_closed() {
+        let ws = std::env::temp_dir().join(format!(
+            "carnage_extras_env_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"fast_ref\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib = ws.join("src/lib.rs");
+        fs::write(&lib, "pub fn calc(x: i32) -> i32 {\n    x + 1\n}\n").unwrap();
+
+        let mut harness = TestDaemonHarness::new(&ws).unwrap();
+        assert_eq!(harness.extras_rebuilds(), 0);
+        assert_eq!(harness.check().unwrap().mode, "daemon-no-change");
+
+        // Ordinary body edit MUST NOT rebuild workspace extras (0 unchanged files parsed).
+        fs::write(&lib, "pub fn calc(x: i32) -> i32 {\n    x + 2\n}\n").unwrap();
+        let rep = harness.check().unwrap();
+        assert!(rep.ok && rep.mode == "daemon-body-only", "got {rep:?}");
+        assert_eq!(
+            harness.extras_rebuilds(),
+            0,
+            "ordinary body edit must skip collect_extras() completely"
+        );
+
+        // Changing client RUSTFLAGS env MUST invalidate build inputs (fail closed).
+        let mut custom_env = harness.0.state.build_inputs.env.clone();
+        custom_env.insert("RUSTFLAGS".into(), "-D warnings".into());
+        let env_scan = harness.0.scan_changes_for(None, Some(&custom_env)).unwrap();
+        assert!(
+            env_scan
+                .fallback
+                .as_deref()
+                .is_some_and(|r| r.contains("RUSTFLAGS")),
+            "changed client RUSTFLAGS must trigger fallback, got {:?}",
+            env_scan.fallback
+        );
+        assert!(
+            !env_scan.symbol_cutoff_eligible,
+            "env drift must disable symbol cutoff"
+        );
+
+        // Package-scoped check on clean crate succeeds via check_scoped and check_with_env.
+        let scoped = harness.check_scoped("fast_ref").unwrap();
+        assert!(scoped.ok && scoped.mode == "daemon-no-change", "got {scoped:?}");
+        let same_env = harness.0.state.build_inputs.env.clone();
+        let env_ok = harness.check_with_env(&same_env).unwrap();
+        assert!(env_ok.ok && env_ok.mode == "daemon-no-change", "got {env_ok:?}");
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn hot_runner_disconnect_sets_error_and_ignores_stale_gen() {
+        let ws = std::env::temp_dir().join(format!(
+            "carnage_hr_lifecycle_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"hr_life\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+        let mut harness = TestDaemonHarness::new(&ws).unwrap();
+
+        // Simulate worker thread panic / channel disconnect.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Result<HotRunner, String>)>(1);
+        drop(tx);
+        harness.0.hot_runner_rx = Some(rx);
+        harness.0.poll_hot_runner();
+        assert!(
+            harness.0.hot_runner_error.is_some(),
+            "disconnected hot_runner builder must record explicit error"
+        );
+
+        // Simulate late result from stale generation after invalidation.
+        harness.0.invalidate_hot_runner();
+        let stale_gen = harness.0.hot_runner_gen.wrapping_sub(1);
+        let (tx2, rx2) = std::sync::mpsc::sync_channel::<(u64, Result<HotRunner, String>)>(1);
+        tx2.send((stale_gen, Err("stale error".into()))).unwrap();
+        harness.0.hot_runner_rx = Some(rx2);
+        harness.0.poll_hot_runner();
+        assert!(
+            harness.0.hot_runner_error.is_none(),
+            "stale hot_runner generation result must be ignored"
+        );
+
         let _ = fs::remove_dir_all(&ws);
     }
 }

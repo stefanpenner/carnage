@@ -26,6 +26,7 @@ use crate::workspace::WorkspaceState;
 use crate::{promises, proven};
 
 mod cache;
+mod fast_build;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VelocityHotspot {
@@ -1525,6 +1526,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         .map_err(|e| format!("read workspace manifest: {e}"))?;
     let ws_tiers = parse_workspace_tiers(&manifest);
     let mut workspace_keys = BTreeSet::new();
+    let mut fast_build_keys = BTreeSet::new();
     if ws_tiers.promises {
         let specs = promises::parse_workspace_promises(&manifest);
         let names = state.crates.keys().cloned().collect::<Vec<_>>();
@@ -1583,6 +1585,15 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                 workspace_keys.insert(format!("monolith_crate {crate_name}"));
             }
         }
+        let toggles = EffectiveToggles::for_crate(&ws_tiers, &meta);
+        let fast_pack_active = ws_tiers.fast;
+        fast_build_keys.extend(fast_build::audit_fast_build_crate(
+            &state,
+            info,
+            crate_name,
+            fast_pack_active,
+            &toggles,
+        ));
         workspace_keys.extend(meta.config_conflicts(crate_name));
         let integration = info
             .integration_test_files
@@ -1947,6 +1958,9 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     if !ws_tiers.disable.is_empty() {
         tiered_safe_keys.retain(|k| !ws_tiers.disable.iter().any(|t| rule_matches_key(t, k)));
     }
+    // `fast_build_keys` already evaluated per-crate EffectiveToggles (including crate `enable`
+    // overriding workspace `disable`).
+    tiered_safe_keys.extend(fast_build_keys);
 
     Ok(AnalyzeReport {
         workspace_crates: state.crates.len(),

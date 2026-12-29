@@ -85,6 +85,9 @@ fn captured_rustc_for_matches_bin_crate_via_cargo_pkg_name() {
         integration_test_files: Vec::new(),
         shared_target_files: BTreeSet::new(),
         has_unresolved_refs: false,
+        build_deps: Vec::new(),
+        build_script_paths: Vec::new(),
+        renamed_deps: Vec::new(),
     };
 
     let cap = state
@@ -149,6 +152,9 @@ fn captured_rustc_for_edited_files_scopes_lib_edits_and_fails_closed() {
         integration_test_files: Vec::new(),
         shared_target_files: BTreeSet::new(),
         has_unresolved_refs: false,
+        build_deps: Vec::new(),
+        build_script_paths: Vec::new(),
+        renamed_deps: Vec::new(),
     };
 
     // Lib body edit checks only the lib target, skipping src/bin/tool.rs.
@@ -543,5 +549,73 @@ fn cfg_attr_all_path_dir_tracks_child_mod_and_dynamic_fails_closed() {
             .unresolved_path_crates
             .contains("cfg_path")
     );
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn parse_out_dir_include_suffix_requires_leading_separator_and_std_macros() {
+    let valid: proc_macro2::TokenStream =
+        "concat!(env!(\"OUT_DIR\"), \"/proto.rs\")".parse().unwrap();
+    assert_eq!(
+        parse_out_dir_include_suffix(valid).as_deref(),
+        Some("proto.rs")
+    );
+
+    let std_path: proc_macro2::TokenStream =
+        "std::concat!(core::env!(\"OUT_DIR\"), \"/gen/types.rs\")"
+            .parse()
+            .unwrap();
+    assert_eq!(
+        parse_out_dir_include_suffix(std_path).as_deref(),
+        Some("gen/types.rs")
+    );
+
+    // Missing leading `/` targets `<OUT_DIR>proto.rs`, NOT `<OUT_DIR>/proto.rs` -> must reject.
+    let missing_sep: proc_macro2::TokenStream =
+        "concat!(env!(\"OUT_DIR\"), \"proto.rs\")".parse().unwrap();
+    assert_eq!(parse_out_dir_include_suffix(missing_sep), None);
+
+    // Custom/shadowed macro path -> must reject.
+    let shadowed: proc_macro2::TokenStream =
+        "my_mod::concat!(env!(\"OUT_DIR\"), \"/proto.rs\")"
+            .parse()
+            .unwrap();
+    assert_eq!(parse_out_dir_include_suffix(shadowed), None);
+
+    // Traversal -> must reject.
+    let traversal: proc_macro2::TokenStream =
+        "concat!(env!(\"OUT_DIR\"), \"/../secret.rs\")"
+            .parse()
+            .unwrap();
+    assert_eq!(parse_out_dir_include_suffix(traversal), None);
+}
+
+#[test]
+fn parse_build_script_rerun_entries_tracks_dirs_and_rejects_symlinks() {
+    let ws = tmp_dir("rerun-dir-symlink");
+    let spec_dir = ws.join("spec");
+    fs::create_dir_all(spec_dir.join("sub")).unwrap();
+    let p1 = spec_dir.join("a.proto");
+    let p2 = spec_dir.join("sub/b.proto");
+    fs::write(&p1, "a").unwrap();
+    fs::write(&p2, "b").unwrap();
+
+    let entries = parse_build_script_rerun_entries("cargo:rerun-if-changed=spec\n", &ws)
+        .expect("directory rerun-if-changed should resolve recursively");
+    assert_eq!(entries.files.len(), 2);
+    assert_eq!(entries.dirs.len(), 2);
+    // File-only helper remains strict on directories.
+    assert!(parse_build_script_rerun_files("cargo:rerun-if-changed=spec\n", &ws).is_none());
+
+    #[cfg(unix)]
+    {
+        let link = ws.join("link.proto");
+        std::os::unix::fs::symlink(&p1, &link).unwrap();
+        assert!(
+            parse_build_script_rerun_entries("cargo:rerun-if-changed=link.proto\n", &ws).is_none(),
+            "symlinked rerun-if-changed target must fail closed"
+        );
+    }
+
     let _ = fs::remove_dir_all(&ws);
 }

@@ -27,6 +27,14 @@ pub struct BuildInputSnapshot {
     /// (`<manifest_dir>/tests` and `<manifest_dir>/src/bin`).
     #[serde(default)]
     pub target_dirs: BTreeMap<PathBuf, Vec<String>>,
+    /// Sorted direct entries of directories watched via `cargo:rerun-if-changed=<dir>`
+    /// (including their subdirectories) so file creation/deletion inside watched dirs fails closed.
+    #[serde(default)]
+    pub watched_dirs: BTreeMap<PathBuf, Vec<String>>,
+    /// Exact values (or `None` if unset) of environment variables declared via
+    /// `cargo:rerun-if-env-changed=<VAR>` in workspace build scripts.
+    #[serde(default)]
+    pub watched_env: BTreeMap<String, Option<String>>,
     /// Build-affecting environment variables observed at capture time.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -34,7 +42,11 @@ pub struct BuildInputSnapshot {
 
 impl BuildInputSnapshot {
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.target_dirs.is_empty() && self.env.is_empty()
+        self.files.is_empty()
+            && self.target_dirs.is_empty()
+            && self.watched_dirs.is_empty()
+            && self.watched_env.is_empty()
+            && self.env.is_empty()
     }
 }
 
@@ -131,6 +143,14 @@ pub fn diff_build_inputs(
         return Some(format!("target directory entries changed: {}", dir.display()));
     }
 
+    if let Some(dir) = first_map_diff(&prev.watched_dirs, &curr.watched_dirs) {
+        return Some(format!("watched directory entries changed: {}", dir.display()));
+    }
+
+    if let Some(var) = first_map_diff(&prev.watched_env, &curr.watched_env) {
+        return Some(format!("build-script environment variable changed: {var}"));
+    }
+
     if let Some(var) = first_map_diff(&prev.env, &curr.env) {
         return Some(format!("build environment variable changed: {var}"));
     }
@@ -223,6 +243,20 @@ mod tests {
             .insert("RUSTFLAGS".into(), "-D warnings".into());
         let reason = diff_build_inputs(&base, &new_env).expect("RUSTFLAGS change must trigger");
         assert!(reason.contains("RUSTFLAGS"), "unexpected reason: {reason}");
+
+        let mut base_wenv = base.clone();
+        base_wenv.watched_env.insert("DEVELOPER_DIR".into(), None);
+        assert_eq!(diff_build_inputs(&base_wenv, &base_wenv), None);
+        let mut changed_wenv = base_wenv.clone();
+        changed_wenv
+            .watched_env
+            .insert("DEVELOPER_DIR".into(), Some("/Xcode".into()));
+        let reason = diff_build_inputs(&base_wenv, &changed_wenv)
+            .expect("watched_env change must trigger");
+        assert!(
+            reason.contains("DEVELOPER_DIR"),
+            "unexpected reason: {reason}"
+        );
     }
 
     #[test]

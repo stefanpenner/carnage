@@ -12,6 +12,13 @@ use crate::build_inputs::{
 };
 use crate::gate::{FileFingerprint, fingerprint_source};
 
+mod out_dir;
+pub use out_dir::{
+    BuildScriptRerunEntries, parse_build_script_rerun_entries, parse_build_script_rerun_files,
+    parse_out_dir_include_suffix,
+};
+use out_dir::{OutDirContext, file_shadows_out_dir_macros};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStamp {
     pub mtime_secs: u64,
@@ -58,6 +65,12 @@ pub struct CrateInfo {
     pub shared_target_files: BTreeSet<PathBuf>,
     #[serde(default = "default_true")]
     pub has_unresolved_refs: bool,
+    #[serde(default)]
+    pub build_deps: Vec<String>,
+    #[serde(default)]
+    pub build_script_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub renamed_deps: Vec<(String, String)>,
 }
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -372,6 +385,10 @@ struct CargoPackage {
 #[derive(Deserialize)]
 struct CargoDep {
     name: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    rename: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -584,6 +601,10 @@ impl WorkspaceState {
             ws_names.insert(pkg.name.clone());
         }
 
+        // Load any captured rustc invocations from `<cache_dir>/rustc_args/` first so
+        // `include!(concat!(env!("OUT_DIR"), "/..."))` can resolve against `OUT_DIR` + `rerun-if-changed`.
+        let rustc_invocations = Self::load_captured_invocations(&meta.workspace_root);
+
         let mut file_to_crate = BTreeMap::new();
         let mut fingerprints = BTreeMap::new();
         let mut stamps = BTreeMap::new();
@@ -622,6 +643,30 @@ impl WorkspaceState {
                 .filter(|d| ws_names.contains(&d.name))
                 .map(|d| d.name.clone())
                 .collect();
+            let build_deps: Vec<String> = pkg
+                .dependencies
+                .iter()
+                .filter(|d| d.kind.as_deref() == Some("build") && ws_names.contains(&d.name))
+                .map(|d| d.name.clone())
+                .collect();
+            let renamed_deps: Vec<(String, String)> = pkg
+                .dependencies
+                .iter()
+                .filter(|d| ws_names.contains(&d.name))
+                .filter_map(|d| {
+                    d.rename
+                        .as_ref()
+                        .map(|r| (r.replace('-', "_"), d.name.clone()))
+                })
+                .collect();
+            let mut build_script_paths: Vec<PathBuf> = pkg
+                .targets
+                .iter()
+                .filter(|t| t.kind.iter().any(|k| k == "custom-build"))
+                .map(|t| t.src_path.clone())
+                .collect();
+            build_script_paths.sort();
+            build_script_paths.dedup();
 
             let mut rs_files = Vec::new();
             let src_dir = src_root.parent().unwrap_or(&manifest_dir);
@@ -647,7 +692,12 @@ impl WorkspaceState {
 
             let mut shared_target_files = BTreeSet::new();
             let mut has_unresolved_refs = true;
+            let mut crate_watched_dirs = Vec::new();
             if include_fingerprints {
+                let out_dir_ctx = rustc_invocations
+                    .get(&lib_name)
+                    .or_else(|| rustc_invocations.get(&pkg.name))
+                    .and_then(|cap| OutDirContext::from_capture(cap, &pkg.name, &manifest_dir));
                 let mut disc = SourceDiscovery::default();
                 let mut visited = BTreeSet::new();
                 for f in rs_files.iter().chain(integration_test_files.iter()) {
@@ -658,14 +708,24 @@ impl WorkspaceState {
                     }
                     if let Ok(src) = fs::read_to_string(&canon) {
                         if visited.insert(canon.clone()) {
-                            discover_source_refs(&canon, &src, false, &mut visited, &mut disc);
+                            discover_source_refs(
+                                &canon,
+                                &src,
+                                false,
+                                out_dir_ctx.as_ref(),
+                                &mut visited,
+                                &mut disc,
+                            );
                         }
                         if let Ok(fp) = fingerprint_source(&src) {
                             fingerprints.insert(canon, fp);
                         }
                     }
                 }
-                has_unresolved_refs = disc.has_dynamic_include || disc.has_unresolved_path;
+                has_unresolved_refs = disc.has_dynamic_include
+                    || disc.has_unresolved_path
+                    || (!build_script_paths.is_empty() && out_dir_ctx.is_none());
+                crate_watched_dirs.extend(disc.watched_dirs);
                 for extra in disc
                     .included_files
                     .into_iter()
@@ -703,8 +763,12 @@ impl WorkspaceState {
                     integration_test_files,
                     shared_target_files,
                     has_unresolved_refs,
+                    build_deps,
+                    build_script_paths,
+                    renamed_deps,
                 },
             );
+            let _ = crate_watched_dirs;
         }
 
         // Populate reverse dependencies
@@ -720,24 +784,48 @@ impl WorkspaceState {
             }
         }
 
-        // Load any captured rustc invocations from `<cache_dir>/rustc_args/`
-        let mut rustc_invocations = BTreeMap::new();
-        let cap_dir = Self::capture_dir(&meta.workspace_root);
-        if let Ok(entries) = fs::read_dir(&cap_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("json")
-                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                    && let Ok(data) = fs::read(&p)
-                    && let Ok(cap) = serde_json::from_slice::<CapturedRustc>(&data)
+        let manifest_dirs: Vec<PathBuf> = crates.values().map(|c| c.manifest_dir.clone()).collect();
+        let mut build_inputs = collect_build_inputs(&meta.workspace_root, &manifest_dirs);
+        // Track custom-build scripts (including non-default `build = "..."` paths and sibling modules)
+        // plus watched directories from `cargo:rerun-if-changed=<dir>`.
+        let mut extra_watched_dirs = BTreeSet::new();
+        for cinfo in crates.values() {
+            for bs in &cinfo.build_script_paths {
+                build_inputs.files.insert(bs.clone(), read_file_stamp(bs));
+                if let Some(parent) = bs.parent()
+                    && parent != cinfo.manifest_dir
+                    && parent.is_dir()
                 {
-                    rustc_invocations.insert(stem.to_string(), cap);
+                    extra_watched_dirs.insert(parent.to_path_buf());
+                    let mut helper_rs = Vec::new();
+                    if collect_rs_files(parent, &mut helper_rs).is_ok() {
+                        for h in helper_rs {
+                            build_inputs.files.insert(h.clone(), read_file_stamp(&h));
+                        }
+                    }
+                }
+            }
+            if let Some(ctx) = rustc_invocations
+                .get(&cinfo.lib_name)
+                .or_else(|| rustc_invocations.get(&cinfo.name))
+                .and_then(|cap| OutDirContext::from_capture(cap, &cinfo.name, &cinfo.manifest_dir))
+            {
+                for f in ctx.rerun_files {
+                    build_inputs.files.insert(f.clone(), read_file_stamp(&f));
+                }
+                for d in ctx.rerun_dirs {
+                    extra_watched_dirs.insert(d);
+                }
+                for var in ctx.rerun_env_vars {
+                    build_inputs.watched_env.insert(var.clone(), std::env::var(&var).ok());
                 }
             }
         }
-
-        let manifest_dirs: Vec<PathBuf> = crates.values().map(|c| c.manifest_dir.clone()).collect();
-        let build_inputs = collect_build_inputs(&meta.workspace_root, &manifest_dirs);
+        for dir in extra_watched_dirs {
+            build_inputs
+                .watched_dirs
+                .insert(dir.clone(), read_sorted_dir_entries(&dir));
+        }
 
         Ok(Self {
             root: meta.workspace_root,
@@ -755,7 +843,34 @@ impl WorkspaceState {
     pub fn current_build_inputs(&self) -> BuildInputSnapshot {
         let manifest_dirs: Vec<PathBuf> =
             self.crates.values().map(|c| c.manifest_dir.clone()).collect();
-        collect_build_inputs(&self.root, &manifest_dirs)
+        let mut snap = collect_build_inputs(&self.root, &manifest_dirs);
+        // Re-snapshot all previously recorded extra files (custom-build scripts/helpers,
+        // `rerun-if-changed` files), watched directories, and `rerun-if-env-changed` variables.
+        for path in self.build_inputs.files.keys() {
+            snap.files
+                .entry(path.clone())
+                .or_insert_with(|| read_file_stamp(path));
+        }
+        for dir in self.build_inputs.watched_dirs.keys() {
+            snap.watched_dirs
+                .insert(dir.clone(), read_sorted_dir_entries(dir));
+        }
+        for var in self.build_inputs.watched_env.keys() {
+            snap.watched_env
+                .insert(var.clone(), std::env::var(var).ok());
+        }
+        snap
+    }
+
+    /// Returns `true` if any workspace crate depends on `crate_name` directly or transitively
+    /// through a build-dependency. Body edits to build dependencies can alter `build.rs`
+    /// generated output and must fail closed.
+    pub fn has_build_rdeps(&self, crate_name: &str) -> bool {
+        self.crates.values().any(|c| {
+            c.build_deps.iter().any(|b| {
+                b == crate_name || self.transitive_deps(b).iter().any(|d| d == crate_name)
+            })
+        })
     }
 
     pub fn transitive_rdeps(&self, crate_name: &str) -> Vec<String> {
@@ -810,18 +925,90 @@ impl WorkspaceState {
         if selected.is_empty() { all } else { selected }
     }
 
+    pub(crate) fn load_captured_invocations(root: &Path) -> BTreeMap<String, CapturedRustc> {
+        let mut rustc_invocations = BTreeMap::new();
+        let cap_dir = Self::capture_dir(root);
+        if let Ok(entries) = fs::read_dir(&cap_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json")
+                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                    && let Ok(data) = fs::read(&p)
+                    && let Ok(cap) = serde_json::from_slice::<CapturedRustc>(&data)
+                {
+                    rustc_invocations.insert(stem.to_string(), cap);
+                }
+            }
+        }
+        rustc_invocations
+    }
+
+    pub(crate) fn captured_build_script_stdout(&self, cinfo: &CrateInfo) -> Option<String> {
+        let cap = self.captured_rustc_for(cinfo)?;
+        OutDirContext::read_captured_stdout(cap, &cinfo.name)
+    }
+
+    /// Pure AST check for genuinely dynamic/unresolvable `include!(...)` or `#[path = ...]`.
+    /// Valid `include!(concat!(env!("OUT_DIR"), "/..."))` syntax is accepted even on a cold
+    /// workspace without a capture yet, so cold `carnage ratchet` never false-positives on it.
+    pub(crate) fn crate_has_ast_dynamic_include_or_unresolved_path(
+        &self,
+        cinfo: &CrateInfo,
+    ) -> bool {
+        let out_dir_ctx = self
+            .captured_rustc_for(cinfo)
+            .and_then(|cap| OutDirContext::from_capture(cap, &cinfo.name, &cinfo.manifest_dir));
+        let mut disc = SourceDiscovery {
+            allow_cold_out_dir_syntax: out_dir_ctx.is_none(),
+            ..SourceDiscovery::default()
+        };
+        let mut visited = BTreeSet::new();
+        for f in cinfo.rs_files.iter().chain(cinfo.integration_test_files.iter()) {
+            let canon = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+            if visited.insert(canon.clone())
+                && let Ok(src) = fs::read_to_string(&canon)
+            {
+                discover_source_refs(
+                    &canon,
+                    &src,
+                    false,
+                    out_dir_ctx.as_ref(),
+                    &mut visited,
+                    &mut disc,
+                );
+            }
+        }
+        disc.has_dynamic_include || disc.has_unresolved_path
+    }
+
+    pub(crate) fn resolved_out_dir_for_crate(&self, cinfo: &CrateInfo) -> Option<PathBuf> {
+        self.captured_rustc_for(cinfo)
+            .and_then(|cap| OutDirContext::from_capture(cap, &cinfo.name, &cinfo.manifest_dir))
+            .map(|ctx| ctx.out_dir)
+    }
+
     pub(crate) fn collect_extras(&self) -> WorkspaceExtras {
         let mut extras = WorkspaceExtras::default();
         for (path, crate_name) in &self.file_to_crate {
             extras.file_to_crates.entry(path.clone()).or_default().insert(crate_name.clone());
         }
         for (crate_name, cinfo) in &self.crates {
+            let out_dir_ctx = self
+                .captured_rustc_for(cinfo)
+                .and_then(|cap| OutDirContext::from_capture(cap, &cinfo.name, &cinfo.manifest_dir));
             let (mut disc, mut visited) = (SourceDiscovery::default(), BTreeSet::new());
             for f in cinfo.rs_files.iter().chain(cinfo.integration_test_files.iter()) {
                 let canon = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
                 extras.file_to_crates.entry(canon.clone()).or_default().insert(crate_name.clone());
                 if visited.insert(canon.clone()) && let Ok(src) = fs::read_to_string(&canon) {
-                    discover_source_refs(&canon, &src, false, &mut visited, &mut disc);
+                    discover_source_refs(
+                        &canon,
+                        &src,
+                        false,
+                        out_dir_ctx.as_ref(),
+                        &mut visited,
+                        &mut disc,
+                    );
                 }
             }
             for inc in disc.included_files {
@@ -832,7 +1019,11 @@ impl WorkspaceState {
                 extras.file_to_crates.entry(pf.clone()).or_default().insert(crate_name.clone());
                 extras.path_attr_files.insert(pf);
             }
-            if disc.has_dynamic_include { extras.dynamic_include_crates.insert(crate_name.clone()); }
+            if disc.has_dynamic_include
+                || (!cinfo.build_script_paths.is_empty() && out_dir_ctx.is_none())
+            {
+                extras.dynamic_include_crates.insert(crate_name.clone());
+            }
             if disc.has_unresolved_path { extras.unresolved_path_crates.insert(crate_name.clone()); }
             if cinfo.has_ambiguous_integration_test_targets() {
                 extras.ambiguous_test_target_crates.insert(crate_name.clone());
@@ -856,7 +1047,10 @@ pub(crate) struct WorkspaceExtras {
 struct SourceDiscovery {
     included_files: BTreeSet<PathBuf>,
     path_attr_files: BTreeSet<PathBuf>,
+    watched_dirs: BTreeSet<PathBuf>,
     include_aliases: BTreeSet<String>,
+    shadowed_out_dir_macros: bool,
+    allow_cold_out_dir_syntax: bool,
     has_dynamic_include: bool,
     has_unresolved_path: bool,
 }
@@ -950,6 +1144,7 @@ fn collect_include_refs_in_items(
     items: &[syn::Item],
     dir: &Path,
     in_external_tree: bool,
+    out_dir_ctx: Option<&OutDirContext>,
     visited: &mut BTreeSet<PathBuf>,
     out: &mut SourceDiscovery,
 ) {
@@ -963,7 +1158,14 @@ fn collect_include_refs_in_items(
                     out.has_dynamic_include = true;
                 }
                 if let Some((_, sub)) = &m.content {
-                    collect_include_refs_in_items(sub, dir, in_external_tree, visited, out);
+                    collect_include_refs_in_items(
+                        sub,
+                        dir,
+                        in_external_tree,
+                        out_dir_ctx,
+                        visited,
+                        out,
+                    );
                 }
             }
             syn::Item::Macro(m) if m.ident.is_none() && is_include_macro_path(&m.mac.path) => {
@@ -973,33 +1175,58 @@ fn collect_include_refs_in_items(
                 {
                     out.has_dynamic_include = true;
                 }
-                if let Ok(lit) = syn::parse2::<syn::LitStr>(m.mac.tokens.clone()) {
-                    let target = dir.join(lit.value());
-                    if !target.is_file() {
-                        out.has_dynamic_include = true;
+                let resolved_target = if let Ok(lit) = syn::parse2::<syn::LitStr>(m.mac.tokens.clone())
+                {
+                    Some((dir.join(lit.value()), false))
+                } else if !out.shadowed_out_dir_macros
+                    && let Some(suffix) = parse_out_dir_include_suffix(m.mac.tokens.clone())
+                {
+                    if let Some(ctx) = out_dir_ctx {
+                        Some((ctx.out_dir.join(suffix), true))
+                    } else if out.allow_cold_out_dir_syntax {
                         continue;
+                    } else {
+                        None
                     }
-                    let canon = fs::canonicalize(&target).unwrap_or(target);
-                    out.included_files.insert(canon.clone());
-                    if visited.insert(canon.clone()) {
-                        if let Ok(nested_src) = fs::read_to_string(&canon) {
-                            if syn::parse_file(&nested_src).is_ok() {
-                                discover_source_refs(
-                                    &canon,
-                                    &nested_src,
-                                    in_external_tree,
-                                    visited,
-                                    out,
-                                );
-                            } else {
-                                out.has_dynamic_include = true;
-                            }
+                } else {
+                    None
+                };
+
+                let Some((target, is_out_dir)) = resolved_target else {
+                    out.has_dynamic_include = true;
+                    continue;
+                };
+                if !target.is_file() {
+                    out.has_dynamic_include = true;
+                    continue;
+                }
+                let canon = fs::canonicalize(&target).unwrap_or(target);
+                out.included_files.insert(canon.clone());
+                if is_out_dir && let Some(ctx) = out_dir_ctx {
+                    for rerun_file in &ctx.rerun_files {
+                        out.included_files.insert(rerun_file.clone());
+                    }
+                    for rerun_dir in &ctx.rerun_dirs {
+                        out.watched_dirs.insert(rerun_dir.clone());
+                    }
+                }
+                if visited.insert(canon.clone()) {
+                    if let Ok(nested_src) = fs::read_to_string(&canon) {
+                        if syn::parse_file(&nested_src).is_ok() {
+                            discover_source_refs(
+                                &canon,
+                                &nested_src,
+                                in_external_tree,
+                                out_dir_ctx,
+                                visited,
+                                out,
+                            );
                         } else {
                             out.has_dynamic_include = true;
                         }
+                    } else {
+                        out.has_dynamic_include = true;
                     }
-                } else {
-                    out.has_dynamic_include = true;
                 }
             }
             _ => {
@@ -1113,6 +1340,7 @@ fn collect_path_attr_refs_in_items(
     file_dir: &Path,
     mod_dir: &Path,
     in_external_tree: bool,
+    out_dir_ctx: Option<&OutDirContext>,
     visited: &mut BTreeSet<PathBuf>,
     out: &mut SourceDiscovery,
 ) {
@@ -1126,7 +1354,7 @@ fn collect_path_attr_refs_in_items(
                     ParsedPathAttr::Literal(rel) => {
                         if let Some((_, sub)) = &m.content {
                             if let Some(next_dir) = [mod_dir, file_dir].into_iter().map(|b| b.join(&rel)).find(|p| p.is_dir()) {
-                                collect_path_attr_refs_in_items(sub, &next_dir, &next_dir, true, visited, out);
+                                collect_path_attr_refs_in_items(sub, &next_dir, &next_dir, true, out_dir_ctx, visited, out);
                             } else {
                                 out.has_unresolved_path = true;
                             }
@@ -1134,7 +1362,7 @@ fn collect_path_attr_refs_in_items(
                             let canon = fs::canonicalize(&target).unwrap_or(target);
                             out.path_attr_files.insert(canon.clone());
                             if visited.insert(canon.clone()) && let Ok(nested_src) = fs::read_to_string(&canon) {
-                                discover_source_refs(&canon, &nested_src, true, visited, out);
+                                discover_source_refs(&canon, &nested_src, true, out_dir_ctx, visited, out);
                             }
                         } else {
                             out.has_unresolved_path = true;
@@ -1144,13 +1372,13 @@ fn collect_path_attr_refs_in_items(
             }
         } else if let Some((_, sub)) = &m.content {
             let next_mod_dir = join_mod_ident_dir(mod_dir, &m.ident);
-            collect_path_attr_refs_in_items(sub, file_dir, &next_mod_dir, in_external_tree, visited, out);
+            collect_path_attr_refs_in_items(sub, file_dir, &next_mod_dir, in_external_tree, out_dir_ctx, visited, out);
         } else if in_external_tree {
             if let Some(target) = resolve_external_mod_file(mod_dir, file_dir, &m.ident) {
                 let canon = fs::canonicalize(&target).unwrap_or(target);
                 out.path_attr_files.insert(canon.clone());
                 if visited.insert(canon.clone()) && let Ok(nested_src) = fs::read_to_string(&canon) {
-                    discover_source_refs(&canon, &nested_src, true, visited, out);
+                    discover_source_refs(&canon, &nested_src, true, out_dir_ctx, visited, out);
                 }
             } else {
                 out.has_unresolved_path = true;
@@ -1160,7 +1388,12 @@ fn collect_path_attr_refs_in_items(
 }
 
 fn discover_source_refs(
-    path: &Path, src: &str, in_external_tree: bool, visited: &mut BTreeSet<PathBuf>, out: &mut SourceDiscovery,
+    path: &Path,
+    src: &str,
+    in_external_tree: bool,
+    out_dir_ctx: Option<&OutDirContext>,
+    visited: &mut BTreeSet<PathBuf>,
+    out: &mut SourceDiscovery,
 ) {
     let Some(dir) = path.parent() else { return };
     let Ok(parsed) = syn::parse_file(src) else {
@@ -1170,10 +1403,20 @@ fn discover_source_refs(
         return;
     };
     collect_include_aliases(&parsed, &mut out.include_aliases);
+    if file_shadows_out_dir_macros(&parsed) {
+        out.shadowed_out_dir_macros = true;
+    }
     if parsed.attrs.iter().any(|a| token_stream_has_include_bang(a.to_token_stream(), &out.include_aliases)) {
         out.has_dynamic_include = true;
     }
-    collect_include_refs_in_items(&parsed.items, dir, in_external_tree, visited, out);
+    collect_include_refs_in_items(
+        &parsed.items,
+        dir,
+        in_external_tree,
+        out_dir_ctx,
+        visited,
+        out,
+    );
     let mod_dir = match path.file_stem().and_then(|s| s.to_str()) {
         Some("lib" | "main" | "mod") | None => dir.to_path_buf(),
         Some(stem) => {
@@ -1181,7 +1424,15 @@ fn discover_source_refs(
             if sub.is_dir() { sub } else { dir.to_path_buf() }
         }
     };
-    collect_path_attr_refs_in_items(&parsed.items, dir, &mod_dir, in_external_tree, visited, out);
+    collect_path_attr_refs_in_items(
+        &parsed.items,
+        dir,
+        &mod_dir,
+        in_external_tree,
+        out_dir_ctx,
+        visited,
+        out,
+    );
 }
 
 fn collect_rs_entries(
@@ -1198,6 +1449,19 @@ fn collect_rs_entries(
     Ok(())
 }
 
+fn read_sorted_dir_entries(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+    }
+    names
+}
+
 pub fn collect_build_inputs(root: &Path, manifest_dirs: &[PathBuf]) -> BuildInputSnapshot {
     let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
     let mut files = BTreeMap::new();
@@ -1207,21 +1471,14 @@ pub fn collect_build_inputs(root: &Path, manifest_dirs: &[PathBuf]) -> BuildInpu
 
     let mut target_dirs = BTreeMap::new();
     for dir in tracked_target_dirs(manifest_dirs) {
-        let mut names = Vec::new();
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    names.push(name.to_string());
-                }
-            }
-            names.sort();
-        }
-        target_dirs.insert(dir, names);
+        target_dirs.insert(dir.clone(), read_sorted_dir_entries(&dir));
     }
 
     BuildInputSnapshot {
         files,
         target_dirs,
+        watched_dirs: BTreeMap::new(),
+        watched_env: BTreeMap::new(),
         env: filter_build_env(std::env::vars()),
     }
 }

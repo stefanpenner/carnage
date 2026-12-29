@@ -820,7 +820,16 @@ impl EffectiveToggles {
         let mut disable: BTreeSet<String> = ws
             .disable
             .iter()
-            .filter(|r| !crate_meta.enable.contains(*r))
+            .filter(|r| {
+                let (rp, rn) = toggle_name(r);
+                !crate_meta.enable.iter().any(|e| {
+                    if e == *r {
+                        return true;
+                    }
+                    let (ep, en) = toggle_name(e);
+                    rn == en && (rp.is_empty() || ep.is_empty() || rp == ep)
+                })
+            })
             .cloned()
             .collect();
         disable.extend(crate_meta.disable.iter().cloned());

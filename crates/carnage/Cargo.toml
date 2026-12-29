@@ -40,6 +40,7 @@ allow_io = [
     "bin::stress",
     "callgraph",
     "check",
+    "compare",
     "daemon",
     "driver_client",
     "header",

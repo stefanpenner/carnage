@@ -21,6 +21,10 @@ use carnage::header::{
     compute_changed_test_filter, extract_consumer_used_symbols, prune_pub_items_for_consumer,
     strip_concrete_bodies,
 };
+use carnage::build_inputs::{BuildInputSnapshot, diff_build_inputs};
+use carnage::workspace::{
+    parse_build_script_rerun_entries, parse_build_script_rerun_files, parse_out_dir_include_suffix,
+};
 
 struct Config {
     crates: usize,
@@ -296,6 +300,58 @@ fn main() {
         used_pub_samples.push(dt);
     }
 
+    // 5. Categorical build.rs contract resolution (files + recursive dir + rerun-if-env-changed)
+    let spec_dir = root.join("spec");
+    fs::create_dir_all(spec_dir.join("nested")).unwrap();
+    let proto_file = spec_dir.join("protocol.proto");
+    let nested_shader = spec_dir.join("nested/shader.metal");
+    fs::write(&proto_file, "message Tick { int64 px = 1; }\n").unwrap();
+    fs::write(&nested_shader, "kernel void main() {}\n").unwrap();
+    let build_out = concat!(
+        "cargo:rerun-if-changed=../../spec\n",
+        "cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET\n",
+        "cargo:rerun-if-env-changed=DEVELOPER_DIR\n",
+    );
+    let crate_dir = root.join("crates/crate_0000");
+    let mut base_snap = BuildInputSnapshot::default();
+    base_snap
+        .watched_env
+        .insert("MACOSX_DEPLOYMENT_TARGET".into(), Some("15.0".into()));
+    base_snap.watched_env.insert("DEVELOPER_DIR".into(), None);
+    let mut drifted_snap = base_snap.clone();
+    drifted_snap
+        .watched_env
+        .insert("DEVELOPER_DIR".into(), Some("/Xcode".into()));
+
+    let mut out_dir_samples = Vec::with_capacity(cfg.edits);
+    for _ in 0..cfg.edits {
+        let t0 = Instant::now();
+        let suffix = parse_out_dir_include_suffix(
+            "concat!(env!(\"OUT_DIR\"), \"/proto.rs\")".parse().unwrap(),
+        );
+        let contract = parse_build_script_rerun_entries(build_out, &crate_dir);
+        let same_diff = diff_build_inputs(&base_snap, &base_snap);
+        let env_diff = diff_build_inputs(&base_snap, &drifted_snap);
+        let dt = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(suffix.as_deref(), Some("proto.rs"));
+        let c = contract.expect("categorical build.rs contract must resolve");
+        assert_eq!(c.files.len(), 2);
+        assert_eq!(c.dirs.len(), 2);
+        assert_eq!(c.env_vars.len(), 2);
+        assert!(same_diff.is_none());
+        assert!(env_diff.is_some());
+        out_dir_samples.push(dt);
+    }
+    assert!(
+        parse_build_script_rerun_entries("", &crate_dir).is_none(),
+        "build.rs with zero rerun directives must fail closed"
+    );
+    assert!(
+        parse_build_script_rerun_files("cargo:rerun-if-env-changed=PROTO_MODE\n", &crate_dir)
+            .is_none(),
+        "file-only helper stays strict on env directives"
+    );
+
     let body_p50 = percentile_ms(&mut body_samples, 0.50);
     let body_p95 = percentile_ms(&mut body_samples, 0.95);
     let test_p50 = percentile_ms(&mut test_samples, 0.50);
@@ -304,6 +360,8 @@ fn main() {
     let unused_p95 = percentile_ms(&mut unused_pub_samples, 0.95);
     let used_p50 = percentile_ms(&mut used_pub_samples, 0.50);
     let used_p95 = percentile_ms(&mut used_pub_samples, 0.95);
+    let out_dir_p50 = percentile_ms(&mut out_dir_samples, 0.50);
+    let out_dir_p95 = percentile_ms(&mut out_dir_samples, 0.95);
     let rss = current_rss_mb();
 
     println!(
@@ -322,12 +380,20 @@ fn main() {
         "used-pub   (fail-closed): p50={:.2} ms | p95={:.2} ms | 100% invalidated (0 false greens)",
         used_p50, used_p95
     );
+    println!(
+        "out-dir    (build.rs):    p50={:.2} ms | p95={:.2} ms | 100% rerun-if-changed tracked",
+        out_dir_p50, out_dir_p95
+    );
     println!("peak_rss: {:.1} MB", rss);
 
     let _ = fs::remove_dir_all(&root);
 
     if let Some(limit) = cfg.max_edit_ms {
-        let worst = body_p50.max(test_p50).max(unused_p50).max(used_p50);
+        let worst = body_p50
+            .max(test_p50)
+            .max(unused_p50)
+            .max(used_p50)
+            .max(out_dir_p50);
         if worst > limit {
             eprintln!("BUDGET BREACH: worst edit p50 ({worst:.2} ms) > --max-edit-ms ({limit:.2} ms)");
             std::process::exit(1);

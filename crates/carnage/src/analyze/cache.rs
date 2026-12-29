@@ -15,7 +15,7 @@ use crate::rules_tiered::{CrateMeta, HotFinding, WorkspaceTiers};
 use crate::tcb::UnsafeInventory;
 use crate::workspace::{CrateInfo, WorkspaceState, collect_rs_files, ensure_cache_dir};
 
-const CACHE_SCHEMA_VERSION: &str = "carnage_analyze_cache_v1";
+const CACHE_SCHEMA_VERSION: &str = "carnage_analyze_cache_v2";
 const META_CACHE_FILE: &str = "analyze_meta_v1.json";
 const AST_CACHE_FILE: &str = "analyze_ast_v1.json";
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -30,6 +30,10 @@ struct CachedMember {
     is_bin_only: bool,
     deps: Vec<String>,
     rdeps: Vec<String>,
+    #[serde(default)]
+    build_deps: Vec<String>,
+    #[serde(default)]
+    build_script_paths: Vec<PathBuf>,
     extra_test_files: Vec<PathBuf>,
 }
 
@@ -256,10 +260,14 @@ pub(super) fn try_load_meta_cache(
                 integration_test_files,
                 shared_target_files: BTreeSet::new(),
                 has_unresolved_refs: true,
+                build_deps: m.build_deps.clone(),
+                build_script_paths: m.build_script_paths.clone(),
+                renamed_deps: Vec::new(),
             },
         );
     }
 
+    let rustc_invocations = WorkspaceState::load_captured_invocations(&meta.workspace_root);
     let state = WorkspaceState {
         root: meta.workspace_root,
         target_dir: meta.target_dir,
@@ -268,7 +276,7 @@ pub(super) fn try_load_meta_cache(
         fingerprints: BTreeMap::new(),
         stamps: BTreeMap::new(),
         build_inputs: crate::build_inputs::BuildInputSnapshot::default(),
-        rustc_invocations: BTreeMap::new(),
+        rustc_invocations,
     };
     let dep_audit = DependencyAudit {
         transitive_deps: meta.dep_audit.transitive_deps,
@@ -337,6 +345,8 @@ pub(super) fn save_meta_cache(
             is_bin_only: info.is_bin_only,
             deps: info.deps.clone(),
             rdeps: info.rdeps.clone(),
+            build_deps: info.build_deps.clone(),
+            build_script_paths: info.build_script_paths.clone(),
             extra_test_files,
         });
     }

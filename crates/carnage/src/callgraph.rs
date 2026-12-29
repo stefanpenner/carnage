@@ -294,6 +294,7 @@ struct GraphCollector<'a> {
     crate_name: &'a str,
     target: &'a TestTarget,
     record_tests: bool,
+    out_dir: Option<&'a Path>,
     aliases: &'a BTreeMap<String, BTreeSet<String>>,
     active_includes: BTreeSet<PathBuf>,
     reverse_edges: &'a mut BTreeMap<String, BTreeSet<String>>,
@@ -453,10 +454,9 @@ impl GraphCollector<'_> {
                         for callee in idents {
                             self.reverse_edges.entry(callee).or_default().insert(edge_key.clone());
                         }
-                    } else if let Some(rel) = parse_include_literal(&m.mac)
-                        && let Some(dir) = file_dir
+                    } else if let Some(inc_target) =
+                        resolve_include_target(&m.mac, file_dir, self.out_dir)
                     {
-                        let inc_target = dir.join(rel);
                         let canon = fs::canonicalize(&inc_target).unwrap_or(inc_target);
                         if self.active_includes.insert(canon.clone()) {
                             if let Ok(src) = fs::read_to_string(&canon)
@@ -468,6 +468,7 @@ impl GraphCollector<'_> {
                                     crate_name: self.crate_name,
                                     target: self.target,
                                     record_tests: self.record_tests,
+                                    out_dir: self.out_dir,
                                     aliases: &inc_aliases,
                                     active_includes: self.active_includes.clone(),
                                     reverse_edges: self.reverse_edges,
@@ -489,25 +490,43 @@ impl GraphCollector<'_> {
     }
 }
 
-fn collect_included_paths(items: &[Item], file_dir: Option<&Path>, out: &mut BTreeSet<PathBuf>) {
-    let Some(dir) = file_dir else {
-        return;
-    };
+/// Unified `include!(...)` target resolver for `GraphCollector`, `collect_included_paths`,
+/// and `MacroAuditCtx`, handling both literal paths and `concat!(env!("OUT_DIR"), "/...")`.
+fn resolve_include_target(
+    mac: &syn::Macro,
+    file_dir: Option<&Path>,
+    out_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if !is_include_macro_path(&mac.path) {
+        return None;
+    }
+    if let Some(rel) = parse_include_literal(mac) {
+        return file_dir.map(|dir| dir.join(rel));
+    }
+    let suffix = crate::workspace::parse_out_dir_include_suffix(mac.tokens.clone())?;
+    out_dir.map(|dir| dir.join(suffix))
+}
+
+fn collect_included_paths(
+    items: &[Item],
+    file_dir: Option<&Path>,
+    out_dir: Option<&Path>,
+    out: &mut BTreeSet<PathBuf>,
+) {
     for item in items {
         match item {
             Item::Mod(ItemMod {
                 content: Some((_, sub)),
                 ..
-            }) => collect_included_paths(sub, Some(dir), out),
-            Item::Macro(m) => {
-                if let Some(rel) = parse_include_literal(&m.mac) {
-                    let target = dir.join(rel);
+            }) => collect_included_paths(sub, file_dir, out_dir, out),
+            Item::Macro(m) if m.ident.is_none() => {
+                if let Some(target) = resolve_include_target(&m.mac, file_dir, out_dir) {
                     let canon = fs::canonicalize(&target).unwrap_or(target);
                     if out.insert(canon.clone())
                         && let Ok(src) = fs::read_to_string(&canon)
                         && let Ok(parsed) = syn::parse_file(&src)
                     {
-                        collect_included_paths(&parsed.items, canon.parent(), out);
+                        collect_included_paths(&parsed.items, canon.parent(), out_dir, out);
                     }
                 }
             }
@@ -754,6 +773,7 @@ impl<'ast> Visit<'ast> for TestBodyMacroAuditor<'_> {
 struct MacroAuditCtx<'a> {
     simple_local_macros: &'a BTreeSet<String>,
     shadowed_builtins: &'a BTreeSet<String>,
+    out_dir: Option<&'a Path>,
     active_includes: BTreeSet<PathBuf>,
 }
 
@@ -779,18 +799,24 @@ impl MacroAuditCtx<'_> {
                 }
                 Item::Macro(m) if m.ident.is_none() => {
                     if is_include_macro_path(&m.mac.path) {
-                        let Some(rel) = parse_include_literal(&m.mac) else { return true };
-                        if let Some(dir) = file_dir {
-                            let target = dir.join(rel);
-                            if !target.is_file() { return true; }
-                            let canon = fs::canonicalize(&target).unwrap_or(target);
-                            if self.active_includes.insert(canon.clone()) {
-                                let hit = fs::read_to_string(&canon).ok().and_then(|s| syn::parse_file(&s).ok()).is_none_or(|p| {
-                                    self.has_unresolved(&p.items, in_test_scope, file_has_tests || items_contain_tests(&p.items), canon.parent())
-                                });
-                                self.active_includes.remove(&canon);
-                                if hit { return true; }
-                            }
+                        let out_dir = if self.shadowed_builtins.contains("concat")
+                            || self.shadowed_builtins.contains("env")
+                        {
+                            None
+                        } else {
+                            self.out_dir
+                        };
+                        let Some(target) = resolve_include_target(&m.mac, file_dir, out_dir) else {
+                            return true;
+                        };
+                        if !target.is_file() { return true; }
+                        let canon = fs::canonicalize(&target).unwrap_or(target);
+                        if self.active_includes.insert(canon.clone()) {
+                            let hit = fs::read_to_string(&canon).ok().and_then(|s| syn::parse_file(&s).ok()).is_none_or(|p| {
+                                self.has_unresolved(&p.items, in_test_scope, file_has_tests || items_contain_tests(&p.items), canon.parent())
+                            });
+                            self.active_includes.remove(&canon);
+                            if hit { return true; }
                         }
                     } else if is_real_proptest_macro_path(&m.mac.path)
                         && !self.shadowed_builtins.contains("proptest")
@@ -811,32 +837,50 @@ impl MacroAuditCtx<'_> {
 
 /// Detect crates containing unresolved custom macro invocations inside `#[cfg(test)]` /
 /// `#[test]` / `proptest!` strategy positions, root wrapper macros, or non-item `include!(...)`.
+/// Streams one parsed AST at a time to bound peak RSS.
 pub(crate) fn collect_unresolved_test_macro_crates(state: &WorkspaceState) -> BTreeSet<String> {
     let mut unresolved = BTreeSet::new();
     for (crate_name, cinfo) in &state.crates {
-        let mut parsed_files = Vec::new();
         let mut simple_local_macros = BTreeSet::new();
         let mut shadowed_builtins = BTreeSet::new();
+        // Pass 1a: collect shadowed builtins across crate files (one AST live at a time).
         for path in cinfo.rs_files.iter().chain(cinfo.integration_test_files.iter()) {
-            if let Ok(src) = fs::read_to_string(path) && let Ok(parsed) = syn::parse_file(&src) {
+            if let Ok(src) = fs::read_to_string(path)
+                && let Ok(parsed) = syn::parse_file(&src)
+            {
                 collect_shadowed_builtin_macros(&parsed, &mut shadowed_builtins);
-                parsed_files.push((path, parsed));
             }
         }
-        for (_, parsed) in &parsed_files {
-            collect_local_simple_macro_rules(&parsed.items, &shadowed_builtins, &mut simple_local_macros);
+        // Pass 1b: collect simple local macro_rules! definitions (one AST live at a time).
+        for path in cinfo.rs_files.iter().chain(cinfo.integration_test_files.iter()) {
+            if let Ok(src) = fs::read_to_string(path)
+                && let Ok(parsed) = syn::parse_file(&src)
+            {
+                collect_local_simple_macro_rules(
+                    &parsed.items,
+                    &shadowed_builtins,
+                    &mut simple_local_macros,
+                );
+            }
         }
+        let out_dir = state.resolved_out_dir_for_crate(cinfo);
         let mut ctx = MacroAuditCtx {
             simple_local_macros: &simple_local_macros,
             shadowed_builtins: &shadowed_builtins,
+            out_dir: out_dir.as_deref(),
             active_includes: BTreeSet::new(),
         };
-        for (path, parsed) in &parsed_files {
-            let in_test_scope = cinfo.is_integration_test_file(path);
-            let file_has_tests = in_test_scope || items_contain_tests(&parsed.items);
-            if ctx.has_unresolved(&parsed.items, in_test_scope, file_has_tests, path.parent()) {
-                unresolved.insert(crate_name.clone());
-                break;
+        // Pass 2: audit each file (one AST live at a time).
+        for path in cinfo.rs_files.iter().chain(cinfo.integration_test_files.iter()) {
+            if let Ok(src) = fs::read_to_string(path)
+                && let Ok(parsed) = syn::parse_file(&src)
+            {
+                let in_test_scope = cinfo.is_integration_test_file(path);
+                let file_has_tests = in_test_scope || items_contain_tests(&parsed.items);
+                if ctx.has_unresolved(&parsed.items, in_test_scope, file_has_tests, path.parent()) {
+                    unresolved.insert(crate_name.clone());
+                    break;
+                }
             }
         }
     }
@@ -872,25 +916,42 @@ impl CallGraph {
     pub fn build(state: &WorkspaceState) -> Self {
         let mut reverse_edges = BTreeMap::new();
         let mut tests = Vec::new();
-        // Pre-scan `include!("...")` targets so fragment files are collected under the
-        // including module's prefix rather than standalone filename prefix.
+        let crate_out_dirs: BTreeMap<&str, PathBuf> = state
+            .crates
+            .iter()
+            .filter_map(|(name, cinfo)| {
+                state
+                    .resolved_out_dir_for_crate(cinfo)
+                    .map(|dir| (name.as_str(), dir))
+            })
+            .collect();
+        // Pass 1 (streaming, 1 AST live at a time): pre-scan `include!(...)` targets
+        // (literal and `OUT_DIR`) and workspace `pub use` aliases.
         let mut included_fragments = BTreeSet::new();
-        let mut parsed_files: Vec<(&PathBuf, &String, syn::File)> = Vec::new();
+        let mut pub_aliases = BTreeMap::new();
         for (path, crate_name) in &state.file_to_crate {
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
             if let Ok(src) = fs::read_to_string(path)
                 && let Ok(file) = syn::parse_file(&src)
             {
-                collect_included_paths(&file.items, path.parent(), &mut included_fragments);
-                parsed_files.push((path, crate_name, file));
+                let out_dir = crate_out_dirs.get(crate_name.as_str()).map(PathBuf::as_path);
+                collect_included_paths(&file.items, path.parent(), out_dir, &mut included_fragments);
+                UseAliasCollector {
+                    aliases: &mut pub_aliases,
+                    pub_only: true,
+                }
+                .visit_file(&file);
             }
         }
-        let mut pub_aliases = BTreeMap::new();
-        for (_, _, file) in &parsed_files {
-            UseAliasCollector { aliases: &mut pub_aliases, pub_only: true }.visit_file(file);
-        }
-        for (path, crate_name, file) in &parsed_files {
-            let canon = fs::canonicalize(path).unwrap_or_else(|_| (*path).clone());
-            let cinfo = state.crates.get(*crate_name);
+        // Pass 2 (streaming, 1 AST live at a time): collect reverse call edges and tests.
+        for (path, crate_name) in &state.file_to_crate {
+            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+                continue;
+            }
+            let canon = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let cinfo = state.crates.get(crate_name);
             let is_independent_target = cinfo.is_some_and(|c| {
                 let canon_root =
                     fs::canonicalize(&c.src_root).unwrap_or_else(|_| c.src_root.clone());
@@ -904,13 +965,25 @@ impl CallGraph {
             if included_fragments.contains(&canon) && !is_independent_target {
                 continue;
             }
+            let Ok(src) = fs::read_to_string(path) else {
+                continue;
+            };
+            let Ok(file) = syn::parse_file(&src) else {
+                continue;
+            };
+            let out_dir = crate_out_dirs.get(crate_name.as_str()).map(PathBuf::as_path);
             let mut file_aliases = pub_aliases.clone();
-            UseAliasCollector { aliases: &mut file_aliases, pub_only: false }.visit_file(file);
+            UseAliasCollector {
+                aliases: &mut file_aliases,
+                pub_only: false,
+            }
+            .visit_file(&file);
             let mut collect = |mod_prefix: &str, target: &TestTarget, record_tests: bool| {
                 GraphCollector {
                     crate_name,
                     target,
                     record_tests,
+                    out_dir,
                     aliases: &file_aliases,
                     active_includes: BTreeSet::new(),
                     reverse_edges: &mut reverse_edges,
@@ -1021,6 +1094,10 @@ pub struct SymbolIndex {
     /// Upstream crate -> downstream crates that re-export (`pub use <dep>`) or wildcard-import
     /// (`use <dep>::*` / `use <dep>;`) it, so any changed/removed symbol fails closed to them.
     pub conservative_rdeps: BTreeMap<String, BTreeSet<String>>,
+    /// Per-crate BLAKE3 hash of opaque interface surfaces (`impl`, `pub use`, `pub const`,
+    /// `pub type`, `pub static`, `macro_rules!`, crate attrs, etc.) not individually tracked.
+    #[serde(default)]
+    pub opaque_hashes: BTreeMap<String, String>,
 }
 
 fn hash_signature(tokens: proc_macro2::TokenStream) -> String {
@@ -1044,15 +1121,25 @@ fn collect_exported_symbols(
     items: &[Item],
     mod_prefix: &str,
     out: &mut BTreeMap<String, String>,
+    opaque: &mut blake3::Hasher,
 ) {
     for item in items {
         match item {
             Item::Fn(f) if is_pub(&f.vis) => {
                 let mut tokens = proc_macro2::TokenStream::new();
+                for attr in &f.attrs {
+                    attr.to_tokens(&mut tokens);
+                }
                 f.vis.to_tokens(&mut tokens);
                 f.sig.to_tokens(&mut tokens);
+                if crate::gate::check_fn_isolation_eligibility(f).is_err() {
+                    f.block.to_tokens(&mut tokens);
+                }
                 let key = qualify_symbol(crate_name, mod_prefix, &f.sig.ident.to_string());
                 out.insert(key, hash_signature(tokens));
+            }
+            Item::Fn(f) if crate::gate::check_fn_isolation_eligibility(f).is_ok() => {
+                // Concrete private function bodies never affect downstream crates.
             }
             Item::Struct(s) if is_pub(&s.vis) => {
                 let key = qualify_symbol(crate_name, mod_prefix, &s.ident.to_string());
@@ -1081,17 +1168,28 @@ fn collect_exported_symbols(
             Item::Mod(ItemMod {
                 vis,
                 ident,
+                attrs,
                 content: Some((_, sub)),
                 ..
             }) if is_pub(vis) => {
+                for attr in attrs {
+                    opaque.update(b"PUB_MOD_ATTR:");
+                    opaque.update(attr.to_token_stream().to_string().as_bytes());
+                }
                 let next = if mod_prefix.is_empty() {
                     ident.to_string()
                 } else {
                     format!("{mod_prefix}::{ident}")
                 };
-                collect_exported_symbols(crate_name, sub, &next, out);
+                collect_exported_symbols(crate_name, sub, &next, out, opaque);
             }
-            _ => {}
+            other => {
+                opaque.update(b"OPAQUE:");
+                opaque.update(mod_prefix.as_bytes());
+                opaque.update(b":");
+                opaque.update(other.to_token_stream().to_string().as_bytes());
+                opaque.update(b"\n");
+            }
         }
     }
 }
@@ -1207,50 +1305,130 @@ impl<'ast> Visit<'ast> for ExternalPathCollector<'_> {
 }
 
 impl SymbolIndex {
+    /// Stream one `.rs` file AST at a time so peak RAM stays O(largest file) instead of O(workspace).
     pub fn build(state: &WorkspaceState) -> Self {
-        let (mut exported_hashes, mut norm_to_crate, mut parsed_files) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
-        for (path, crate_name) in &state.file_to_crate {
+        let mut norm_to_crate = BTreeMap::new();
+        let mut conservative_rdeps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (crate_name, cinfo) in &state.crates {
             norm_to_crate.insert(crate_name.replace('-', "_"), crate_name.clone());
+            if !cinfo.lib_name.is_empty() {
+                norm_to_crate.insert(cinfo.lib_name.clone(), crate_name.clone());
+            }
+            // Renamed dependencies (`alias = { package = "dep", ... }`) fail closed to `crate_name`.
+            for (alias, dep_pkg) in &cinfo.renamed_deps {
+                norm_to_crate
+                    .entry(alias.clone())
+                    .or_insert_with(|| dep_pkg.clone());
+                conservative_rdeps
+                    .entry(dep_pkg.clone())
+                    .or_default()
+                    .insert(crate_name.clone());
+            }
+        }
+        for crate_name in state.file_to_crate.values() {
+            norm_to_crate
+                .entry(crate_name.replace('-', "_"))
+                .or_insert_with(|| crate_name.clone());
+        }
+
+        let mut exported_hashes = BTreeMap::new();
+        let mut reverse_refs = BTreeMap::new();
+        let mut opaque_hashers: BTreeMap<String, blake3::Hasher> = BTreeMap::new();
+
+        for (path, crate_name) in &state.file_to_crate {
             if path.extension().and_then(|s| s.to_str()) != Some("rs")
-                || state.crates.get(crate_name).is_some_and(|c| c.is_integration_test_file(path))
+                || state
+                    .crates
+                    .get(crate_name)
+                    .is_some_and(|c| c.is_integration_test_file(path))
             {
                 continue;
             }
             if let Ok(src) = fs::read_to_string(path)
                 && let Ok(file) = syn::parse_file(&src)
             {
-                collect_exported_symbols(crate_name, &file.items, "", &mut exported_hashes);
-                parsed_files.push((crate_name.clone(), file));
+                let opaque = opaque_hashers.entry(crate_name.clone()).or_default();
+                opaque.update(b"FILE:");
+                opaque.update(path.to_string_lossy().as_bytes());
+                opaque.update(b"\n");
+                for attr in &file.attrs {
+                    opaque.update(b"CRATE_ATTR:");
+                    opaque.update(attr.to_token_stream().to_string().as_bytes());
+                    opaque.update(b"\n");
+                }
+                let mod_prefix = file_mod_prefix(state.crates.get(crate_name), path);
+                collect_exported_symbols(
+                    crate_name,
+                    &file.items,
+                    &mod_prefix,
+                    &mut exported_hashes,
+                    opaque,
+                );
+                ExternalPathCollector {
+                    norm_to_crate: &norm_to_crate,
+                    current_crate: crate_name,
+                    reverse_refs: &mut reverse_refs,
+                    conservative_rdeps: &mut conservative_rdeps,
+                }
+                .visit_file(&file);
             }
         }
-        let (mut reverse_refs, mut conservative_rdeps) = (BTreeMap::new(), BTreeMap::new());
-        for (crate_name, file) in &parsed_files {
-            ExternalPathCollector {
-                norm_to_crate: &norm_to_crate, current_crate: crate_name,
-                reverse_refs: &mut reverse_refs, conservative_rdeps: &mut conservative_rdeps,
-            }.visit_file(file);
+        let opaque_hashes = opaque_hashers
+            .into_iter()
+            .map(|(k, h)| (k, h.finalize().to_hex().to_string()))
+            .collect();
+        Self {
+            exported_hashes,
+            reverse_refs,
+            conservative_rdeps,
+            opaque_hashes,
         }
-        Self { exported_hashes, reverse_refs, conservative_rdeps }
     }
+}
+
+/// Returns `true` if any crate's opaque interface surface (`impl`, `pub use`, `pub const`,
+/// `pub type`, `macro_rules!`, crate attrs, etc.) changed between `old` and `new`.
+pub fn has_opaque_symbol_change(old: &SymbolIndex, new: &SymbolIndex) -> bool {
+    old.opaque_hashes != new.opaque_hashes
 }
 
 /// Returns all crates that MUST be re-checked when exported symbols change between `old` and `new`.
 pub fn impacted_crates_for_symbol_diff(old: &SymbolIndex, new: &SymbolIndex) -> BTreeSet<String> {
     let mut impacted = BTreeSet::new();
     for sym in new.exported_hashes.keys() {
-        if !old.exported_hashes.contains_key(sym) && let Some((defining_crate, _)) = sym.split_once("::") {
+        if !old.exported_hashes.contains_key(sym)
+            && let Some((defining_crate, _)) = sym.split_once("::")
+        {
             impacted.insert(defining_crate.to_string());
+            for rdeps in [
+                old.conservative_rdeps.get(defining_crate),
+                new.conservative_rdeps.get(defining_crate),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                impacted.extend(rdeps.iter().cloned());
+            }
         }
     }
     for (sym, old_hash) in &old.exported_hashes {
         if new.exported_hashes.get(sym) != Some(old_hash) {
             if let Some((defining_crate, _)) = sym.split_once("::") {
                 impacted.insert(defining_crate.to_string());
-                for rdeps in [old.conservative_rdeps.get(defining_crate), new.conservative_rdeps.get(defining_crate)].into_iter().flatten() {
+                for rdeps in [
+                    old.conservative_rdeps.get(defining_crate),
+                    new.conservative_rdeps.get(defining_crate),
+                ]
+                .into_iter()
+                .flatten()
+                {
                     impacted.extend(rdeps.iter().cloned());
                 }
             }
-            for refs in [old.reverse_refs.get(sym), new.reverse_refs.get(sym)].into_iter().flatten() {
+            for refs in [old.reverse_refs.get(sym), new.reverse_refs.get(sym)]
+                .into_iter()
+                .flatten()
+            {
                 impacted.extend(refs.iter().cloned());
             }
         }

@@ -1823,3 +1823,203 @@ fn analyze_cache_matches_cold_and_invalidates_on_edits() {
     let _ = fs::remove_dir_all(&cache_dir);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn fast_pack_build_velocity_rules_detect_pathological_patterns_and_respect_toggles() {
+    let ws = std::env::temp_dir().join(format!(
+        "carnage_fast_build_rules_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&ws);
+    fs::create_dir_all(ws.join("spec")).unwrap();
+    fs::write(ws.join("spec/a.proto"), "message A {}\n").unwrap();
+
+    // Workspace with `packs = ["fast"]`:
+    // - `clean_gen`: clean `build.rs` with `rerun-if-changed` + valid `OUT_DIR` `include!` -> 0 findings!
+    // - `dedicated_build`: tiny crate used ONLY in `[build-dependencies]` -> 0 findings!
+    // - `shared_rt`: runtime crate used in BOTH `[dependencies]` and `[build-dependencies]` -> `build_dep_shared_crate`!
+    // - `no_rerun`: `build.rs` with zero `rerun-if-*` directives -> `build_script_no_rerun`!
+    // - `broad_watch`: `build.rs` watching `.` -> `build_script_broad_watch`!
+    // - `dyn_inc`: `include!(my_macro!())` -> `dynamic_include`!
+    fs::write(
+        ws.join("Cargo.toml"),
+        concat!(
+            "[workspace]\n",
+            "resolver = \"2\"\n",
+            "members = [\"clean_gen\", \"dedicated_build\", \"shared_rt\", \"no_rerun\", \"broad_watch\", \"dyn_inc\"]\n",
+            "\n[workspace.metadata.carnage]\n",
+            "packs = [\"fast\"]\n",
+        ),
+    )
+    .unwrap();
+
+    // dedicated_build
+    fs::create_dir_all(ws.join("dedicated_build/src")).unwrap();
+    fs::write(
+        ws.join("dedicated_build/Cargo.toml"),
+        "[package]\nname = \"dedicated_build\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("dedicated_build/src/lib.rs"),
+        "pub fn gen() -> &'static str { \"pub const X: i32 = 1;\" }\n",
+    )
+    .unwrap();
+
+    // shared_rt
+    fs::create_dir_all(ws.join("shared_rt/src")).unwrap();
+    fs::write(
+        ws.join("shared_rt/Cargo.toml"),
+        "[package]\nname = \"shared_rt\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("shared_rt/src/lib.rs"),
+        "pub fn helper() -> i32 { 1 }\n",
+    )
+    .unwrap();
+
+    // clean_gen (uses dedicated_build + shared_rt as normal dep, clean build.rs + OUT_DIR include!)
+    fs::create_dir_all(ws.join("clean_gen/src")).unwrap();
+    fs::write(
+        ws.join("clean_gen/Cargo.toml"),
+        concat!(
+            "[package]\nname = \"clean_gen\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+            "[dependencies]\nshared_rt = { path = \"../shared_rt\" }\n",
+            "[build-dependencies]\ndedicated_build = { path = \"../dedicated_build\" }\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("clean_gen/build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=../spec/a.proto\"); }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("clean_gen/src/lib.rs"),
+        "include!(concat!(env!(\"OUT_DIR\"), \"/proto.rs\"));\npub fn ok() -> i32 { shared_rt::helper() }\n",
+    )
+    .unwrap();
+
+    // no_rerun (pulls shared_rt into [build-dependencies] AND has zero rerun directives!)
+    fs::create_dir_all(ws.join("no_rerun/src")).unwrap();
+    fs::write(
+        ws.join("no_rerun/Cargo.toml"),
+        concat!(
+            "[package]\nname = \"no_rerun\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+            "[build-dependencies]\nshared_rt = { path = \"../shared_rt\" }\n",
+        ),
+    )
+    .unwrap();
+    fs::write(ws.join("no_rerun/build.rs"), "fn main() {}\n").unwrap();
+    fs::write(ws.join("no_rerun/src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+
+    // broad_watch
+    fs::create_dir_all(ws.join("broad_watch/src")).unwrap();
+    fs::write(
+        ws.join("broad_watch/Cargo.toml"),
+        "[package]\nname = \"broad_watch\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("broad_watch/build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=.\"); }\n",
+    )
+    .unwrap();
+    fs::write(ws.join("broad_watch/src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+
+    // dyn_inc
+    fs::create_dir_all(ws.join("dyn_inc/src")).unwrap();
+    fs::write(
+        ws.join("dyn_inc/Cargo.toml"),
+        "[package]\nname = \"dyn_inc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("dyn_inc/src/lib.rs"),
+        "include!(custom_path!());\npub fn f() -> i32 { 1 }\n",
+    )
+    .unwrap();
+
+    let rep = run_analyze(&ws).unwrap();
+    let expected = BTreeSet::from([
+        "fast broad_watch::build_script_broad_watch".to_string(),
+        "fast dyn_inc::dynamic_include".to_string(),
+        "fast no_rerun::build_script_no_rerun".to_string(),
+        "fast shared_rt::build_dep_shared_crate".to_string(),
+    ]);
+    assert_eq!(
+        rep.tiered_safe_keys, expected,
+        "exact 4 pathological fast build rules must fire with 0 FPs on clean_gen/dedicated_build"
+    );
+
+    // Warm analyze cache must produce the exact same findings!
+    let warm = run_analyze(&ws).unwrap();
+    assert_eq!(warm.tiered_safe_keys, expected);
+
+    // Per-crate disable silences ONLY `no_rerun` while leaving all other findings intact.
+    fs::write(
+        ws.join("no_rerun/Cargo.toml"),
+        concat!(
+            "[package]\nname = \"no_rerun\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+            "[build-dependencies]\nshared_rt = { path = \"../shared_rt\" }\n",
+            "[package.metadata.carnage]\ndisable = [\"build_script_no_rerun\"]\n",
+        ),
+    )
+    .unwrap();
+    let per_crate_disabled = run_analyze(&ws).unwrap();
+    assert!(
+        !per_crate_disabled
+            .tiered_safe_keys
+            .contains("fast no_rerun::build_script_no_rerun")
+    );
+    assert!(
+        per_crate_disabled
+            .tiered_safe_keys
+            .contains("fast broad_watch::build_script_broad_watch")
+    );
+    assert!(
+        per_crate_disabled
+            .tiered_safe_keys
+            .contains("fast dyn_inc::dynamic_include")
+    );
+
+    // Workspace-level disable suppresses globally, while crate-level `enable` overrides it.
+    fs::write(
+        ws.join("Cargo.toml"),
+        concat!(
+            "[workspace]\n",
+            "resolver = \"2\"\n",
+            "members = [\"clean_gen\", \"dedicated_build\", \"shared_rt\", \"no_rerun\", \"broad_watch\", \"dyn_inc\"]\n",
+            "\n[workspace.metadata.carnage]\n",
+            "packs = [\"fast\"]\n",
+            "disable = [\"build_script_no_rerun\", \"dynamic_include\"]\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("no_rerun/Cargo.toml"),
+        concat!(
+            "[package]\nname = \"no_rerun\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+            "[build-dependencies]\nshared_rt = { path = \"../shared_rt\" }\n",
+            "[package.metadata.carnage]\nenable = [\"fast::build_script_no_rerun\"]\n",
+        ),
+    )
+    .unwrap();
+    let overridden = run_analyze(&ws).unwrap();
+    assert!(
+        overridden
+            .tiered_safe_keys
+            .contains("fast no_rerun::build_script_no_rerun"),
+        "crate-level enable must override workspace disable"
+    );
+    assert!(
+        !overridden
+            .tiered_safe_keys
+            .contains("fast dyn_inc::dynamic_include"),
+        "workspace disable must suppress dynamic_include"
+    );
+
+    let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+    let _ = fs::remove_dir_all(&ws);
+}

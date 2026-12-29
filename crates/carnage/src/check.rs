@@ -196,6 +196,25 @@ pub fn run_cargo_check_with_capture_with_color(
     root: &Path,
     color: bool,
 ) -> Result<(bool, String), String> {
+    run_cargo_check_with_capture_opts(root, None, color, None)
+}
+
+/// Apply the CLI client's environment to a fallback `cargo` `Command` so both build-affecting
+/// variables (`RUSTFLAGS`, `RUSTUP_TOOLCHAIN`) and arbitrary `rerun-if-env-changed` variables
+/// (`DYN_VAL`, etc.) match the caller's environment rather than the daemon's startup environment.
+pub fn apply_build_env(cmd: &mut Command, env_map: &BTreeMap<String, String>) {
+    cmd.env_clear();
+    for (k, v) in env_map {
+        cmd.env(k, v);
+    }
+}
+
+pub fn run_cargo_check_with_capture_opts(
+    root: &Path,
+    package: Option<&str>,
+    color: bool,
+    client_env: Option<&BTreeMap<String, String>>,
+) -> Result<(bool, String), String> {
     let cache = ensure_cache_dir(root)?;
     let cap_dir = WorkspaceState::capture_dir(root);
     fs::create_dir_all(&cap_dir).map_err(|e| format!("create capture dir: {e}"))?;
@@ -204,10 +223,8 @@ pub fn run_cargo_check_with_capture_with_color(
     let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = Command::new("cargo");
     cmd.arg("check");
-    if let Ok(pkg) = env::var("CARNAGE_PACKAGE")
-        && !pkg.is_empty()
-    {
-        cmd.args(["-p", &pkg]);
+    if let Some(pkg) = package.filter(|p| !p.is_empty()) {
+        cmd.args(["-p", pkg]);
     } else {
         let is_member_only = fs::read_to_string(root.join("Cargo.toml"))
             .is_ok_and(|s| s.contains("[package]") && !s.contains("[workspace]"));
@@ -221,9 +238,12 @@ pub fn run_cargo_check_with_capture_with_color(
     if color {
         cmd.arg("--color=always");
     }
+    cmd.current_dir(root);
+    if let Some(env_map) = client_env {
+        apply_build_env(&mut cmd, env_map);
+    }
     apply_cached_macos_sdkroot(&mut cmd);
     let out = cmd
-        .current_dir(root)
         .env("CARGO_TARGET_DIR", &capture_target)
         .env("RUSTC_WRAPPER", "")
         .env("CARGO_BUILD_RUSTC_WRAPPER", "")
@@ -242,21 +262,88 @@ pub fn run_cargo_check_with_capture_with_color(
 
 /// Run T1 body-only interface hash gate + isolated rustc metadata check (or full fallback).
 pub fn run_check(workspace_dir: &Path) -> Result<CheckReport, String> {
-    run_check_with_color(workspace_dir, false)
+    run_check_scoped_with_color(workspace_dir, None, false)
 }
 
 pub fn run_check_with_color(workspace_dir: &Path, color: bool) -> Result<CheckReport, String> {
+    run_check_scoped_with_color(workspace_dir, None, color)
+}
+
+fn push_qualified_item(out: &mut Vec<String>, crate_name: &str, item: &str) {
+    let mut s = String::with_capacity(crate_name.len() + 2 + item.len());
+    s.push_str(crate_name);
+    s.push_str("::");
+    s.push_str(item);
+    out.push(s);
+}
+
+fn push_reason_with_path(prefix: &str, path: &Path) -> String {
+    let disp = path.to_string_lossy();
+    let mut s = String::with_capacity(prefix.len() + disp.len());
+    s.push_str(prefix);
+    s.push_str(&disp);
+    s
+}
+
+pub fn run_check_scoped_with_color(
+    workspace_dir: &Path,
+    package: Option<&str>,
+    color: bool,
+) -> Result<CheckReport, String> {
     let total_t0 = Instant::now();
     let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
 
     let Some(mut state) = WorkspaceState::load_cached(&root) else {
-        return cold_full_check(&root, "cold cache (no cached state.json)", total_t0, color);
+        return cold_full_check(
+            &root,
+            package,
+            "cold cache (no cached state.json)",
+            total_t0,
+            color,
+        );
     };
 
     let gate_t0 = Instant::now();
     let curr_build_inputs = state.current_build_inputs();
     if let Some(reason) = diff_build_inputs(&state.build_inputs, &curr_build_inputs) {
-        return cold_full_check(&root, &reason, total_t0, color);
+        return cold_full_check(&root, package, &reason, total_t0, color);
+    }
+
+    let scope_closure: Option<std::collections::BTreeSet<String>> = if let Some(pkg) = package {
+        if !state.crates.contains_key(pkg) {
+            return cold_full_check(
+                &root,
+                package,
+                &format!("unknown package in cached state: {pkg}"),
+                total_t0,
+                color,
+            );
+        }
+        let mut closure = std::collections::BTreeSet::new();
+        closure.insert(pkg.to_string());
+        closure.extend(state.transitive_deps(pkg));
+        Some(closure)
+    } else {
+        None
+    };
+
+    // Fail closed if any crate in scope has dynamic/missing `include!(...)` or unresolved `#[path]`.
+    for (cname, cinfo) in &state.crates {
+        if scope_closure
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(cname))
+        {
+            continue;
+        }
+        if cinfo.has_unresolved_refs {
+            return cold_full_check(
+                &root,
+                package,
+                "crate has dynamic include or unresolved #[path]",
+                total_t0,
+                color,
+            );
+        }
     }
 
     let mut edited_crates = Vec::new();
@@ -267,44 +354,68 @@ pub fn run_check_with_color(workspace_dir: &Path, color: bool) -> Result<CheckRe
     let mut updated_fps = Vec::new();
 
     for (path, crate_name) in &state.file_to_crate {
+        if scope_closure
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(crate_name))
+        {
+            continue;
+        }
         let Some(new_stamp) = read_file_stamp(path) else {
-            return cold_full_check(
-                &root,
-                &format!("file removed or unreadable: {}", path.display()),
-                total_t0,
-                color,
-            );
+            let msg = push_reason_with_path("file removed or unreadable: ", path);
+            return cold_full_check(&root, package, &msg, total_t0, color);
         };
         if state.stamps.get(path) == Some(&new_stamp) {
             continue;
         }
+        let is_shared_or_non_rs = path.extension().and_then(|s| s.to_str()) != Some("rs")
+            || state
+                .crates
+                .get(crate_name)
+                .is_some_and(|c| c.shared_target_files.contains(path));
+        if is_shared_or_non_rs {
+            let msg = push_reason_with_path("included or generator input file changed: ", path);
+            return cold_full_check(&root, package, &msg, total_t0, color);
+        }
         let Ok(src) = fs::read_to_string(path) else {
+            let msg = push_reason_with_path("file unreadable: ", path);
+            return cold_full_check(&root, package, &msg, total_t0, color);
+        };
+        let curr_fp = match fingerprint_source(&src) {
+            Ok(fp) => fp,
+            Err(_) => {
+                let msg = push_reason_with_path("parse error in ", path);
+                return cold_full_check(&root, package, &msg, total_t0, color);
+            }
+        };
+        let Some(prev_fp) = state.fingerprints.get(path) else {
             return cold_full_check(
                 &root,
-                &format!("file unreadable: {}", path.display()),
+                package,
+                "new file missing fingerprint",
                 total_t0,
                 color,
             );
         };
-        let curr_fp = match fingerprint_source(&src) {
-            Ok(fp) => fp,
-            Err(e) => {
-                return cold_full_check(
-                    &root,
-                    &format!("parse error in {}: {e}", path.display()),
-                    total_t0,
-                    color,
-                );
-            }
-        };
-        let Some(prev_fp) = state.fingerprints.get(path) else {
-            return cold_full_check(&root, "new file missing fingerprint", total_t0, color);
-        };
+        if !prev_fp.external_refs_hash.is_empty()
+            && prev_fp.external_refs_hash != curr_fp.external_refs_hash
+        {
+            let msg = push_reason_with_path("external refs changed in ", path);
+            return cold_full_check(&root, package, &msg, total_t0, color);
+        }
         match evaluate_gate(prev_fp, &curr_fp) {
             GateDecision::NoChange => {
                 updated_fps.push((path.clone(), curr_fp, new_stamp));
             }
             GateDecision::BodyOnly { changed_fns: fns } => {
+                if state.has_build_rdeps(crate_name) {
+                    return cold_full_check(
+                        &root,
+                        package,
+                        "build-dependency crate edited",
+                        total_t0,
+                        color,
+                    );
+                }
                 has_body_edits = true;
                 if !edited_crates.contains(crate_name) {
                     edited_crates.push(crate_name.clone());
@@ -314,7 +425,7 @@ pub fn run_check_with_color(workspace_dir: &Path, color: bool) -> Result<CheckRe
                     .or_default()
                     .push(path.clone());
                 for f in fns {
-                    changed_fns.push(format!("{crate_name}::{f}"));
+                    push_qualified_item(&mut changed_fns, crate_name, &f);
                 }
                 updated_fps.push((path.clone(), curr_fp, new_stamp));
             }
@@ -330,12 +441,12 @@ pub fn run_check_with_color(workspace_dir: &Path, color: bool) -> Result<CheckRe
                     .or_default()
                     .push(path.clone());
                 for t in tests {
-                    changed_fns.push(format!("{crate_name}::{t}"));
+                    push_qualified_item(&mut changed_fns, crate_name, &t);
                 }
                 updated_fps.push((path.clone(), curr_fp, new_stamp));
             }
             GateDecision::Fallback { reason } => {
-                return cold_full_check(&root, &reason, total_t0, color);
+                return cold_full_check(&root, package, &reason, total_t0, color);
             }
         }
     }
@@ -368,7 +479,7 @@ pub fn run_check_with_color(workspace_dir: &Path, color: bool) -> Result<CheckRe
     let mut combined_stderr = String::new();
     for cname in &edited_crates {
         let Some(cinfo) = state.crates.get(cname) else {
-            return cold_full_check(&root, "unknown crate in state", total_t0, color);
+            return cold_full_check(&root, package, "unknown crate in state", total_t0, color);
         };
         for rdep in state.transitive_rdeps(cname) {
             if !edited_crates.contains(&rdep) && !skipped_rdeps.contains(&rdep) {
@@ -626,15 +737,18 @@ fn find_dep_artifact(deps_dir: &Path, lib_name: &str) -> Option<PathBuf> {
 
 fn cold_full_check(
     root: &Path,
+    package: Option<&str>,
     reason: &str,
     total_t0: Instant,
     color: bool,
 ) -> Result<CheckReport, String> {
     let rustc_t0 = Instant::now();
-    let (ok, stderr) = run_cargo_check_with_capture_with_color(root, color)?;
+    let (ok, stderr) = run_cargo_check_with_capture_opts(root, package, color, None)?;
     let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
 
-    if ok {
+    // Only persist workspace-wide `state.json` after a full workspace check so a `-p <pkg>`
+    // check never certifies unrelated dirty workspace files.
+    if ok && package.is_none() {
         let state = WorkspaceState::discover(root)?;
         state.save()?;
     }

@@ -91,6 +91,7 @@ fn ensure_daemon(ws_dir: &std::path::Path) -> Result<(), String> {
         .arg("daemon")
         .arg("-w")
         .arg(ws_dir)
+        .env_remove("CARNAGE_PACKAGE")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(stderr_stdio)
@@ -117,6 +118,8 @@ fn ensure_daemon(ws_dir: &std::path::Path) -> Result<(), String> {
         log.trim()
     ))
 }
+
+mod compare;
 
 fn main() -> ExitCode {
     if let Some(code) = check::maybe_run_rustc_wrapper() {
@@ -146,15 +149,10 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Some(ref pkg) = opts.package {
-        // SAFETY: single-threaded CLI arg parsing before any threads spawn.
-        unsafe { env::set_var("CARNAGE_PACKAGE", pkg) };
-    }
-
     let CliOptions {
         cmd,
         ws_dir,
-        package: _,
+        package,
         json_out,
         card_out,
         tcb_crates: core_crates,
@@ -182,6 +180,9 @@ fn main() -> ExitCode {
         seed_test,
         live_check,
     } = *opts;
+    let pkg = package.or_else(|| env::var("CARNAGE_PACKAGE").ok().filter(|s| !s.is_empty()));
+    let client_env: Option<std::collections::BTreeMap<String, String>> =
+        Some(env::vars().collect());
     let cmd = cmd.as_str();
 
     match cmd {
@@ -371,24 +372,28 @@ fn main() -> ExitCode {
         "check" => {
             let is_tty = std::io::stderr().is_terminal();
             let color = !json_out && is_tty;
-            let req = match env::var("CARNAGE_PACKAGE") {
-                Ok(pkg) if !pkg.is_empty() => DaemonRequest::CheckScoped {
-                    package: pkg,
+            let req = match &pkg {
+                Some(p) => DaemonRequest::CheckScoped {
+                    package: p.clone(),
                     color,
+                    client_env: client_env.clone(),
                 },
-                _ => DaemonRequest::Check { color },
+                None => DaemonRequest::Check {
+                    color,
+                    client_env: client_env.clone(),
+                },
             };
             let (report_res, driver_health) = match daemon::send_request(&ws_dir, &req) {
                 Ok(resp) => match resp.into_check() {
                     Ok((rep, health)) => (Ok(rep), health),
                     Err(Some(e)) => (Err(e), DaemonDriverHealth::Unknown),
                     Err(None) => (
-                        check::run_check_with_color(&ws_dir, color),
+                        check::run_check_scoped_with_color(&ws_dir, pkg.as_deref(), color),
                         DaemonDriverHealth::Unknown,
                     ),
                 },
                 Err(_) => (
-                    check::run_check_with_color(&ws_dir, color),
+                    check::run_check_scoped_with_color(&ws_dir, pkg.as_deref(), color),
                     DaemonDriverHealth::Unknown,
                 ),
             };
@@ -434,17 +439,19 @@ fn main() -> ExitCode {
             let is_tty = std::io::stdout().is_terminal();
             let stream = !json_out;
             let color = !json_out && is_tty;
-            let req = match env::var("CARNAGE_PACKAGE") {
-                Ok(pkg) if !pkg.is_empty() => DaemonRequest::TestScoped {
-                    package: pkg,
+            let req = match &pkg {
+                Some(p) => DaemonRequest::TestScoped {
+                    package: p.clone(),
                     test_args,
                     stream,
                     color,
+                    client_env: client_env.clone(),
                 },
-                _ => DaemonRequest::Test {
+                None => DaemonRequest::Test {
                     test_args,
                     stream,
                     color,
+                    client_env: client_env.clone(),
                 },
             };
             let mut streamed_any = false;
@@ -517,7 +524,6 @@ fn main() -> ExitCode {
             }
         }
         "run" => {
-            let pkg = env::var("CARNAGE_PACKAGE").ok().filter(|s| !s.is_empty());
             let target_bin = bin_name.clone().or_else(|| pkg.clone());
             let bypass_debug_shortcut = cargo_extra_args.iter().any(|a| {
                 a == "--release"
@@ -541,8 +547,12 @@ fn main() -> ExitCode {
                 Some(p) => DaemonRequest::CheckScoped {
                     package: p.clone(),
                     color,
+                    client_env: client_env.clone(),
                 },
-                None => DaemonRequest::Check { color },
+                None => DaemonRequest::Check {
+                    color,
+                    client_env: client_env.clone(),
+                },
             };
             if !bypass_debug_shortcut
                 && let Ok(resp) = daemon::send_request(&ws_dir, &req)
@@ -596,7 +606,6 @@ fn main() -> ExitCode {
             }
         }
         "clippy" => {
-            let pkg = env::var("CARNAGE_PACKAGE").ok().filter(|s| !s.is_empty());
             let mut cmd = Command::new("cargo");
             cmd.arg("clippy").current_dir(&ws_dir);
             if let Some(ref p) = pkg {
@@ -620,267 +629,13 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "compare" => {
-            let pkg = env::var("CARNAGE_PACKAGE").ok().filter(|s| !s.is_empty());
-            let state = match workspace::WorkspaceState::discover(&ws_dir) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("carnage compare discover error: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            // Warm up cargo + carnage once so both start from warm caches.
-            let mut warm_cargo = Command::new("cargo");
-            warm_cargo.arg("check").current_dir(&ws_dir);
-            if let Some(ref p) = pkg {
-                warm_cargo.arg("-p").arg(p);
-            }
-            let _ = warm_cargo.output();
-            let _ = ensure_daemon(&ws_dir);
-
-            // Scenario 1: No-change check
-            let t0 = std::time::Instant::now();
-            let mut c1 = Command::new("cargo");
-            c1.arg("check").current_dir(&ws_dir);
-            if let Some(ref p) = pkg {
-                c1.arg("-p").arg(p);
-            }
-            let _ = c1.output();
-            let cargo_nochange_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-            let req = match &pkg {
-                Some(p) => DaemonRequest::CheckScoped {
-                    package: p.clone(),
-                    color: false,
-                },
-                None => DaemonRequest::Check { color: false },
-            };
-            let t1 = std::time::Instant::now();
-            let _ = daemon::send_request(&ws_dir, &req);
-            let carnage_nochange_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-            // Scenario 2: Find an eligible concrete fn body, inject `let _ = 0;`, measure both, restore.
-            let mut target_edit: Option<(PathBuf, String, String)> = None;
-            'find_fn: for (cname, cinfo) in &state.crates {
-                if let Some(ref p) = pkg
-                    && cname != p
-                {
-                    continue;
-                }
-                for fpath in &cinfo.rs_files {
-                    let Ok(orig) = std::fs::read_to_string(fpath) else {
-                        continue;
-                    };
-                    let search_region = orig.split("#[cfg(test)]").next().unwrap_or(&orig);
-                    if let Some(fn_pos) = search_region.find("pub fn ")
-                        && let Some(rel_brace) = search_region[fn_pos..].find("{\n")
-                    {
-                        let pos = fn_pos + rel_brace;
-                        let mut edited = String::with_capacity(orig.len() + 16);
-                        edited.push_str(&orig[..pos + 2]);
-                        edited.push_str("    let _ = 0;\n");
-                        edited.push_str(&orig[pos + 2..]);
-                        if let (Ok(fp1), Ok(fp2)) = (
-                            carnage::gate::fingerprint_source(&orig),
-                            carnage::gate::fingerprint_source(&edited),
-                        ) && matches!(
-                            carnage::gate::evaluate_gate(&fp1, &fp2),
-                            carnage::gate::GateDecision::BodyOnly { .. }
-                        ) {
-                            target_edit = Some((fpath.clone(), orig, edited));
-                            break 'find_fn;
-                        }
-                    }
-                }
-            }
-
-            let (
-                cargo_body_ms,
-                carnage_body_ms,
-                cargo_err_ms,
-                carnage_err_ms,
-                err_caught,
-                cargo_unused_sig_ms,
-                carnage_unused_sig_ms,
-                cargo_used_sig_ms,
-                carnage_used_sig_ms,
-            ) = if let Some((fpath, orig, edited)) = target_edit {
-                let _ = std::fs::write(&fpath, &edited);
-                let tb0 = std::time::Instant::now();
-                let _ = daemon::send_request(&ws_dir, &req);
-                let cr_ms = tb0.elapsed().as_secs_f64() * 1000.0;
-
-                // Re-write edited file so cargo sees a fresh mtime.
-                let _ = std::fs::write(&fpath, &edited);
-                let tb1 = std::time::Instant::now();
-                let mut c2 = Command::new("cargo");
-                c2.arg("check").current_dir(&ws_dir);
-                if let Some(ref p) = pkg {
-                    c2.arg("-p").arg(p);
-                }
-                let _ = c2.output();
-                let cg_ms = tb1.elapsed().as_secs_f64() * 1000.0;
-
-                // Scenario 3: Real type error (E0308) inside the same concrete fn body.
-                let err_src = edited.replacen(
-                    "    let _ = 0;\n",
-                    "    let _: usize = \"carnage_type_error\";\n",
-                    1,
-                );
-                let _ = std::fs::write(&fpath, &err_src);
-                let te0 = std::time::Instant::now();
-                let cr_err_res = daemon::send_request(&ws_dir, &req);
-                let cr_err_ms = te0.elapsed().as_secs_f64() * 1000.0;
-                let caught = cr_err_res
-                    .ok()
-                    .and_then(|resp| resp.into_check().ok())
-                    .is_some_and(|(r, _)| !r.ok);
-
-                let _ = std::fs::write(&fpath, &err_src);
-                let te1 = std::time::Instant::now();
-                let mut c3 = Command::new("cargo");
-                c3.arg("check").current_dir(&ws_dir);
-                if let Some(ref p) = pkg {
-                    c3.arg("-p").arg(p);
-                }
-                let _ = c3.output();
-                let cg_err_ms = te1.elapsed().as_secs_f64() * 1000.0;
-
-                // Scenario 4: Unused pub fn signature edit (cutoff helps: skips unrelated rdeps).
-                let unused_sig_src = format!(
-                    "{orig}\n#[allow(dead_code)]\npub fn __carnage_cmp_unused(x: i32) -> i32 {{ x + 1 }}\n"
-                );
-                let _ = std::fs::write(&fpath, &unused_sig_src);
-                let tu0 = std::time::Instant::now();
-                let _ = daemon::send_request(&ws_dir, &req);
-                let cr_unused_ms = tu0.elapsed().as_secs_f64() * 1000.0;
-
-                let _ = std::fs::write(&fpath, &unused_sig_src);
-                let tu1 = std::time::Instant::now();
-                let mut c4 = Command::new("cargo");
-                c4.arg("check").current_dir(&ws_dir);
-                if let Some(ref p) = pkg {
-                    c4.arg("-p").arg(p);
-                }
-                let _ = c4.output();
-                let cg_unused_ms = tu1.elapsed().as_secs_f64() * 1000.0;
-
-                // Scenario 5: Used pub fn signature edit (cutoff fails closed -> full check).
-                let used_sig_src = orig.replacen("pub fn ", "#[inline]\npub fn ", 1);
-                let _ = std::fs::write(&fpath, &used_sig_src);
-                let ts0 = std::time::Instant::now();
-                let _ = daemon::send_request(&ws_dir, &req);
-                let cr_used_ms = ts0.elapsed().as_secs_f64() * 1000.0;
-
-                let _ = std::fs::write(&fpath, &used_sig_src);
-                let ts1 = std::time::Instant::now();
-                let mut c5 = Command::new("cargo");
-                c5.arg("check").current_dir(&ws_dir);
-                if let Some(ref p) = pkg {
-                    c5.arg("-p").arg(p);
-                }
-                let _ = c5.output();
-                let cg_used_ms = ts1.elapsed().as_secs_f64() * 1000.0;
-
-                // Always restore original file bytes.
-                let _ = std::fs::write(&fpath, &orig);
-                (
-                    Some(cg_ms),
-                    Some(cr_ms),
-                    Some(cg_err_ms),
-                    Some(cr_err_ms),
-                    caught,
-                    Some(cg_unused_ms),
-                    Some(cr_unused_ms),
-                    Some(cg_used_ms),
-                    Some(cr_used_ms),
-                )
-            } else {
-                (None, None, None, None, false, None, None, None, None)
-            };
-
-            if json_out {
-                println!(
-                    "{{\"no_change\":{{\"cargo_ms\":{:.2},\"carnage_ms\":{:.2},\"speedup\":{:.2}}},\"body_edit\":{{\"cargo_ms\":{},\"carnage_ms\":{}}},\"type_error\":{{\"cargo_ms\":{},\"carnage_ms\":{},\"caught\":{}}},\"unused_pub_sig\":{{\"cargo_ms\":{},\"carnage_ms\":{}}},\"used_pub_sig\":{{\"cargo_ms\":{},\"carnage_ms\":{}}}}}",
-                    cargo_nochange_ms,
-                    carnage_nochange_ms,
-                    cargo_nochange_ms / carnage_nochange_ms.max(0.01),
-                    cargo_body_ms
-                        .map(|v| format!("{v:.2}"))
-                        .unwrap_or_else(|| "null".into()),
-                    carnage_body_ms
-                        .map(|v| format!("{v:.2}"))
-                        .unwrap_or_else(|| "null".into()),
-                    cargo_err_ms
-                        .map(|v| format!("{v:.2}"))
-                        .unwrap_or_else(|| "null".into()),
-                    carnage_err_ms
-                        .map(|v| format!("{v:.2}"))
-                        .unwrap_or_else(|| "null".into()),
-                    err_caught,
-                    cargo_unused_sig_ms
-                        .map(|v| format!("{v:.2}"))
-                        .unwrap_or_else(|| "null".into()),
-                    carnage_unused_sig_ms
-                        .map(|v| format!("{v:.2}"))
-                        .unwrap_or_else(|| "null".into()),
-                    cargo_used_sig_ms
-                        .map(|v| format!("{v:.2}"))
-                        .unwrap_or_else(|| "null".into()),
-                    carnage_used_sig_ms
-                        .map(|v| format!("{v:.2}"))
-                        .unwrap_or_else(|| "null".into()),
-                );
-            } else {
-                println!("=== carnage compare ({}) ===", ws_dir.display());
-                println!(
-                    "| Scenario                          | cargo check | carnage check | Speedup |"
-                );
-                println!(
-                    "|-----------------------------------|------------:|--------------:|--------:|"
-                );
-                println!(
-                    "| No-change check                   | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
-                    cargo_nochange_ms,
-                    carnage_nochange_ms,
-                    cargo_nochange_ms / carnage_nochange_ms.max(0.01),
-                );
-                if let (Some(cg), Some(cr)) = (cargo_body_ms, carnage_body_ms) {
-                    println!(
-                        "| 1-line fn-body edit               | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
-                        cg,
-                        cr,
-                        cg / cr.max(0.01),
-                    );
-                }
-                if let (Some(cg), Some(cr)) = (cargo_err_ms, carnage_err_ms) {
-                    let badge = if err_caught { "caught" } else { "MISSED" };
-                    println!(
-                        "| Type-error E0308 ({badge:<6})         | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
-                        cg,
-                        cr,
-                        cg / cr.max(0.01),
-                    );
-                }
-                if let (Some(cg), Some(cr)) = (cargo_unused_sig_ms, carnage_unused_sig_ms) {
-                    println!(
-                        "| Unused pub sig (cutoff helps)     | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
-                        cg,
-                        cr,
-                        cg / cr.max(0.01),
-                    );
-                }
-                if let (Some(cg), Some(cr)) = (cargo_used_sig_ms, carnage_used_sig_ms) {
-                    println!(
-                        "| Used pub sig (fails closed)       | {:>8.1} ms | {:>10.1} ms | {:>6.1}x |",
-                        cg,
-                        cr,
-                        cg / cr.max(0.01),
-                    );
-                }
-            }
-            ExitCode::SUCCESS
-        }
+        "compare" => compare::run_compare_cmd(
+            &ws_dir,
+            pkg.as_deref(),
+            client_env.as_ref(),
+            json_out,
+            ensure_daemon,
+        ),
         "classify-diff" => {
             if !old_files.is_empty() || !new_files.is_empty() {
                 if old_files.len() != new_files.len() {
@@ -1029,10 +784,8 @@ fn main() -> ExitCode {
                     bcmd.args(["build", "--release", "--bin", bname])
                         .env("CARGO_PROFILE_RELEASE_DEBUG", "line-tables-only")
                         .current_dir(&ws_dir);
-                    if let Ok(pkg) = env::var("CARNAGE_PACKAGE")
-                        && !pkg.is_empty()
-                    {
-                        bcmd.args(["-p", &pkg]);
+                    if let Some(ref p) = pkg {
+                        bcmd.args(["-p", p]);
                     }
                     match bcmd.status() {
                         Ok(s) if s.success() => {}

@@ -117,6 +117,61 @@ fn symbol_diff_reexport_and_wildcard_rdeps_never_false_green() {
     );
 }
 
+#[test]
+fn symbol_index_qualifies_submodule_files_and_tracks_renamed_deps() {
+    let ws = std::env::temp_dir().join(format!(
+        "carnage_sym_mod_rename_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&ws);
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/a\", \"crates/b\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join("crates/a/src")).unwrap();
+    fs::write(
+        ws.join("crates/a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(ws.join("crates/a/src/lib.rs"), "pub mod foo;\n").unwrap();
+    fs::write(
+        ws.join("crates/a/src/foo.rs"),
+        "pub fn bar(x: i32) -> i32 { x }\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(ws.join("crates/b/src")).unwrap();
+    fs::write(
+        ws.join("crates/b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nrenamed_a = { package = \"a\", path = \"../a\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("crates/b/src/lib.rs"),
+        "pub fn call() -> i32 { renamed_a::foo::bar(1) }\n",
+    )
+    .unwrap();
+
+    let state = WorkspaceState::discover(&ws).unwrap();
+    let idx = SymbolIndex::build(&state);
+    assert!(
+        idx.exported_hashes.contains_key("a::foo::bar"),
+        "submodule symbol must be qualified as a::foo::bar, got {:?}",
+        idx.exported_hashes.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        idx.conservative_rdeps
+            .get("a")
+            .is_some_and(|s| s.contains("b")),
+        "renamed dependency crate `b` must be in conservative_rdeps for `a`: {:?}",
+        idx.conservative_rdeps
+    );
+    let _ = fs::remove_dir_all(&ws);
+}
+
 #[allow(clippy::disallowed_types)]
 fn tmp_ws(tag: &str, pkg: &str) -> PathBuf {
     let ws = std::env::temp_dir().join(format!(
