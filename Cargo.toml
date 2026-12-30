@@ -19,6 +19,10 @@ packs = ["fast", "safe", "live", "verify"]
 [workspace.metadata.carnage.paths."examples/src/**"]
 enable = ["test_impure"]
 
+[workspace.metadata.carnage.paths."examples/src/bench_cmd.rs"]
+allow_io = true
+disable = ["test_impure"]
+
 [workspace.metadata.carnage.paths."examples/src/bin/**"]
 allow_io = true
 disable = ["test_impure"]

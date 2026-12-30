@@ -2,6 +2,8 @@
 //! Every module matches Blood's exact test cases and invariants with zero garbage collection.
 
 pub mod airlock;
+#[doc(hidden)]
+pub mod bench_cmd;
 pub mod concurrency;
 pub mod derive_cli;
 pub mod derive_http;
