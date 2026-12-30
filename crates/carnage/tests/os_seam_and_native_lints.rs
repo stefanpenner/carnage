@@ -167,14 +167,11 @@ fn six_mutant_soundness_suite_with_real_clippy_and_ratchet() {
     write_clean_native_workspace(&ws);
 
     // Baseline clean workspace: native unsafe_code = "forbid" satisfies TCB, os_seam = 0, clippy passes.
-    let init = run_ratchet_with_unlock(ws.path(), true, false, false).expect("init baseline");
-    assert!(init.ok);
-    assert!(
-        !init.category_counts.contains_key("os_seam"),
-        "clean workspace should have 0 os_seam findings: {:?}",
-        init.category_counts
-    );
     let keys = run_analyze(ws.path()).expect("analyze").ratchet_keys();
+    assert!(
+        !keys.iter().any(|k| k.starts_with("os_seam ")),
+        "clean workspace should have 0 os_seam findings: {keys:?}"
+    );
     assert!(
         !keys.iter().any(|k| k.contains("missing_forbid_unsafe")),
         "workspace unsafe_code=forbid should satisfy missing_forbid_unsafe: {keys:?}"
@@ -185,17 +182,12 @@ fn six_mutant_soundness_suite_with_real_clippy_and_ratchet() {
         "clean native lint config should have zero clippy/lints gaps: {keys:?}"
     );
 
-    // Lock os_seam=0 in .carnage/ratchet.txt.
-    let ratchet_path = ws.path().join(".carnage/ratchet.txt");
-    let raw = fs::read_to_string(&ratchet_path).expect("read ratchet");
-    fs::write(
-        &ratchet_path,
-        raw.replace(
-            "# carnage ratchet allowlist (sorted, 1 entry per line, zero line numbers)\n",
-            "# carnage ratchet allowlist (sorted, 1 entry per line, zero line numbers)\n# lock os_seam=0\n",
-        ),
-    )
-    .expect("lock os_seam=0");
+    // Write baseline .carnage/ratchet.txt with `# lock os_seam=0` (works under CI=true read-only mode).
+    let locks = std::collections::BTreeSet::from(["os_seam".to_owned()]);
+    ws.write(
+        ".carnage/ratchet.txt",
+        &carnage::ratchet::format_ratchet_txt_with_locks(&keys, &locks),
+    );
     assert!(
         run_ratchet_with_unlock(ws.path(), false, true, false)
             .expect("check locked")
