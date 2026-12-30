@@ -10,20 +10,23 @@ use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::build_inputs::diff_build_inputs;
+use crate::build_inputs::{EmittedDepInfo, ParsedDepInfo, diff_build_inputs};
 use crate::callgraph::{
     CallGraph, SymbolIndex, TestId, TestTarget, collect_unresolved_test_macro_crates,
     file_mod_prefix, has_opaque_symbol_change, impacted_crates_for_symbol_diff,
 };
 use crate::check::{
-    CheckReport, run_cargo_check_with_capture, run_cargo_check_with_capture_opts,
-    run_direct_rustc_check_with_color, run_direct_rustc_check_with_color_for_files,
+    CheckReport, DirectCheckOutput, run_cargo_check_with_capture,
+    run_cargo_check_with_capture_opts, run_direct_rustc_check_with_dep_info,
 };
 use crate::cranelift_cache::CraneliftCache;
 use crate::driver_client::DriverClient;
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
 use crate::hot_runner::{HotRunner, find_item_fn_in_file};
-use crate::workspace::WorkspaceState;
+use crate::workspace::{
+    WorkspaceState, merge_dep_info_into_build_inputs, merge_emitted_dep_infos_into_build_inputs,
+    merge_target_dep_info_into_build_inputs,
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum DaemonRequest {
@@ -1228,6 +1231,7 @@ impl ResidentWorker {
     fn refresh_scoped_after_fallback(
         &mut self,
         scope_closure: &BTreeSet<String>,
+        client_env: Option<&BTreeMap<String, String>>,
     ) -> Result<Vec<String>, String> {
         let mut changed_crates = Vec::new();
         let mut external_refs_changed = false;
@@ -1270,6 +1274,17 @@ impl ResidentWorker {
                 }
             }
         }
+        // Reload captured rustc invocations and merge `.d` dep-info so newly added
+        // `include_bytes!`/`include_str!`/`env!`/`option_env!` dependencies in scoped
+        // packages are immediately tracked.
+        self.state.rustc_invocations = WorkspaceState::load_captured_invocations(&self.root);
+        merge_dep_info_into_build_inputs(
+            &self.state.crates,
+            &self.state.file_to_crate,
+            &self.state.rustc_invocations,
+            &mut self.state.build_inputs,
+            client_env,
+        );
         if !changed_crates.is_empty() {
             self.refresh_analysis_after_edit(external_refs_changed);
             if self.state.crates.len() > 1 {
@@ -1350,6 +1365,16 @@ impl ResidentWorker {
                 }
             }
         }
+        // Refresh captured rustc invocations and merge `.d` dep-info so newly added
+        // `include_bytes!`/`include_str!`/`env!`/`option_env!` dependencies are tracked.
+        self.state.rustc_invocations = WorkspaceState::load_captured_invocations(&self.root);
+        merge_dep_info_into_build_inputs(
+            &self.state.crates,
+            &self.state.file_to_crate,
+            &self.state.rustc_invocations,
+            &mut self.state.build_inputs,
+            client_env,
+        );
         // Rebuild extras only when external refs changed; callgraph/test-macro refresh stays lazy.
         self.refresh_analysis_after_edit(external_refs_changed);
         if self.state.crates.len() > 1 {
@@ -1735,16 +1760,32 @@ impl ResidentWorker {
                 && scoped.len() < self.state.crates.len()
             {
                 let rustc_t0 = Instant::now();
+                let mut symbol_dep_infos = Vec::new();
+                let mut symbol_used_cargo_capture = false;
                 let (ok, stderr, mode) = if scoped.len() == 1
                     && let Some(cinfo) = self.state.crates.get(&scoped[0])
                     && self.state.captured_rustc_for(cinfo).is_some()
                 {
                     let scratch_dir = crate::workspace::cache_dir(&self.root).join("scratch");
                     let _ = fs::create_dir_all(&scratch_dir);
-                    let (ok, stderr) =
-                        run_direct_rustc_check_with_color(&self.state, cinfo, &scratch_dir, color)?;
-                    (ok, stderr, "daemon-symbol-direct")
+                    let direct = run_direct_rustc_check_with_dep_info(
+                        &self.state,
+                        cinfo,
+                        &[],
+                        &scratch_dir,
+                        color,
+                        client_env,
+                    )?;
+                    if direct.ok {
+                        symbol_dep_infos = direct.dep_infos;
+                    }
+                    (direct.ok, direct.stderr, "daemon-symbol-direct")
                 } else {
+                    let cache = crate::workspace::ensure_cache_dir(&self.root)?;
+                    let cap_dir = WorkspaceState::capture_dir(&self.root);
+                    let _ = fs::create_dir_all(&cap_dir);
+                    let capture_target = cache.join("capture-target");
+                    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
                     let mut cmd = Command::new("cargo");
                     cmd.args(["check", "--keep-going"]);
                     for c in &scoped {
@@ -1762,8 +1803,14 @@ impl ResidentWorker {
                     crate::check::apply_cached_macos_sdkroot(&mut cmd);
                     let out = cmd
                         .current_dir(&self.root)
+                        .env("CARGO_TARGET_DIR", &capture_target)
+                        .env("RUSTC_WRAPPER", "")
+                        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+                        .env("RUSTC_WORKSPACE_WRAPPER", &exe)
+                        .env("CARNAGE_CAPTURE_DIR", &cap_dir)
                         .output()
                         .map_err(|e| format!("scoped cargo check: {e}"))?;
+                    symbol_used_cargo_capture = true;
                     (
                         out.status.success(),
                         String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -1772,6 +1819,25 @@ impl ResidentWorker {
                 };
                 let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
                 if ok {
+                    let dep_changed = if symbol_used_cargo_capture {
+                        self.state.rustc_invocations =
+                            WorkspaceState::load_captured_invocations(&self.root);
+                        merge_dep_info_into_build_inputs(
+                            &self.state.crates,
+                            &self.state.file_to_crate,
+                            &self.state.rustc_invocations,
+                            &mut self.state.build_inputs,
+                            client_env,
+                        )
+                    } else {
+                        merge_emitted_dep_infos_into_build_inputs(
+                            &self.state.crates,
+                            &self.state.file_to_crate,
+                            &symbol_dep_infos,
+                            &mut self.state.build_inputs,
+                            client_env,
+                        )
+                    };
                     self.symbols = new_symbols;
                     // Commit ONLY stamps & fingerprints for files verified in `scoped` —
                     // never absorb unverified files from skipped crates.
@@ -1780,8 +1846,14 @@ impl ResidentWorker {
                             if let Some(st) = read_stamp(&p) {
                                 self.stamps.insert(p.clone(), st);
                             }
+                            if let Some(ws_st) = crate::workspace::read_file_stamp(&p) {
+                                self.state.stamps.insert(p.clone(), ws_st);
+                            }
                             self.state.fingerprints.insert(p, fp);
                         }
+                    }
+                    if dep_changed {
+                        let _ = self.state.save();
                     }
                     self.test_analysis_dirty = true;
                     self.invalidate_hot_runner();
@@ -1822,7 +1894,7 @@ impl ResidentWorker {
                     if !self.closure_has_external_rdeps(closure)
                         && self.build_input_change(client_env).is_none()
                     {
-                        let changed = self.refresh_scoped_after_fallback(closure)?;
+                        let changed = self.refresh_scoped_after_fallback(closure, client_env)?;
                         let affected = if changed.is_empty() {
                             closure.clone()
                         } else {
@@ -1879,6 +1951,7 @@ impl ResidentWorker {
         let mut skipped_rdeps = Vec::new();
         let mut all_used_driver = !edited_crates.is_empty();
         let mut combined_stderr = String::new();
+        let mut emitted_dep_infos = Vec::new();
         for cname in &edited_crates {
             let cinfo = self
                 .state
@@ -1903,17 +1976,18 @@ impl ResidentWorker {
                 .collect();
 
             let mut crate_used_driver = false;
-            let (ok, stderr) = self.check_single_crate(
+            let direct = self.check_single_crate(
                 &cinfo,
                 &scratch_dir,
                 &crate_fns,
                 &crate_files,
                 &mut crate_used_driver,
                 color,
+                client_env,
             )?;
             all_used_driver &= crate_used_driver;
-            combined_stderr.push_str(&stderr);
-            if !ok {
+            combined_stderr.push_str(&direct.stderr);
+            if !direct.ok {
                 let mut report_fns: Vec<String> =
                     changed_fn_details.into_iter().map(|(q, _, _)| q).collect();
                 report_fns.extend(changed_tests.into_iter().map(|(_, _, _, q)| q));
@@ -1936,14 +2010,28 @@ impl ResidentWorker {
                     stderr: combined_stderr,
                 });
             }
+            emitted_dep_infos.extend(direct.dep_infos);
         }
         let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
 
+        let dep_changed = merge_emitted_dep_infos_into_build_inputs(
+            &self.state.crates,
+            &self.state.file_to_crate,
+            &emitted_dep_infos,
+            &mut self.state.build_inputs,
+            client_env,
+        );
         for (p, _, fp) in updated_fps {
             if let Some(st) = read_stamp(&p) {
                 self.stamps.insert(p.clone(), st);
             }
+            if let Some(ws_st) = crate::workspace::read_file_stamp(&p) {
+                self.state.stamps.insert(p.clone(), ws_st);
+            }
             self.state.fingerprints.insert(p, fp);
+        }
+        if dep_changed && package.is_none() {
+            let _ = self.state.save();
         }
         // Refresh workspace extras only when external refs changed; test analysis stays lazy.
         self.refresh_analysis_after_edit(external_refs_changed);
@@ -2221,6 +2309,7 @@ impl ResidentWorker {
         let changed_fn_names: Vec<String> =
             changed_fn_details.iter().map(|(q, _, _)| q.clone()).collect();
 
+        let mut emitted_dep_infos = Vec::new();
         for cname in &edited_crates {
             let cinfo = self
                 .state
@@ -2238,15 +2327,16 @@ impl ResidentWorker {
                 .map(|(p, _, _)| p.clone())
                 .collect();
             let mut crate_used_driver = false;
-            let (ok, stderr) = self.check_single_crate(
+            let direct = self.check_single_crate(
                 &cinfo,
                 &scratch_dir,
                 &crate_fns,
                 &crate_files,
                 &mut crate_used_driver,
                 stream_opts.color,
+                stream_opts.client_env,
             )?;
-            if !ok {
+            if !direct.ok {
                 return Ok(TestReport {
                     mode: if crate_used_driver {
                         "daemon-driver-error".into()
@@ -2270,11 +2360,19 @@ impl ResidentWorker {
                     fallback_reason: None,
                     ok: false,
                     exit_code: 101,
-                    stderr,
+                    stderr: direct.stderr,
                 });
             }
+            emitted_dep_infos.extend(direct.dep_infos);
         }
         let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
+        merge_emitted_dep_infos_into_build_inputs(
+            &self.state.crates,
+            &self.state.file_to_crate,
+            &emitted_dep_infos,
+            &mut self.state.build_inputs,
+            stream_opts.client_env,
+        );
 
         // Soundness guard (P0 #3): if any compiled baseline test is absent from the static
         // call graph (e.g. macro-generated tests, dynamic `include!`, `#[path]`), fail closed
@@ -3144,6 +3242,9 @@ impl ResidentWorker {
             for flag in crate::check::cargo_lock_offline_flags(&self.root) {
                 cmd.arg(flag);
             }
+            if let Some(env_map) = stream_opts.client_env {
+                crate::check::apply_build_env(&mut cmd, env_map);
+            }
             crate::check::apply_cached_macos_sdkroot(&mut cmd);
             if stream_opts.color {
                 cmd.arg("--color=always");
@@ -3224,9 +3325,28 @@ impl ResidentWorker {
             .map(|t| t.qualified.clone())
             .collect();
 
+        let tested_crates: Vec<String> = ordered_targets
+            .iter()
+            .map(|(c, _)| c.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        merge_target_dep_info_into_build_inputs(
+            &self.root,
+            &self.state.target_dir,
+            &self.state.crates,
+            &self.state.file_to_crate,
+            &tested_crates,
+            &mut self.state.build_inputs,
+            stream_opts.client_env,
+        );
+
         for (p, _, fp) in updated_fps {
             if let Some(st) = read_stamp(p) {
                 self.stamps.insert(p.clone(), st);
+            }
+            if let Some(ws_st) = crate::workspace::read_file_stamp(p) {
+                self.state.stamps.insert(p.clone(), ws_st);
             }
             self.state.fingerprints.insert(p.clone(), fp.clone());
         }
@@ -3391,6 +3511,9 @@ impl ResidentWorker {
             for flag in crate::check::cargo_lock_offline_flags(&self.root) {
                 cmd.arg(flag);
             }
+            if let Some(env_map) = stream_opts.client_env {
+                crate::check::apply_build_env(&mut cmd, env_map);
+            }
             crate::check::apply_cached_macos_sdkroot(&mut cmd);
             if stream_opts.color {
                 cmd.arg("--color=always");
@@ -3482,11 +3605,32 @@ impl ResidentWorker {
         self.invalidate_hot_runner();
 
         let absorbed = if all_ok || !tests_failed.is_empty() {
+            let tested_crates: Vec<String> = by_target
+                .keys()
+                .map(|(c, _)| c.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let dep_changed = merge_target_dep_info_into_build_inputs(
+                &self.root,
+                &self.state.target_dir,
+                &self.state.crates,
+                &self.state.file_to_crate,
+                &tested_crates,
+                &mut self.state.build_inputs,
+                stream_opts.client_env,
+            );
             for (p, _, fp) in updated_fps {
                 if let Some(st) = read_stamp(&p) {
                     self.stamps.insert(p.clone(), st);
                 }
+                if let Some(ws_st) = crate::workspace::read_file_stamp(&p) {
+                    self.state.stamps.insert(p.clone(), ws_st);
+                }
                 self.state.fingerprints.insert(p, fp);
+            }
+            if dep_changed && all_ok && scope.package.is_none() {
+                let _ = self.state.save();
             }
             self.refresh_analysis_after_edit(external_refs_changed);
             self.edits_handled += 1;
@@ -3594,6 +3738,13 @@ impl ResidentWorker {
         } else {
             format!("{stdout}\n{stderr_raw}")
         };
+        let target_dep_crates: Vec<String> = if let Some(ref closure) = scope_closure {
+            closure.iter().cloned().collect()
+        } else if !scoped_crates.is_empty() {
+            scoped_crates.to_vec()
+        } else {
+            self.state.crates.keys().cloned().collect()
+        };
         let affected = if ok && refresh_state {
             if let Some(ref closure) = scope_closure {
                 // Scoped `test -p <pkg>` NEVER runs workspace-wide `refresh_full()` (which could
@@ -3603,7 +3754,17 @@ impl ResidentWorker {
                     self.state.rustc_invocations.clear();
                     self.state.crates.keys().cloned().collect()
                 } else if !self.closure_has_external_rdeps(closure) {
-                    let changed = self.refresh_scoped_after_fallback(closure)?;
+                    let changed =
+                        self.refresh_scoped_after_fallback(closure, stream_opts.client_env)?;
+                    merge_target_dep_info_into_build_inputs(
+                        &self.root,
+                        &self.state.target_dir,
+                        &self.state.crates,
+                        &self.state.file_to_crate,
+                        &target_dep_crates,
+                        &mut self.state.build_inputs,
+                        stream_opts.client_env,
+                    );
                     if was_fallback && changed.is_empty() {
                         closure.clone()
                     } else {
@@ -3632,6 +3793,18 @@ impl ResidentWorker {
                     self.state.crates.keys().cloned().collect()
                 } else {
                     let changed = self.refresh_after_fallback(stream_opts.client_env)?;
+                    let dep_changed = merge_target_dep_info_into_build_inputs(
+                        &self.root,
+                        &self.state.target_dir,
+                        &self.state.crates,
+                        &self.state.file_to_crate,
+                        &target_dep_crates,
+                        &mut self.state.build_inputs,
+                        stream_opts.client_env,
+                    );
+                    if dep_changed {
+                        let _ = self.state.save();
+                    }
                     if config_changed || gen_inputs_drifted || (was_fallback && changed.is_empty())
                     {
                         self.state.crates.keys().cloned().collect()
@@ -3657,7 +3830,19 @@ impl ResidentWorker {
                             .insert(var.clone(), env_map.get(&var).cloned());
                     }
                 }
+                let dep_changed = merge_target_dep_info_into_build_inputs(
+                    &self.root,
+                    &self.state.target_dir,
+                    &self.state.crates,
+                    &self.state.file_to_crate,
+                    &target_dep_crates,
+                    &mut synced,
+                    stream_opts.client_env,
+                );
                 self.state.build_inputs = synced;
+                if dep_changed && scope.package.is_none() {
+                    let _ = self.state.save();
+                }
             }
             BTreeSet::new()
         };
@@ -3700,6 +3885,7 @@ impl ResidentWorker {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_single_crate(
         &mut self,
         cinfo: &crate::workspace::CrateInfo,
@@ -3708,7 +3894,8 @@ impl ResidentWorker {
         edited_files: &[PathBuf],
         used_driver: &mut bool,
         color: bool,
-    ) -> Result<(bool, String), String> {
+        client_env: Option<&BTreeMap<String, String>>,
+    ) -> Result<DirectCheckOutput, String> {
         let caps = self
             .state
             .captured_rustc_for_edited_files(cinfo, edited_files);
@@ -3716,25 +3903,52 @@ impl ResidentWorker {
             && caps.len() == 1
             && !target_fns.is_empty()
             && drv.is_compatible(caps[0])
-            && let Ok((resp, stderr)) =
-                drv.check_targeted(caps[0], &cinfo.lib_name, scratch_dir, target_fns, edited_files)
+            && let Ok((resp, stderr)) = drv.check_targeted(
+                caps[0],
+                &cinfo.lib_name,
+                scratch_dir,
+                target_fns,
+                edited_files,
+                client_env,
+            )
             && resp.targeted
         {
-            *used_driver = true;
-            let err_msg = if !resp.ok && stderr.is_empty() {
-                resp.error
-                    .unwrap_or_else(|| "carnage-driver reported error".into())
-            } else {
-                stderr
-            };
-            return Ok((resp.ok, err_msg));
+            if !resp.ok && (resp.dep_info_reported || client_env.is_none()) {
+                *used_driver = true;
+                let err_msg = if stderr.is_empty() {
+                    resp.error
+                        .unwrap_or_else(|| "carnage-driver reported error".into())
+                } else {
+                    stderr
+                };
+                return Ok(DirectCheckOutput {
+                    ok: false,
+                    stderr: err_msg,
+                    dep_infos: Vec::new(),
+                });
+            }
+            if resp.ok && resp.dep_info_reported {
+                *used_driver = true;
+                return Ok(DirectCheckOutput {
+                    ok: true,
+                    stderr,
+                    dep_infos: vec![EmittedDepInfo {
+                        cwd: caps[0].cwd.clone(),
+                        parsed: Ok(ParsedDepInfo {
+                            files: resp.dep_files,
+                            env_deps: resp.env_deps,
+                        }),
+                    }],
+                });
+            }
         }
-        run_direct_rustc_check_with_color_for_files(
+        run_direct_rustc_check_with_dep_info(
             &self.state,
             cinfo,
             edited_files,
             scratch_dir,
             color,
+            client_env,
         )
     }
 

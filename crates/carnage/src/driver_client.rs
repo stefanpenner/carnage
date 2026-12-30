@@ -13,6 +13,7 @@ use crate::workspace::CapturedRustc;
 struct DriverRequest<'a> {
     args: &'a [String],
     env: &'a BTreeMap<String, String>,
+    clear_env: bool,
     cwd: &'a Path,
     target_fns: &'a [String],
     edited_files: &'a [PathBuf],
@@ -29,6 +30,12 @@ pub struct DriverResponse {
     pub call_edges: Vec<(String, String)>,
     #[serde(default)]
     pub sig_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub dep_info_reported: bool,
+    #[serde(default)]
+    pub dep_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub env_deps: BTreeMap<String, Option<String>>,
 }
 
 /// Persistent client for the optional nightly `carnage-driver` in-process `rustc_driver` worker.
@@ -562,13 +569,31 @@ impl DriverClient {
         scratch_dir: &Path,
         target_fns: &[String],
         edited_files: &[PathBuf],
+        client_env: Option<&BTreeMap<String, String>>,
     ) -> Result<(DriverResponse, String), String> {
         let args = build_driver_args(cap, lib_name, scratch_dir);
+
+        let merged_env: Option<BTreeMap<String, String>> = client_env.map(|cenv| {
+            let mut env = cenv.clone();
+            env.remove("CARNAGE_CAPTURE_DIR");
+            env.remove("CARGO_MAKEFLAGS");
+            for (k, v) in &cap.env {
+                if k != "CARGO_MAKEFLAGS" {
+                    env.insert(k.clone(), v.clone());
+                }
+            }
+            env
+        });
+        let (effective_env, clear_env) = match merged_env.as_ref() {
+            Some(env) => (env, true),
+            None => (&cap.env, false),
+        };
 
         let stderr_offset = fs::metadata(&self.stderr_log).map(|m| m.len()).unwrap_or(0);
         let req = DriverRequest {
             args: &args,
-            env: &cap.env,
+            env: effective_env,
+            clear_env,
             cwd: &cap.cwd,
             target_fns,
             edited_files,
@@ -609,6 +634,7 @@ impl DriverClient {
         let req = DriverRequest {
             args: &args,
             env: &cap.env,
+            clear_env: false,
             cwd: &cap.cwd,
             target_fns: &[],
             edited_files: &[],

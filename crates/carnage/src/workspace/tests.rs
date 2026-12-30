@@ -619,3 +619,61 @@ fn parse_build_script_rerun_entries_tracks_dirs_and_rejects_symlinks() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn captured_rustc_disambiguates_same_named_bins_across_packages() {
+    let mut env_a = BTreeMap::new();
+    env_a.insert("CARGO_PKG_NAME".into(), "pkg-a".into());
+    env_a.insert("CARGO_BIN_NAME".into(), "cli".into());
+
+    let mut env_b = BTreeMap::new();
+    env_b.insert("CARGO_PKG_NAME".into(), "pkg-b".into());
+    env_b.insert("CARGO_BIN_NAME".into(), "cli".into());
+
+    let mut rustc_invocations = BTreeMap::new();
+    rustc_invocations.insert(
+        "pkg-a__cli__bin".into(),
+        CapturedRustc {
+            rustc: "rustc".into(),
+            args: vec![
+                "--crate-name".into(),
+                "cli".into(),
+                "crates/a/src/main.rs".into(),
+            ],
+            env: env_a,
+            cwd: PathBuf::from("/ws"),
+        },
+    );
+    rustc_invocations.insert(
+        "pkg-b__cli__bin".into(),
+        CapturedRustc {
+            rustc: "rustc".into(),
+            args: vec![
+                "--crate-name".into(),
+                "cli".into(),
+                "crates/b/src/main.rs".into(),
+            ],
+            env: env_b,
+            cwd: PathBuf::from("/ws"),
+        },
+    );
+
+    let a_all = find_all_captured_rustc_for_pkg(&rustc_invocations, "pkg-a", "cli");
+    let b_all = find_all_captured_rustc_for_pkg(&rustc_invocations, "pkg-b", "cli");
+    assert_eq!(a_all.len(), 1);
+    assert_eq!(b_all.len(), 1);
+    assert_eq!(a_all[0].args[2], "crates/a/src/main.rs");
+    assert_eq!(b_all[0].args[2], "crates/b/src/main.rs");
+    assert_eq!(
+        find_captured_rustc_for_pkg(&rustc_invocations, "pkg-a", "cli")
+            .unwrap()
+            .args[2],
+        "crates/a/src/main.rs"
+    );
+    assert_eq!(
+        find_captured_rustc_for_pkg(&rustc_invocations, "pkg-b", "cli")
+            .unwrap()
+            .args[2],
+        "crates/b/src/main.rs"
+    );
+}
