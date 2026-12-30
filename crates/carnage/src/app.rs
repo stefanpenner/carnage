@@ -10,8 +10,10 @@ use crate::{
 use daemon::{DaemonDriverHealth, DaemonRequest, DaemonResponse};
 
 use crate::cli::{
-    CliOptions, ParsedCli, USAGE, format_analyze_output, format_check_output_with_driver,
-    format_fast_path_test_output, format_ratchet_output, parse_cli_args,
+    CliOptions, ParsedCli, Subcommand, USAGE, format_analyze_output,
+    format_check_output_with_driver, format_doctor_json, format_doctor_output,
+    format_fast_path_test_output_with_log, format_ratchet_output, format_status_output,
+    parse_cli_args,
 };
 
 fn should_skip_driver_health_probe(
@@ -80,9 +82,8 @@ fn ensure_daemon(ws_dir: &std::path::Path) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let log_dir =
-        workspace::ensure_cache_dir(ws_dir).unwrap_or_else(|_| workspace::cache_dir(ws_dir));
-    let log_path = log_dir.join("daemon.log");
+    let _ = workspace::ensure_cache_dir(ws_dir);
+    let log_path = workspace::daemon_log_path(ws_dir);
     #[allow(clippy::disallowed_types)]
     let stderr_stdio = std::fs::File::create(&log_path)
         .map(std::process::Stdio::from)
@@ -195,8 +196,8 @@ pub fn run() -> ExitCode {
         Some(env::vars().collect());
     let cmd = cmd.as_str();
 
-    match cmd {
-        "ratchet" => {
+    match Subcommand::parse(cmd) {
+        Some(Subcommand::Ratchet) => {
             let read_only = analyze::ratchet_read_only(check_only);
             if do_init && read_only {
                 eprintln!("carnage ratchet error: cannot update ratchet in read-only mode");
@@ -238,7 +239,7 @@ pub fn run() -> ExitCode {
                 }
             }
         }
-        "analyze" => match analyze::run_analyze(&ws_dir) {
+        Some(Subcommand::Analyze) => match analyze::run_analyze(&ws_dir) {
             Ok(report) => {
                 if core_crates {
                     if json_out {
@@ -261,7 +262,7 @@ pub fn run() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        "init" => match init::run_init(&ws_dir, force) {
+        Some(Subcommand::Init) => match init::run_init(&ws_dir, force) {
             Ok(report) => {
                 if json_out {
                     println!(
@@ -290,7 +291,7 @@ pub fn run() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        "install-driver" => match driver_client::install_driver() {
+        Some(Subcommand::InstallDriver) => match driver_client::install_driver() {
             Ok(path) => {
                 if json_out {
                     println!(
@@ -316,7 +317,7 @@ pub fn run() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        "doctor" => {
+        Some(Subcommand::Doctor) => {
             let health = driver_client::probe_driver_health(&ws_dir);
             let driver_status = driver_client::format_driver_health_status(&health);
             let (rustc_ver, driver_bin) = match &health {
@@ -338,32 +339,47 @@ pub fn run() -> ExitCode {
                     "missing (run `carnage install-driver`)".into(),
                 ),
             };
-            let daemon_up = daemon::send_request(&ws_dir, &DaemonRequest::Status).is_ok();
+            let daemon_status = match daemon::send_request(&ws_dir, &DaemonRequest::Status) {
+                Ok(DaemonResponse::Status(st)) => Some(st),
+                _ => None,
+            };
+            let log_path = daemon_status
+                .as_ref()
+                .and_then(|st| st.daemon_log_path.as_deref())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| workspace::daemon_log_path(&ws_dir));
             if json_out {
-                let info = serde_json::json!({
-                    "rustc": rustc_ver,
-                    "carnage_driver": driver_bin,
-                    "driver_status": driver_status,
-                    "daemon_running": daemon_up,
-                    "workspace": ws_dir,
-                });
+                let info = format_doctor_json(
+                    &rustc_ver,
+                    &driver_bin,
+                    &driver_status,
+                    daemon_status.as_ref(),
+                    &ws_dir,
+                    &log_path,
+                );
                 println!("{}", serde_json::to_string(&info).unwrap());
             } else {
-                println!("rustc:          {rustc_ver}");
-                println!("{driver_status}");
-                println!("daemon_running: {daemon_up}");
-                println!("workspace:      {}", ws_dir.display());
+                print!(
+                    "{}",
+                    format_doctor_output(
+                        &rustc_ver,
+                        &driver_status,
+                        daemon_status.as_ref(),
+                        &ws_dir,
+                        &log_path,
+                    )
+                );
             }
             ExitCode::SUCCESS
         }
-        "daemon" => match daemon::serve(&ws_dir) {
+        Some(Subcommand::Daemon) => match daemon::serve(&ws_dir) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("carnage daemon error: {e}");
                 ExitCode::from(1)
             }
         },
-        "stop" => match daemon::send_request(&ws_dir, &DaemonRequest::Shutdown) {
+        Some(Subcommand::Stop) => match daemon::send_request(&ws_dir, &DaemonRequest::Shutdown) {
             Ok(DaemonResponse::Ack(msg)) => {
                 if !json_out {
                     println!("carnage daemon: {msg}");
@@ -379,7 +395,7 @@ pub fn run() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        "check" => {
+        Some(Subcommand::Check) => {
             let is_tty = std::io::stderr().is_terminal();
             let color = !json_out && is_tty;
             let req = match &pkg {
@@ -433,7 +449,7 @@ pub fn run() -> ExitCode {
                 }
             }
         }
-        "test" => {
+        Some(Subcommand::Test) => {
             if let Err(e) = ensure_daemon(&ws_dir) {
                 warn_driver(
                     &ws_dir,
@@ -502,7 +518,13 @@ pub fn run() -> ExitCode {
                     if json_out {
                         println!("{}", serde_json::to_string(&report).unwrap());
                     } else {
-                        let out = format_fast_path_test_output(&report, color, verbose);
+                        let log_path = workspace::daemon_log_path(&ws_dir);
+                        let out = format_fast_path_test_output_with_log(
+                            &report,
+                            color,
+                            verbose,
+                            Some(&log_path),
+                        );
                         if !out.is_empty() {
                             print!("{out}");
                         }
@@ -533,7 +555,7 @@ pub fn run() -> ExitCode {
                 }
             }
         }
-        "run" => {
+        Some(Subcommand::Run) => {
             let target_bin = bin_name.clone().or_else(|| pkg.clone());
             let bypass_debug_shortcut = cargo_extra_args.iter().any(|a| {
                 a == "--release"
@@ -615,7 +637,7 @@ pub fn run() -> ExitCode {
                 }
             }
         }
-        "clippy" => {
+        Some(Subcommand::Clippy) => {
             let mut cmd = Command::new("cargo");
             cmd.arg("clippy").current_dir(&ws_dir);
             if let Some(ref p) = pkg {
@@ -639,14 +661,14 @@ pub fn run() -> ExitCode {
                 }
             }
         }
-        "compare" => compare::run_compare_cmd(
+        Some(Subcommand::Compare) => compare::run_compare_cmd(
             &ws_dir,
             pkg.as_deref(),
             client_env.as_ref(),
             json_out,
             ensure_daemon,
         ),
-        "classify-diff" => {
+        Some(Subcommand::ClassifyDiff) => {
             if !old_files.is_empty() || !new_files.is_empty() {
                 if old_files.len() != new_files.len() {
                     eprintln!("--old and --new must be passed in matching pairs");
@@ -772,7 +794,7 @@ pub fn run() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        "profile" => {
+        Some(Subcommand::Profile) => {
             let state = match workspace::WorkspaceState::discover_structure(&ws_dir) {
                 Ok(s) => s,
                 Err(e) => {
@@ -975,7 +997,8 @@ pub fn run() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        "status" => {
+        Some(Subcommand::Status) => {
+            let fallback_log_path = workspace::daemon_log_path(&ws_dir);
             if let Ok(DaemonResponse::Status(mut st)) =
                 daemon::send_request(&ws_dir, &DaemonRequest::Status)
             {
@@ -993,6 +1016,10 @@ pub fn run() -> ExitCode {
                 if json_out {
                     let mut info = serde_json::json!(st);
                     info["driver_status"] = driver_hint.into();
+                    if info["daemon_log_path"].is_null() {
+                        info["daemon_log_path"] =
+                            fallback_log_path.display().to_string().into();
+                    }
                     println!("{info}");
                 } else {
                     let driver_state = match health {
@@ -1002,19 +1029,10 @@ pub fn run() -> ExitCode {
                         driver_client::DriverHealth::Missing => "missing",
                         driver_client::DriverHealth::AbiMismatch { .. } => "abi-mismatch",
                     };
-                    println!(
-                        "carnage daemon pid={} up={:.1}s edits={} clif_cache={} (hits={} miss={}) hot_runner={} driver={} rss={:.2} MB",
-                        st.pid,
-                        st.uptime_secs,
-                        st.edits_handled,
-                        st.clif_cache_entries,
-                        st.clif_cache_hits,
-                        st.clif_cache_misses,
-                        st.hot_runner_ready,
-                        driver_state,
-                        st.rss_mb
+                    print!(
+                        "{}",
+                        format_status_output(&st, driver_state, &driver_hint, &fallback_log_path)
                     );
-                    println!("{driver_hint}");
                 }
                 return ExitCode::SUCCESS;
             }
@@ -1024,7 +1042,12 @@ pub fn run() -> ExitCode {
             if json_out {
                 println!(
                     "{}",
-                    serde_json::json!({"daemon_running":false,"driver_ready":false,"driver_status":driver_hint})
+                    serde_json::json!({
+                        "daemon_running": false,
+                        "driver_ready": false,
+                        "driver_status": driver_hint,
+                        "daemon_log_path": fallback_log_path.display().to_string(),
+                    })
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1045,7 +1068,7 @@ pub fn run() -> ExitCode {
                 }
             }
         }
-        "ci" => {
+        Some(Subcommand::Ci) => {
             let d = ci::CiOptions::from_env();
             let ci_opts = ci::CiOptions {
                 workspace_dir: ws_dir,
@@ -1065,7 +1088,7 @@ pub fn run() -> ExitCode {
             };
             ci::run_cli(ci_action.as_deref(), &ci_opts)
         }
-        "seed" | "_seed" => {
+        Some(Subcommand::Seed | Subcommand::InternalSeed) => {
             let targets = if ws_dirs.is_empty() {
                 vec![ws_dir]
             } else {
@@ -1110,7 +1133,7 @@ pub fn run() -> ExitCode {
                 ExitCode::from(1)
             }
         }
-        "_backtest" => {
+        Some(Subcommand::InternalBacktest) => {
             let cfg = backtest::BacktestConfig {
                 max_commits,
                 seed_test,
@@ -1141,8 +1164,8 @@ pub fn run() -> ExitCode {
                 }
             }
         }
-        other => {
-            eprintln!("unknown command: {other}");
+        None => {
+            eprintln!("unknown command: {cmd}");
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }

@@ -98,6 +98,8 @@ pub struct DaemonStatus {
     pub clif_cache_misses: u64,
     pub hot_runner_ready: bool,
     pub hot_runner_error: Option<String>,
+    #[serde(default)]
+    pub daemon_log_path: Option<String>,
     pub driver_ready: bool,
     #[serde(default)]
     pub driver_issue: Option<String>,
@@ -799,6 +801,7 @@ struct ResidentWorker {
     clif: CraneliftCache,
     hot_runner: Option<HotRunner>,
     hot_runner_error: Option<String>,
+    hot_runner_failed_gen: Option<u64>,
     hot_runner_rx: Option<std::sync::mpsc::Receiver<(u64, Result<HotRunner, String>)>>,
     hot_runner_thread: Option<std::thread::JoinHandle<()>>,
     hot_runner_gen: u64,
@@ -864,6 +867,7 @@ impl ResidentWorker {
             clif,
             hot_runner: None,
             hot_runner_error: None,
+            hot_runner_failed_gen: None,
             hot_runner_rx: None,
             hot_runner_thread: None,
             hot_runner_gen: 0,
@@ -958,10 +962,13 @@ impl ResidentWorker {
 
     /// Invalidate any loaded or in-flight `HotRunner` harness so stale compiled test or
     /// production bodies can never execute on a subsequent hot-patch run.
+    ///
+    /// Preserves `self.hot_runner_error` until a rebuild succeeds so `status`, `doctor`, and
+    /// `test -v` never lose the failure diagnostic after a source edit.
     fn invalidate_hot_runner(&mut self) {
         self.hot_runner_gen = self.hot_runner_gen.wrapping_add(1);
         self.hot_runner = None;
-        self.hot_runner_error = None;
+        self.hot_runner_failed_gen = None;
         self.hot_runner_rx = None;
         self.hot_runner_dirty = true;
     }
@@ -992,7 +999,7 @@ impl ResidentWorker {
     fn ensure_hot_runner_warming(&mut self) {
         self.poll_hot_runner();
         if self.hot_runner.is_none()
-            && self.hot_runner_error.is_none()
+            && self.hot_runner_failed_gen != Some(self.hot_runner_gen)
             && self.hot_runner_rx.is_none()
             && self.hot_runner_dirty
         {
@@ -1016,11 +1023,13 @@ impl ResidentWorker {
                 );
                 self.hot_runner = Some(hr);
                 self.hot_runner_error = None;
+                self.hot_runner_failed_gen = None;
             }
             Err(e) => {
                 eprintln!("carnage daemon: hot_runner disabled: {e}");
                 self.hot_runner = None;
                 self.hot_runner_error = Some(e);
+                self.hot_runner_failed_gen = Some(build_gen);
             }
         }
     }
@@ -1031,6 +1040,22 @@ impl ResidentWorker {
         }
         self.hot_runner = None;
         self.hot_runner_error = Some("hot_runner builder thread terminated unexpectedly".into());
+        self.hot_runner_failed_gen = Some(self.hot_runner_gen);
+    }
+
+    fn hot_runner_fallback_reason(&self, action: &str) -> String {
+        if self.hot_runner.is_none() {
+            if self.hot_runner_rx.is_some() {
+                if let Some(err) = &self.hot_runner_error {
+                    return format!("hot_runner warming (previous error: {err}); {action}");
+                }
+                return format!("hot_runner warming; {action}");
+            }
+            if let Some(err) = &self.hot_runner_error {
+                return format!("hot_runner disabled: {err}; {action}");
+            }
+        }
+        format!("fn body outside cranelift fast-path; {action}")
     }
 
     /// Non-blocking poll for background `HotRunner` build completion.
@@ -2114,6 +2139,7 @@ impl ResidentWorker {
                     return Ok(rep);
                 }
                 NoChangeTestAction::ReuseGreen => {
+                    self.ensure_hot_runner_warming();
                     let tests_skipped = self
                         .callgraph
                         .tests
@@ -2475,9 +2501,10 @@ impl ResidentWorker {
 
         // Fail-closed fallback: package or symbol-scoped full cargo test.
         if scope.package.is_some() {
+            let reason = self.hot_runner_fallback_reason("ran package cargo test");
             return self.full_cargo_test(
                 &scope,
-                "fn body outside cranelift fast-path; ran package cargo test".into(),
+                reason,
                 &[],
                 true,
                 false,
@@ -2496,9 +2523,10 @@ impl ResidentWorker {
         // Fail-fast: if there are downstream crates too, run `edited_crates` first (~1-2s)
         // so local test failures report immediately without compiling/linking rdeps.
         if scoped.len() > edited_crates.len() {
+            let local_reason = self.hot_runner_fallback_reason("fail-fast local crate test");
             let local_res = self.full_cargo_test(
                 &scope,
-                "fn body outside cranelift fast-path; fail-fast local crate test".into(),
+                local_reason,
                 &edited_crates,
                 false,
                 false,
@@ -2510,9 +2538,10 @@ impl ResidentWorker {
                 return Ok(local_res);
             }
         }
+        let scoped_reason = self.hot_runner_fallback_reason("ran symbol-scoped cargo test");
         self.full_cargo_test(
             &scope,
-            "fn body outside cranelift fast-path; ran symbol-scoped cargo test".into(),
+            scoped_reason,
             &scoped,
             true,
             false,
@@ -2968,7 +2997,11 @@ impl ResidentWorker {
                 worker.state.fingerprints.insert(p.clone(), fp.clone());
             }
             worker.refresh_analysis_after_edit(external_refs_changed);
+            let fallback_reason = (worker.hot_runner.is_none()
+                && worker.hot_runner_error.is_some())
+            .then(|| worker.hot_runner_fallback_reason("ran call-graph-scoped cargo test"));
             worker.invalidate_hot_runner();
+            worker.ensure_hot_runner_warming();
             let _ = worker.state.save();
             worker.edits_handled += 1;
             let affected = worker.affected_crates(edited_crates);
@@ -3003,7 +3036,7 @@ impl ResidentWorker {
                 tests_passed: Vec::new(),
                 tests_failed: Vec::new(),
                 tests_skipped,
-                fallback_reason: None,
+                fallback_reason,
                 ok: true,
                 exit_code: 0,
                 stderr: String::new(),
@@ -3199,7 +3232,12 @@ impl ResidentWorker {
         }
         self.refresh_analysis_after_edit(external_refs_changed);
         // Disk source changed without patching HotRunner; evict so next edit never uses stale bodies.
+        let fallback_reason = (self.hot_runner.is_none() && self.hot_runner_error.is_some())
+            .then(|| self.hot_runner_fallback_reason("ran call-graph-scoped cargo test"));
         self.invalidate_hot_runner();
+        if all_ok {
+            self.ensure_hot_runner_warming();
+        }
         let _ = self.state.save();
         self.edits_handled += 1;
         let affected = self.affected_crates(edited_crates);
@@ -3227,7 +3265,7 @@ impl ResidentWorker {
             tests_passed,
             tests_failed,
             tests_skipped,
-            fallback_reason: None,
+            fallback_reason,
             ok: all_ok,
             exit_code,
             stderr: combined_out.join("\n"),
@@ -3463,6 +3501,9 @@ impl ResidentWorker {
             &session_failed,
             &absorbed,
         );
+        if all_ok {
+            self.ensure_hot_runner_warming();
+        }
 
         Ok(TestReport {
             mode: "daemon-test-only".into(),
@@ -3629,6 +3670,9 @@ impl ResidentWorker {
             &attributed_failed,
             &affected,
         );
+        if ok {
+            self.ensure_hot_runner_warming();
+        }
         Ok(TestReport {
             mode: if scoped_crates.is_empty() {
                 "fallback-full-test".into()
@@ -3704,6 +3748,11 @@ impl ResidentWorker {
             clif_cache_misses: self.clif.misses,
             hot_runner_ready: self.hot_runner.is_some(),
             hot_runner_error: self.hot_runner_error.clone(),
+            daemon_log_path: Some(
+                crate::workspace::daemon_log_path(&self.root)
+                    .display()
+                    .to_string(),
+            ),
             driver_ready: self.driver.as_ref().is_some_and(|drv| !drv.has_incompatible_compiler()),
             driver_issue: self.driver_issue.clone(),
             driver_path: self
@@ -3858,7 +3907,10 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
                     Err(e) => DaemonResponse::Error(e),
                 }
             }
-            DaemonRequest::Status => DaemonResponse::Status(worker.status()),
+            DaemonRequest::Status => {
+                worker.poll_hot_runner();
+                DaemonResponse::Status(worker.status())
+            }
             DaemonRequest::Shutdown => {
                 should_shutdown = true;
                 DaemonResponse::Ack("shutting down".into())
@@ -3912,6 +3964,7 @@ impl TestDaemonHarness {
             clif,
             hot_runner: None,
             hot_runner_error: None,
+            hot_runner_failed_gen: None,
             hot_runner_rx: None,
             hot_runner_thread: None,
             hot_runner_gen: 0,
@@ -6166,11 +6219,180 @@ mod tests {
         tx2.send((stale_gen, Err("stale error".into()))).unwrap();
         harness.0.hot_runner_rx = Some(rx2);
         harness.0.poll_hot_runner();
-        assert!(
-            harness.0.hot_runner_error.is_none(),
-            "stale hot_runner generation result must be ignored"
+        assert_eq!(
+            harness.0.hot_runner_error.as_deref(),
+            Some("hot_runner builder thread terminated unexpectedly"),
+            "stale hot_runner generation result must be ignored while preserving prior error"
         );
 
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn invalidate_hot_runner_preserves_error_until_rebuild_succeeds() {
+        let ws = std::env::temp_dir().join(format!(
+            "carnage_hr_err_persist_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"hr_err_persist\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+        let mut harness = TestDaemonHarness::new(&ws).unwrap();
+
+        let cur_gen = harness.0.hot_runner_gen;
+        harness
+            .0
+            .apply_hot_runner_result(cur_gen, Err("cdylib link failed: missing -lfoo".into()));
+        assert_eq!(
+            harness.0.hot_runner_error.as_deref(),
+            Some("cdylib link failed: missing -lfoo")
+        );
+
+        // Editing a file invalidates the runner for retry, but must NOT wipe the diagnostic.
+        assert_eq!(harness.0.hot_runner_failed_gen, Some(cur_gen));
+        harness.0.invalidate_hot_runner();
+        assert_eq!(
+            harness.0.hot_runner_error.as_deref(),
+            Some("cdylib link failed: missing -lfoo"),
+            "invalidate_hot_runner must preserve hot_runner_error until a rebuild succeeds"
+        );
+        assert_eq!(
+            harness.0.hot_runner_failed_gen, None,
+            "invalidate_hot_runner must clear failed_gen so the next test retries"
+        );
+        assert!(
+            harness.0.hot_runner_dirty,
+            "invalidate_hot_runner must still mark hot_runner dirty for retry"
+        );
+
+        let fallback = harness
+            .0
+            .hot_runner_fallback_reason("ran package cargo test");
+        assert!(
+            fallback.contains("hot_runner disabled: cdylib link failed: missing -lfoo"),
+            "fallback reason must surface hot_runner_error, got: {fallback}"
+        );
+
+        let st = harness.0.status();
+        assert!(!st.hot_runner_ready);
+        assert_eq!(
+            st.hot_runner_error.as_deref(),
+            Some("cdylib link failed: missing -lfoo")
+        );
+        assert!(
+            st.daemon_log_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("daemon.log")),
+            "status must report daemon_log_path, got: {:?}",
+            st.daemon_log_path
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn hot_runner_recovers_after_fix_without_daemon_restart() {
+        let ws = std::env::temp_dir().join(format!(
+            "carnage_hr_recover_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"hr_recover\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib_rs = ws.join("src/lib.rs");
+        fs::write(
+            &lib_rs,
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds() { assert_eq!(add(1, 2), 3); }\n}\n",
+        )
+        .unwrap();
+
+        let mut harness = TestDaemonHarness::new(&ws).unwrap();
+
+        // 1. Initial `carnage test` passes via cargo test; simulate a HotRunner build failure.
+        let r1 = harness.test().unwrap();
+        assert!(r1.ok, "initial test must pass: {r1:?}");
+        let cur_gen = harness.0.hot_runner_gen;
+        let initial_err = "cdylib link failed: missing -lfoo";
+        harness
+            .0
+            .apply_hot_runner_result(cur_gen, Err(initial_err.into()));
+        let st1 = harness.0.status();
+        assert!(!st1.hot_runner_ready);
+        assert_eq!(st1.hot_runner_error.as_deref(), Some(initial_err));
+        assert_eq!(harness.0.hot_runner_failed_gen, Some(cur_gen));
+
+        // 2. User makes a structural/signature fix and runs `carnage test`.
+        // `handle_test` hits `full_cargo_test` -> `refresh_after_fallback` -> `invalidate_hot_runner()`
+        // and MUST automatically start a background HotRunner rebuild while preserving the prior
+        // error until the rebuild finishes.
+        fs::write(
+            &lib_rs,
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\npub fn sub(a: i32, b: i32) -> i32 { a - b }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn adds() { assert_eq!(add(1, 2), 3); }\n}\n",
+        )
+        .unwrap();
+        let r2 = harness.test().unwrap();
+        assert!(r2.ok, "test after fix must pass: {r2:?}");
+        assert!(
+            harness.0.hot_runner.is_some() || harness.0.hot_runner_rx.is_some(),
+            "successful full_cargo_test after fix must trigger HotRunner rebuild"
+        );
+        if harness.0.hot_runner.is_none() {
+            // While warming, previous error is preserved and fallback reason reports warming.
+            assert_eq!(harness.0.hot_runner_error.as_deref(), Some(initial_err));
+            let warming_reason = harness
+                .0
+                .hot_runner_fallback_reason("ran package cargo test");
+            assert!(
+                warming_reason.contains("hot_runner warming (previous error:"),
+                "got: {warming_reason}"
+            );
+            let rx = harness.0.hot_runner_rx.take().expect("hot_runner_rx active");
+            let (g, res) = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("recovery hot_runner build should finish");
+            harness.0.apply_hot_runner_result(g, res);
+        }
+
+        // 3. Once the automatic rebuild completes, hot_runner is ready and error clears to None
+        // without restarting the daemon!
+        let st2 = harness.0.status();
+        assert!(
+            st2.hot_runner_ready,
+            "hot_runner must recover to ready after fix without daemon restart; err={:?}",
+            st2.hot_runner_error
+        );
+        assert!(
+            st2.hot_runner_error.is_none(),
+            "hot_runner_error must clear once rebuild succeeds, got: {:?}",
+            st2.hot_runner_error
+        );
+
+        // 4. Verify `ReuseGreen` also kicks off background warming when hot_runner is dirty.
+        harness.0.invalidate_hot_runner();
+        let r3 = harness.test().unwrap();
+        assert!(r3.ok && r3.mode == "daemon-no-change", "expected ReuseGreen, got {r3:?}");
+        assert!(
+            harness.0.hot_runner.is_some() || harness.0.hot_runner_rx.is_some(),
+            "ReuseGreen must trigger HotRunner warming when dirty"
+        );
+        if let Some(rx) = harness.0.hot_runner_rx.take() {
+            let (g, res) = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("ReuseGreen hot_runner build should finish");
+            harness.0.apply_hot_runner_result(g, res);
+        }
+        assert!(harness.0.status().hot_runner_ready);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
         let _ = fs::remove_dir_all(&ws);
     }
 }
