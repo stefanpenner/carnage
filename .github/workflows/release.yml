@@ -1,11 +1,12 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build:
@@ -14,19 +15,48 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build release binaries
-        run: cargo build --release --bin carnage --bin carnage_header
-      - name: Package tarball
+      - name: Verify lockstep version & build release binaries
+        shell: bash
         run: |
-          tar -czf carnage-${{ github.ref_name }}-${{ matrix.target }}.tar.gz \
-            -C target/release carnage carnage_header
-      - name: Upload GitHub Release asset
-        uses: softprops/action-gh-release@v2
+          ver="v$(cargo pkgid -p carnage | sed 's/.*#//')"
+          grep -q -- "--version ${ver}" action.yml || { echo "action.yml out of lockstep with ${ver}" >&2; exit 1; }
+          cargo build --locked --release --bin carnage --bin carnage_header
+          tar -czf "carnage-${ver}-${{ matrix.target }}.tar.gz" -C target/release carnage carnage_header
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
         with:
-          files: carnage-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          name: release-${{ matrix.target }}
+          path: carnage-*.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate & verify SHA256SUMS
+        run: cd dist && LC_ALL=C sha256sum *.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Publish atomic GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ver="v$(cargo pkgid -p carnage | sed 's/.*#//')"
+          gh release create "$ver" dist/*.tar.gz dist/SHA256SUMS \
+            --draft --target "${{ github.sha }}" --title "$ver" --generate-notes
+          gh release edit "$ver" --draft=false

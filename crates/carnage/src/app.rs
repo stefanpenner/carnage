@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use crate::{
-    analyze, backtest, check, compare, daemon, driver_client, header, init, profile, rules_tiered,
-    seed, workspace,
+    analyze, backtest, check, ci, compare, daemon, driver_client, header, init, profile,
+    rules_tiered, seed, workspace,
 };
 use daemon::{DaemonDriverHealth, DaemonRequest, DaemonResponse};
 
@@ -179,6 +179,16 @@ pub fn run() -> ExitCode {
         max_commits,
         seed_test,
         live_check,
+        ci_action,
+        ci_event,
+        ci_base_sha,
+        ci_rustflags,
+        ci_force_full,
+        ci_skip_clippy,
+        ci_skip_ratchet,
+        ci_dogfood_check,
+        ci_save_seed,
+        ci_cache_hit,
     } = *opts;
     let pkg = package.or_else(|| env::var("CARNAGE_PACKAGE").ok().filter(|s| !s.is_empty()));
     let client_env: Option<std::collections::BTreeMap<String, String>> =
@@ -1034,6 +1044,25 @@ pub fn run() -> ExitCode {
                     ExitCode::SUCCESS
                 }
             }
+        }
+        "ci" => {
+            let d = ci::CiOptions::from_env();
+            let ci_opts = ci::CiOptions {
+                workspace_dir: ws_dir,
+                event: ci_event.unwrap_or(d.event),
+                base_sha: ci_base_sha.or(d.base_sha),
+                head_sha: head_ref,
+                profile: seed_profile,
+                extra_rustflags: ci_rustflags.or(d.extra_rustflags),
+                force_full: ci_force_full || d.force_full,
+                skip_clippy: ci_skip_clippy || d.skip_clippy,
+                skip_ratchet: ci_skip_ratchet || d.skip_ratchet,
+                dogfood_check: ci_dogfood_check || d.dogfood_check,
+                save_seed: ci_save_seed || d.save_seed,
+                cache_hit: ci_cache_hit.unwrap_or(d.cache_hit),
+                json_out,
+            };
+            ci::run_cli(ci_action.as_deref(), &ci_opts)
         }
         "seed" | "_seed" => {
             let targets = if ws_dirs.is_empty() {

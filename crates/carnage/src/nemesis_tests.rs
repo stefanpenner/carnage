@@ -1060,3 +1060,336 @@ fn model_check_dep_seed_invariants_and_baits() {
         "Invariant violated: NoWrongKeyClone"
     );
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CiPhase {
+    Init,
+    Authed,
+    Planned,
+    Executed,
+    Verdict,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CiEventKind {
+    Pr,
+    PushMain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CiPlanKind {
+    None,
+    DocsOnly,
+    Scoped,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CiVerdict {
+    Pending,
+    Green,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CiPlanModelState {
+    phase: CiPhase,
+    event: CiEventKind,
+    bootstrap_digest_ok: bool,
+    base_available: bool,
+    docs_only_paths: bool,
+    doc_included_by_rs: bool,
+    feature_unified: bool,
+    edited_crate: u8,
+    broken_crate: u8, // 0..=2 or 3 (none)
+    broken_is_doctest: bool,
+    env_key: u8,
+    seed_env_key: u8,
+    plan_mode: CiPlanKind,
+    planned_mask: u8, // bitmask over crates {0, 1, 2}
+    run_doctests: bool,
+    seed_restored: bool,
+    exec_failed: bool,
+    verdict: CiVerdict,
+    authed_exec: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CiPlanMutants {
+    skip_bootstrap_digest_check: bool,
+    stale_base_treated_as_docs_only: bool,
+    ignore_doc_include_str: bool,
+    drop_rdep_edge: bool,
+    ignore_feature_unification: bool,
+    skip_doctests_on_scoped: bool,
+    restore_wrong_seed_key: bool,
+    ignore_nonzero_exit: bool,
+}
+
+fn ci_sound_closure(edited_crate: u8, feature_unified: bool) -> u8 {
+    match edited_crate {
+        0 if feature_unified => 0b111,
+        0 => 0b011,
+        1 if feature_unified => 0b111,
+        1 => 0b010,
+        _ => 0b100,
+    }
+}
+
+/// Exhaustive BFS model checker mirroring `docs/specs/CiPlan.tla` across all combinations of
+/// event, bootstrap digest, base availability, docs-only + `include_str!`, feature unification,
+/// 3-crate DAG (`core -> app`, `other`), doctest failures, and 2 env/seed keys.
+fn check_ci_plan_model(mutants: CiPlanMutants) -> Result<usize, String> {
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+
+    for bits in 0u16..(1 << 8) {
+        let b = |k: u16| (bits & (1 << k)) != 0;
+        let event = if b(0) { CiEventKind::PushMain } else { CiEventKind::Pr };
+        for edited_crate in 0..3u8 {
+            for broken_crate in 0..4u8 {
+                let init = CiPlanModelState {
+                    phase: CiPhase::Init,
+                    event,
+                    bootstrap_digest_ok: b(1),
+                    base_available: b(2),
+                    docs_only_paths: b(3),
+                    doc_included_by_rs: b(4),
+                    feature_unified: b(5),
+                    edited_crate,
+                    broken_crate,
+                    broken_is_doctest: b(6),
+                    env_key: u8::from(b(7)),
+                    seed_env_key: 0,
+                    plan_mode: CiPlanKind::None,
+                    planned_mask: 0,
+                    run_doctests: false,
+                    seed_restored: false,
+                    exec_failed: false,
+                    verdict: CiVerdict::Pending,
+                    authed_exec: false,
+                };
+                for seed_env_key in 0..2u8 {
+                    let s = CiPlanModelState { seed_env_key, ..init };
+                    if visited.insert(s) {
+                        queue.push_back(s);
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some(st) = queue.pop_front() {
+        // Invariant 1: NoUnverifiedBootstrap
+        if matches!(st.phase, CiPhase::Planned | CiPhase::Executed) && !st.bootstrap_digest_ok {
+            return Err("Invariant violated: NoUnverifiedBootstrap".into());
+        }
+        // Invariant 2: MainAlwaysFull
+        if matches!(st.phase, CiPhase::Planned | CiPhase::Executed | CiPhase::Verdict)
+            && st.authed_exec
+            && st.event == CiEventKind::PushMain
+            && (st.plan_mode != CiPlanKind::Full || st.planned_mask != 0b111)
+        {
+            return Err("Invariant violated: MainAlwaysFull".into());
+        }
+        // Invariant 3: NoFalseGreenDocsOnly
+        if st.plan_mode == CiPlanKind::DocsOnly
+            && !(st.event == CiEventKind::Pr
+                && st.base_available
+                && st.docs_only_paths
+                && !st.doc_included_by_rs)
+        {
+            return Err("Invariant violated: NoFalseGreenDocsOnly".into());
+        }
+        // Invariant 4: NoIgnoredExit
+        if st.phase == CiPhase::Verdict && st.exec_failed && st.verdict != CiVerdict::Failed {
+            return Err("Invariant violated: NoIgnoredExit".into());
+        }
+        // Invariant 5: NoFalseGreenVerdict (covers both docs-only AND mixed Rust+doc diffs)
+        let reachable_failure = st.broken_crate < 3
+            && (st.doc_included_by_rs
+                || (!st.docs_only_paths
+                    && (ci_sound_closure(st.edited_crate, st.feature_unified)
+                        & (1 << st.broken_crate))
+                        != 0));
+        if st.verdict == CiVerdict::Green && reachable_failure {
+            return Err("Invariant violated: NoFalseGreenVerdict".into());
+        }
+        // Invariant 6: NoWrongSeedKey
+        if st.seed_restored && st.seed_env_key != st.env_key {
+            return Err("Invariant violated: NoWrongSeedKey".into());
+        }
+
+        let next = match st.phase {
+            CiPhase::Init => {
+                let mut n = st;
+                if st.bootstrap_digest_ok || mutants.skip_bootstrap_digest_check {
+                    n.phase = CiPhase::Authed;
+                    n.authed_exec = true;
+                } else {
+                    n.phase = CiPhase::Verdict;
+                    n.authed_exec = false;
+                    n.verdict = CiVerdict::Failed;
+                }
+                n
+            }
+            CiPhase::Authed => {
+                let mut n = st;
+                n.phase = CiPhase::Planned;
+                if st.event == CiEventKind::PushMain {
+                    n.plan_mode = CiPlanKind::Full;
+                    n.planned_mask = 0b111;
+                } else if !st.base_available {
+                    if mutants.stale_base_treated_as_docs_only {
+                        n.plan_mode = CiPlanKind::DocsOnly;
+                        n.planned_mask = 0;
+                    } else {
+                        n.plan_mode = CiPlanKind::Full;
+                        n.planned_mask = 0b111;
+                    }
+                } else if st.docs_only_paths
+                    && (!st.doc_included_by_rs || mutants.ignore_doc_include_str)
+                {
+                    n.plan_mode = CiPlanKind::DocsOnly;
+                    n.planned_mask = 0;
+                } else if st.docs_only_paths
+                    || (st.doc_included_by_rs && !mutants.ignore_doc_include_str)
+                    || (st.edited_crate <= 1
+                        && st.feature_unified
+                        && !mutants.ignore_feature_unification)
+                {
+                    n.plan_mode = CiPlanKind::Full;
+                    n.planned_mask = 0b111;
+                } else {
+                    n.plan_mode = CiPlanKind::Scoped;
+                    let mut mask = ci_sound_closure(
+                        st.edited_crate,
+                        st.feature_unified && !mutants.ignore_feature_unification,
+                    );
+                    if mutants.drop_rdep_edge && st.edited_crate == 0 {
+                        mask &= !0b010;
+                    }
+                    n.planned_mask = mask;
+                }
+                n.run_doctests = n.plan_mode != CiPlanKind::DocsOnly
+                    && !(mutants.skip_doctests_on_scoped && n.plan_mode == CiPlanKind::Scoped);
+                // Safe restore only materializes a cached seed when seed_env_key == env_key.
+                n.seed_restored = n.plan_mode != CiPlanKind::DocsOnly
+                    && (st.seed_env_key == st.env_key || mutants.restore_wrong_seed_key);
+                n
+            }
+            CiPhase::Planned => {
+                let mut n = st;
+                n.phase = CiPhase::Executed;
+                let in_plan = st.broken_crate < 3 && (st.planned_mask & (1 << st.broken_crate)) != 0;
+                n.exec_failed = in_plan && (!st.broken_is_doctest || st.run_doctests);
+                n
+            }
+            CiPhase::Executed => {
+                let mut n = st;
+                n.phase = CiPhase::Verdict;
+                n.verdict = if st.exec_failed && !mutants.ignore_nonzero_exit {
+                    CiVerdict::Failed
+                } else {
+                    CiVerdict::Green
+                };
+                n
+            }
+            CiPhase::Verdict => continue,
+        };
+
+        if visited.insert(next) {
+            queue.push_back(next);
+        }
+    }
+
+    Ok(visited.len())
+}
+
+#[test]
+fn model_check_ci_plan_invariants_and_baits() {
+    let states = check_ci_plan_model(CiPlanMutants::default())
+        .expect("CiPlan TLA+ invariants must hold across all reachable states");
+    println!("CiPlan BFS verified {states} reachable states with 0 violations");
+    assert!(states >= 10_000, "unexpectedly small state space: {states}");
+
+    // Mutant 1: skipping bootstrap SHA-256 digest check
+    assert_eq!(
+        check_ci_plan_model(CiPlanMutants {
+            skip_bootstrap_digest_check: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: NoUnverifiedBootstrap"
+    );
+
+    // Mutant 2: treating stale/unfetchable PR base SHA as docs-only
+    assert_eq!(
+        check_ci_plan_model(CiPlanMutants {
+            stale_base_treated_as_docs_only: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: NoFalseGreenDocsOnly"
+    );
+
+    // Mutant 3: ignoring `include_str!("README.md")` during docs-only classification
+    assert_eq!(
+        check_ci_plan_model(CiPlanMutants {
+            ignore_doc_include_str: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: NoFalseGreenDocsOnly"
+    );
+
+    // Mutant 4: dropping a reverse-dependency edge (`core -> app`)
+    assert_eq!(
+        check_ci_plan_model(CiPlanMutants {
+            drop_rdep_edge: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: NoFalseGreenVerdict"
+    );
+
+    // Mutant 5: ignoring Cargo workspace feature unification (`other` enables feature on `core`)
+    assert_eq!(
+        check_ci_plan_model(CiPlanMutants {
+            ignore_feature_unification: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: NoFalseGreenVerdict"
+    );
+
+    // Mutant 6: skipping doctests on scoped PR runs
+    assert_eq!(
+        check_ci_plan_model(CiPlanMutants {
+            skip_doctests_on_scoped: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: NoFalseGreenVerdict"
+    );
+
+    // Mutant 7: restoring seed with mismatched env key
+    assert_eq!(
+        check_ci_plan_model(CiPlanMutants {
+            restore_wrong_seed_key: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: NoWrongSeedKey"
+    );
+
+    // Mutant 8: ignoring non-zero command exit
+    assert_eq!(
+        check_ci_plan_model(CiPlanMutants {
+            ignore_nonzero_exit: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: NoIgnoredExit"
+    );
+}

@@ -4,6 +4,7 @@ pub mod backtest;
 pub mod build_inputs;
 pub mod callgraph;
 pub mod check;
+pub mod ci;
 pub mod cli;
 pub mod compare;
 pub mod cranelift_cache;

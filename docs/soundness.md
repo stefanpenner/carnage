@@ -45,6 +45,7 @@ It does not stub:
 - Strips workspace members, local `path` dependencies, name collisions, `incremental/`, binaries, and Cargo lock files before atomic rename publish. Any deletion error aborts publication and removes staging.
 - Never creates hardlinks (`clonefile` on APFS, `FICLONE` on Linux Btrfs/XFS, or isolated file copy).
 - [DepSeed.tla](specs/DepSeed.tla) and `model_check_dep_seed_invariants_and_baits` in [nemesis_tests.rs](../crates/carnage/src/nemesis_tests.rs) check 49,600 reachable states and 6 mutant baits with 0 violations.
+- [CiPlan.tla](specs/CiPlan.tla) and `model_check_ci_plan_invariants_and_baits` in [nemesis_tests.rs](../crates/carnage/src/nemesis_tests.rs) check 21,504 reachable CI states and 8 mutant baits (bootstrap SHA-256 verification, `main` always full, `include_str!` doc fail-closed, feature-unification fail-closed, doctest preservation, exit-code propagation, and seed env-key matching) with 0 violations.
 
 ## 4. Verified Fault-Injection Matrix
 

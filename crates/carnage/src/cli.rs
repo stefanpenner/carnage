@@ -17,6 +17,7 @@ Commands:
   compare        Benchmark cargo vs carnage side-by-side on this workspace
   classify-diff  Classify git diff blast_radius as `isolated` or `pub-interface`
   seed           Restore or save immutable Registry-Only CoW Seed (`restore` | `save`)
+  ci             Fail-closed diff-scoped CI runner (`plan` | `run`)
   analyze        Report workspace findings (--card, --json) or list core crates (--core-crates)
   profile        Sample a workload, rank >=5% hot crates, optionally --apply [--prune]
   ratchet        Rank hotspots, lock/tighten .carnage/ratchet.txt (--init, --update [--unlock], --check)";
@@ -220,6 +221,16 @@ pub struct CliOptions {
     pub max_commits: usize,
     pub seed_test: bool,
     pub live_check: bool,
+    pub ci_action: Option<String>,
+    pub ci_event: Option<String>,
+    pub ci_base_sha: Option<String>,
+    pub ci_rustflags: Option<String>,
+    pub ci_force_full: bool,
+    pub ci_skip_clippy: bool,
+    pub ci_skip_ratchet: bool,
+    pub ci_dogfood_check: bool,
+    pub ci_save_seed: bool,
+    pub ci_cache_hit: Option<bool>,
 }
 
 pub fn parse_cli_args(
@@ -277,6 +288,16 @@ pub fn parse_cli_args(
         max_commits: 50,
         seed_test: false,
         live_check: false,
+        ci_action: None,
+        ci_event: None,
+        ci_base_sha: None,
+        ci_rustflags: None,
+        ci_force_full: false,
+        ci_skip_clippy: false,
+        ci_skip_ratchet: false,
+        ci_dogfood_check: false,
+        ci_save_seed: false,
+        ci_cache_hit: None,
     };
 
     let mut i = 2;
@@ -314,6 +335,7 @@ pub fn parse_cli_args(
             "--base" => {
                 if let Some(b) = args.get(i + 1) {
                     opts.base_ref = b.clone();
+                    opts.ci_base_sha = Some(b.clone());
                     i += 2;
                 } else {
                     return Err("missing git ref for --base".into());
@@ -441,6 +463,47 @@ pub fn parse_cli_args(
                 opts.live_check = true;
                 i += 1;
             }
+            "--event" if cmd == "ci" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("missing value for --event".into());
+                };
+                opts.ci_event = Some(v.clone());
+                i += 2;
+            }
+            "--rustflags" if cmd == "ci" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("missing value for --rustflags".into());
+                };
+                opts.ci_rustflags = Some(v.clone());
+                i += 2;
+            }
+            "--full" if cmd == "ci" => {
+                opts.ci_force_full = true;
+                i += 1;
+            }
+            "--skip-clippy" if cmd == "ci" => {
+                opts.ci_skip_clippy = true;
+                i += 1;
+            }
+            "--skip-ratchet" if cmd == "ci" => {
+                opts.ci_skip_ratchet = true;
+                i += 1;
+            }
+            "--dogfood-check" if cmd == "ci" => {
+                opts.ci_dogfood_check = true;
+                i += 1;
+            }
+            "--save-seed" if cmd == "ci" => {
+                opts.ci_save_seed = true;
+                i += 1;
+            }
+            "--cache-hit" if cmd == "ci" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("missing value for --cache-hit".into());
+                };
+                opts.ci_cache_hit = Some(v == "true");
+                i += 2;
+            }
             "-h" | "--help" => {
                 return Ok(ParsedCli::Help { exit_code: 0 });
             }
@@ -453,6 +516,12 @@ pub fn parse_cli_args(
                     && (other == "restore" || other == "save")
                 {
                     opts.seed_action = Some(other.to_string());
+                    i += 1;
+                } else if cmd == "ci"
+                    && opts.ci_action.is_none()
+                    && matches!(other, "plan" | "run")
+                {
+                    opts.ci_action = Some(other.to_string());
                     i += 1;
                 } else {
                     return Err(format!("unknown arg: {other}"));
