@@ -148,3 +148,5 @@ carnage _backtest -w . --seed-test
 cargo run --release --bin bench -- all
 cargo run --release --bin blood_examples_bench -- --check
 ```
+
+<!-- v0.4.1 live probe -->
