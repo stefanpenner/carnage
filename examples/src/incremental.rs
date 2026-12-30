@@ -12,6 +12,7 @@ fn subtotal(qty: u64) -> u64 {
 }
 
 pub fn price_tag(qty: u64) -> String {
+    let _probe = 1;
     format!("{} USD each", price(qty))
 }
 
