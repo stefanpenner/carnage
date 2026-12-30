@@ -404,8 +404,9 @@ fn compile_one_invocation(
     if !cfg.rustflags.is_empty() {
         cmd.env("RUSTFLAGS", cfg.rustflags);
     }
-    if let Some((env_key, shim, cap_dir, target_prefix)) = cfg.cgr1_capture {
-        cmd.env(env_key, shim)
+    if let Some((rustc_shim, link_shim, cap_dir, target_prefix)) = cfg.cgr1_capture {
+        cmd.env("RUSTC_WORKSPACE_WRAPPER", rustc_shim)
+            .env("CARNAGE_LINK_SHIM", link_shim)
             .env("CARNAGE_LINK_CAPTURE_DIR", cap_dir)
             .env("CARNAGE_LINK_TARGET_PREFIX", target_prefix);
     }
@@ -768,7 +769,7 @@ pub struct OverlapRunConfig<'a> {
     pub run_ratchet_bin: Option<&'a str>,
     pub silent: bool,
     pub gha: bool,
-    pub cgr1_capture: Option<(&'a str, &'a Path, &'a Path, &'a str)>,
+    pub cgr1_capture: Option<(&'a Path, &'a Path, &'a Path, &'a str)>,
     pub cgr1_json_out: Option<&'a Mutex<Vec<u8>>>,
 }
 

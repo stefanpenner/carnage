@@ -809,10 +809,13 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
         None
     };
     let cgr1_json_buf = std::sync::Mutex::new(Vec::new());
-    let cgr1_capture_arg = live_cgr1_session.as_ref().and_then(|s| {
-        s.linker_env_key
-            .as_deref()
-            .map(|k| (k, s.shim.as_path(), s.cap_dir.as_path(), s.target_prefix.as_str()))
+    let cgr1_capture_arg = live_cgr1_session.as_ref().map(|s| {
+        (
+            s.rustc_shim.as_path(),
+            s.link_shim.as_path(),
+            s.cap_dir.as_path(),
+            s.target_prefix.as_str(),
+        )
     });
 
     let overlap_cfg = executor::OverlapRunConfig {

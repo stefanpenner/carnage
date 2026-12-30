@@ -46,6 +46,95 @@ pub(crate) fn write_linker_shim(dir: &Path, carnage_bin: Option<&Path>) -> Resul
     Ok(shim)
 }
 
+pub(crate) fn write_rustc_wrapper_shim(
+    dir: &Path,
+    carnage_bin: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let exe = match carnage_bin {
+        Some(p) => p.to_path_buf(),
+        None => env::current_exe().map_err(|e| format!("current_exe: {e}"))?,
+    };
+    let shim = dir.join("carnage-rustc.sh");
+    let script = format!("#!/bin/sh\nexec '{}' _rustc \"$@\"\n", exe.display());
+    fs::write(&shim, script).map_err(|e| format!("write rustc wrapper shim: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod rustc wrapper shim: {e}"))?;
+    }
+    Ok(shim)
+}
+
+fn is_workspace_linked_rustc_invocation(rustc_args: &[String]) -> bool {
+    let mut is_linked = false;
+    let mut i = 0usize;
+    while i < rustc_args.len() {
+        let a = rustc_args[i].as_str();
+        if a == "-vV" || a == "--version" || a == "--print" || a.starts_with("--print=") {
+            return false;
+        }
+        if a == "--test" || a == "--crate-type=bin" {
+            is_linked = true;
+        } else if a == "--crate-type" && rustc_args.get(i + 1).map(String::as_str) == Some("bin") {
+            is_linked = true;
+            i += 1;
+        }
+        i += 1;
+    }
+    is_linked
+}
+
+/// Workspace-only `RUSTC_WORKSPACE_WRAPPER` (`carnage _rustc <rustc> <args...>`).
+/// Injects `-C linker=<CARNAGE_LINK_SHIM>` ONLY on workspace `--test` and `--crate-type bin`
+/// links (leaving all third-party crates, proc-macros, and `.rlib`s 100% untouched for pure `dep-seed`).
+pub(crate) fn run_rustc_wrapper(args: &[String]) -> ExitCode {
+    let Some((rustc, rustc_args)) = args.split_first() else {
+        eprintln!("carnage _rustc: missing rustc executable");
+        return ExitCode::from(2);
+    };
+    let mut cmd = Command::new(rustc);
+    if let Ok(link_shim) = env::var("CARNAGE_LINK_SHIM")
+        && !link_shim.is_empty()
+        && is_workspace_linked_rustc_invocation(rustc_args)
+    {
+        let mut forwarded = Vec::with_capacity(rustc_args.len() + 2);
+        let mut real_linker: Option<String> = None;
+        let mut i = 0usize;
+        while i < rustc_args.len() {
+            let a = &rustc_args[i];
+            if a == "-C" && i + 1 < rustc_args.len() {
+                if let Some(orig) = rustc_args[i + 1].strip_prefix("linker=") {
+                    real_linker = Some(orig.to_string());
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(orig) = a.strip_prefix("-Clinker=") {
+                real_linker = Some(orig.to_string());
+                i += 1;
+                continue;
+            }
+            forwarded.push(a.clone());
+            i += 1;
+        }
+        forwarded.push("-C".into());
+        forwarded.push(format!("linker={link_shim}"));
+        cmd.args(&forwarded);
+        if let Some(orig) = real_linker {
+            cmd.env("CARNAGE_REAL_LINKER", orig);
+        }
+    } else {
+        cmd.args(rustc_args);
+    }
+    match cmd.status() {
+        Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+        Err(e) => {
+            eprintln!("carnage _rustc: failed spawning `{rustc}`: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 pub(crate) fn load_captures_map(cap_dir: &Path) -> CapturesIndex {
     let mut idx = CapturesIndex::default();
     let Ok(rd) = fs::read_dir(cap_dir) else {

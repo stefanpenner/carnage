@@ -12,7 +12,9 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::build_inputs;
-use crate::cgr1::linker::{CapturesIndex, load_captures_map, write_linker_shim};
+use crate::cgr1::linker::{
+    CapturesIndex, load_captures_map, write_linker_shim, write_rustc_wrapper_shim,
+};
 use crate::cgr1::obj_reloc::{
     ObjParseOutcome, ObjRelocGraph, demangle_rust_path, parse_object_or_archive,
 };
@@ -516,42 +518,13 @@ fn build_shard_from_graph(
     }
 }
 
-fn cargo_target_linker_env_key(root: &Path) -> Option<String> {
-    let out = Command::new("rustc")
-        .arg("-vV")
-        .current_dir(root)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let host = text
-        .lines()
-        .find_map(|l| l.strip_prefix("host:"))
-        .map(str::trim)?;
-    if host.is_empty() {
-        return None;
-    }
-    let mut key = String::from("CARGO_TARGET_");
-    for ch in host.chars() {
-        if ch == '-' {
-            key.push('_');
-        } else {
-            key.push(ch.to_ascii_uppercase());
-        }
-    }
-    key.push_str("_LINKER");
-    Some(key)
-}
-
-/// Active linker-capture session for single-pass `CGR1` indexing (automatically cleans up `tmp_dir`).
+/// Active workspace-only `RUSTC_WORKSPACE_WRAPPER` capture session (cleans up `tmp_dir` on drop).
 pub struct Cgr1LiveCaptureSession {
     tmp_dir: PathBuf,
     pub cap_dir: PathBuf,
-    pub shim: PathBuf,
+    pub link_shim: PathBuf,
+    pub rustc_shim: PathBuf,
     pub target_prefix: String,
-    pub linker_env_key: Option<String>,
 }
 
 impl Drop for Cgr1LiveCaptureSession {
@@ -570,7 +543,8 @@ pub fn prepare_live_capture(
     let _ = fs::remove_dir_all(&tmp_dir);
     let cap_dir = tmp_dir.join("caps");
     fs::create_dir_all(&cap_dir).map_err(|e| format!("create capture dir: {e}"))?;
-    let shim = write_linker_shim(&tmp_dir, carnage_bin)?;
+    let link_shim = write_linker_shim(&tmp_dir, carnage_bin)?;
+    let rustc_shim = write_rustc_wrapper_shim(&tmp_dir, carnage_bin)?;
     let target_dir = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("target"));
@@ -578,13 +552,12 @@ pub fn prepare_live_capture(
         .unwrap_or(target_dir)
         .to_string_lossy()
         .into_owned();
-    let linker_env_key = cargo_target_linker_env_key(&root);
     Ok(Cgr1LiveCaptureSession {
         tmp_dir,
         cap_dir,
-        shim,
+        link_shim,
+        rustc_shim,
         target_prefix,
-        linker_env_key,
     })
 }
 
@@ -657,24 +630,15 @@ pub fn build_cgr1_archive(ws_root: &Path, opts: &Cgr1BuildOptions) -> Result<Cgr
     let mut cmd = Command::new("cargo");
     cmd.args(["test", "--no-run", "--workspace", "--message-format=json"])
         .current_dir(&root)
+        .env("RUSTC_WORKSPACE_WRAPPER", &session.rustc_shim)
+        .env("CARNAGE_LINK_SHIM", &session.link_shim)
         .env("CARNAGE_LINK_CAPTURE_DIR", &session.cap_dir)
         .env("CARNAGE_LINK_TARGET_PREFIX", &session.target_prefix)
         .env("CARGO_INCREMENTAL", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(env_key) = &session.linker_env_key {
-        if !opts.rustflags.trim().is_empty() {
-            cmd.env("RUSTFLAGS", opts.rustflags.trim());
-        }
-        cmd.env(env_key, &session.shim);
-    } else {
-        let combined = if opts.rustflags.trim().is_empty() {
-            format!("-C linker={}", session.shim.display())
-        } else {
-            format!("{} -C linker={}", opts.rustflags.trim(), session.shim.display())
-        };
-        cmd.env("RUSTFLAGS", &combined)
-            .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    if !opts.rustflags.trim().is_empty() {
+        cmd.env("RUSTFLAGS", opts.rustflags.trim());
     }
     if opts.profile == "release" {
         cmd.arg("--release");
@@ -1274,6 +1238,25 @@ pub fn discover_cgr1_archive(root: &Path, env_key: &str, deps_hash: &str) -> Opt
         let cand = Path::new(&mq_dir).join("latest/cgr1/index.cgr1");
         if cand.is_file() {
             return Some(cand);
+        }
+    }
+    let local_mq = root.join(".git/mq/cache/baselines/latest/cgr1/index.cgr1");
+    if local_mq.is_file() {
+        return Some(local_mq);
+    }
+    if root.join(".git").is_file()
+        && let Ok(out) = Command::new("git")
+            .args(["rev-parse", "--git-common-dir"])
+            .current_dir(root)
+            .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let p = PathBuf::from(raw.trim());
+        let common = if p.is_absolute() { p } else { root.join(p) };
+        let wt_mq = common.join("mq/cache/baselines/latest/cgr1/index.cgr1");
+        if wt_mq.is_file() {
+            return Some(wt_mq);
         }
     }
     let default_target = root.join("target/carnage-cgr1.bin");

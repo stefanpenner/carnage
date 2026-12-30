@@ -13,6 +13,7 @@ pub mod obj_reloc;
 pub mod producer;
 pub mod wire;
 
+pub use cli::{Cgr1QuerySession, open_cgr1_file};
 pub use contract::{contract_single_shard, contract_workspace_shards};
 
 pub use eval::{

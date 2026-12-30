@@ -1389,3 +1389,83 @@ fn runs_bin_via_aliased_concat() {
         q_ex.decision, sh_ex
     );
 }
+
+#[test]
+fn cgr1_07_single_fd_atomic_rename_and_batch_session_reuse() {
+    let repo = TempRepo::new("n7_single_fd_and_batch");
+    repo.write(".gitignore", "target/\n");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/m\"]\nresolver = \"2\"\n",
+    );
+    repo.write(
+        "crates/m/Cargo.toml",
+        "[package]\nname = \"m\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    repo.write(
+        "crates/m/src/lib.rs",
+        "#[inline(never)]\npub fn f1() -> i32 { 1 }\n#[inline(never)]\npub fn f2() -> i32 { 2 }\n#[test]\nfn t1() { assert_eq!(f1(), 1); }\n#[test]\nfn t2() { assert_eq!(f2(), 2); }\n",
+    );
+    let gen_lock = Command::new("cargo")
+        .arg("generate-lockfile")
+        .current_dir(repo.path())
+        .status()
+        .expect("generate lockfile");
+    assert!(gen_lock.success());
+    let base = repo.commit("init m");
+
+    let arch_path = repo.path().join("target/n7.cgr1");
+    build_cgr1_archive(
+        repo.path(),
+        &Cgr1BuildOptions {
+            profile: "debug".into(),
+            rustflags: String::new(),
+            out_path: Some(arch_path.clone()),
+            carnage_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_carnage"))),
+            publish_mq: true,
+            quiet: true,
+        },
+    )
+    .expect("build CGR1 via RUSTC_WORKSPACE_WRAPPER");
+
+    // 1. Single-fd atomic snapshot test: open archive, overwrite on-disk path via rename,
+    //    then lazily load shard 0 — MUST still read original valid inode cleanly!
+    let mut opened = carnage::cgr1::open_cgr1_file(&arch_path).expect("open single fd");
+    let bogus = repo.path().join("target/n7.bogus");
+    fs::write(&bogus, b"CORRUPTED_REPLACEMENT").unwrap();
+    fs::rename(&bogus, &arch_path).unwrap();
+    assert!(
+        opened.load_shard(0).is_ok(),
+        "single-fd archive MUST survive concurrent atomic rename on disk"
+    );
+
+    // 2. Batch Cgr1QuerySession over 10 commits reusing 1 fd + 1 digest + cached shards/fps.
+    let mq_arch = repo
+        .path()
+        .join(".git/mq/cache/baselines/latest/cgr1/index.cgr1");
+    assert!(mq_arch.is_file(), "publish_mq must publish index.cgr1");
+    let mut heads = Vec::new();
+    for k in 10..20 {
+        repo.git(&["reset", "--hard", &base]);
+        repo.write(
+            "crates/m/src/lib.rs",
+            &format!(
+                "#[inline(never)]\npub fn f1() -> i32 {{ {k} }}\n#[inline(never)]\npub fn f2() -> i32 {{ 2 }}\n#[test]\nfn t1() {{ assert_eq!(f1(), 1); }}\n#[test]\nfn t2() {{ assert_eq!(f2(), 2); }}\n"
+            ),
+        );
+        heads.push(repo.commit(&format!("edit f1 -> {k}")));
+    }
+    let mut sess = carnage::cgr1::Cgr1QuerySession::open(&mq_arch, repo.path(), "debug", "")
+        .expect("open Cgr1QuerySession");
+    let entries = vec![("M".to_string(), "crates/m/src/lib.rs".to_string())];
+    for head in &heads {
+        let res = sess.evaluate_entries(&base, head, &entries);
+        match res.decision {
+            Cgr1Decision::Narrow { targets, .. } => {
+                assert!(targets.contains(&"test:m:lib::t1".to_string()));
+                assert!(!targets.contains(&"test:m:lib::t2".to_string()));
+            }
+            other => panic!("expected Narrow for f1 batch query, got {other:?}"),
+        }
+    }
+}
