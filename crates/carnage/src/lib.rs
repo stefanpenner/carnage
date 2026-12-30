@@ -16,6 +16,7 @@ pub mod hot_runner;
 pub mod init;
 #[cfg(test)]
 mod nemesis_tests;
+pub mod platform;
 pub mod profile;
 pub mod promises;
 pub mod proven;

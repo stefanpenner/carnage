@@ -77,6 +77,7 @@ escape crates/carnage/src/app.rs::ensure_daemon::allow
 escape crates/carnage/src/daemon.rs::allow
 escape crates/carnage/src/daemon.rs::current_binary_id::allow
 escape crates/carnage/src/driver_client.rs::spawn_checked::allow
+escape crates/carnage/src/platform.rs::allow
 file_budget crates/carnage/src/analyze.rs::64KiB
 file_budget crates/carnage/src/daemon.rs::128KiB
 file_budget crates/carnage/src/header.rs::64KiB
@@ -95,7 +96,6 @@ panic crates/carnage/src/cranelift_cache.rs::define_var
 panic crates/carnage/src/daemon.rs::handle_test
 panic crates/carnage/src/daemon.rs::serve
 panic crates/carnage/src/header.rs::compute_tree_interface_svh_hex_with_args
-panic crates/carnage/src/hot_runner.rs::build_and_load
 panic examples/src/bin/oss_bench.rs::bench_oss
 panic examples/src/bin/oss_bench.rs::ensure_clone
 panic examples/src/concurrency.rs::first_ok
@@ -146,13 +146,15 @@ proven workspace::missing_property_or_model_test
 pub_fanout carnage
 unbounded_channel examples/src/bin/claims_bench/cases_trust.rs::run_claim_11
 unsafe crates/carnage/src/app.rs::run
-unsafe crates/carnage/src/daemon.rs::current_rss_mb
-unsafe crates/carnage/src/hot_runner.rs
 unsafe crates/carnage/src/hot_runner.rs::build_and_load
 unsafe crates/carnage/src/hot_runner.rs::compile_rustc_patch
-unsafe crates/carnage/src/hot_runner.rs::drop
 unsafe crates/carnage/src/hot_runner.rs::patch
 unsafe crates/carnage/src/hot_runner.rs::run_test
+unsafe crates/carnage/src/platform.rs
+unsafe crates/carnage/src/platform.rs::drop
+unsafe crates/carnage/src/platform.rs::open
+unsafe crates/carnage/src/platform.rs::process_rss_mb_impl
+unsafe crates/carnage/src/platform.rs::symbol
 unsafe crates/carnage/src/seed/os.rs::clone_tree_impl
 unsafe examples/src/effects_and_simd.rs::has_byte
 velocity crates/carnage/src/bin/carnage_header.rs::mod gate

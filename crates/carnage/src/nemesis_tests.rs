@@ -3,11 +3,9 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
 
 use crate::cranelift_cache::CraneliftCache;
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
-use crate::init::run_init;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ModelState {
@@ -364,6 +362,8 @@ fn nemesis_init_refuses_symlink_overwrite() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
+        use std::path::PathBuf;
+        use crate::init::run_init;
         let dir = std::env::temp_dir().join(format!("carnage_nemesis_sym_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

@@ -26,3 +26,15 @@ jobs:
       - name: Bench check + fault injection
         if: steps.carnage.outputs.skip != 'true'
         run: cargo run --bin bench -- check 2
+
+  windows-check:
+    name: Windows Check
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -D warnings
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Check workspace on Windows
+        run: cargo check --workspace --all-targets

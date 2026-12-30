@@ -600,7 +600,10 @@ pub fn run() -> ExitCode {
                 if res.mode == "daemon-no-change"
                     && let Some(ref bname) = target_bin
                 {
-                    let bin_path = ws_dir.join("target").join("debug").join(bname);
+                    let bin_path = ws_dir
+                        .join("target")
+                        .join("debug")
+                        .join(crate::platform::exe_filename(bname));
                     if bin_path.is_file() {
                         let status = Command::new(&bin_path)
                             .args(&passthrough_args)
@@ -830,7 +833,10 @@ pub fn run() -> ExitCode {
                             return ExitCode::from(1);
                         }
                     }
-                    let bin_path = ws_dir.join("target").join("release").join(bname);
+                    let bin_path = ws_dir
+                        .join("target")
+                        .join("release")
+                        .join(crate::platform::exe_filename(bname));
                     let mut v = vec![bin_path.display().to_string()];
                     v.extend(passthrough_args.iter().cloned());
                     v

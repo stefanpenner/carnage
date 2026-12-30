@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Mutex;
@@ -23,6 +22,7 @@ use crate::cranelift_cache::CraneliftCache;
 use crate::driver_client::DriverClient;
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
 use crate::hot_runner::{HotRunner, find_item_fn_in_file};
+use crate::platform::{IpcListener, IpcStream};
 use crate::workspace::{
     WorkspaceState, merge_dep_info_into_build_inputs, merge_emitted_dep_infos_into_build_inputs,
     merge_target_dep_info_into_build_inputs,
@@ -207,7 +207,7 @@ where
 {
     let sock = socket_path(workspace_dir);
     let mut stream =
-        UnixStream::connect(&sock).map_err(|e| format!("connect {}: {e}", sock.display()))?;
+        IpcStream::connect(&sock).map_err(|e| format!("connect {}: {e}", sock.display()))?;
     let line = serde_json::to_string(req).map_err(|e| format!("encode req: {e}"))?;
     stream
         .write_all(line.as_bytes())
@@ -282,12 +282,12 @@ pub fn format_fast_path_test_output(report: &TestReport, color: bool) -> Option<
 
 #[derive(Clone, Copy, Default)]
 struct StreamOptions<'a> {
-    sink: Option<&'a Mutex<UnixStream>>,
+    sink: Option<&'a Mutex<IpcStream>>,
     color: bool,
     client_env: Option<&'a BTreeMap<String, String>>,
 }
 
-fn write_stream_chunk(sink: &Mutex<UnixStream>, is_stderr: bool, data: &str) {
+fn write_stream_chunk(sink: &Mutex<IpcStream>, is_stderr: bool, data: &str) {
     if data.is_empty() {
         return;
     }
@@ -310,7 +310,7 @@ fn has_color_arg(args: &[String]) -> bool {
 
 fn run_command_capturing(
     cmd: &mut Command,
-    sink: Option<&Mutex<UnixStream>>,
+    sink: Option<&Mutex<IpcStream>>,
     context: &str,
 ) -> Result<(ExitStatus, String, String), String> {
     let Some(sink) = sink else {
@@ -477,17 +477,7 @@ pub fn parse_libtest_output(stdout: &str) -> (Vec<String>, Vec<String>, Vec<Stri
 }
 
 fn current_rss_mb() -> f64 {
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    if rc != 0 {
-        return 0.0;
-    }
-    // On macOS ru_maxrss is in bytes; on Linux it's in kilobytes.
-    if cfg!(target_os = "macos") {
-        (usage.ru_maxrss as f64) / (1024.0 * 1024.0)
-    } else {
-        (usage.ru_maxrss as f64) / 1024.0
-    }
+    crate::platform::process_rss_mb()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -4031,7 +4021,7 @@ pub fn serve(workspace_dir: &Path) -> Result<(), String> {
     if sock.exists() {
         let _ = fs::remove_file(&sock);
     }
-    let listener = UnixListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
+    let listener = IpcListener::bind(&sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
     eprintln!(
         "carnage daemon listening on {} (pid={}, hot_runner=lazy)",
         sock.display(),
@@ -4514,10 +4504,10 @@ mod tests {
         fs::create_dir_all(&ws).unwrap();
         let sock = socket_path(&ws);
         let _ = fs::remove_file(&sock);
-        let listener = UnixListener::bind(&sock).unwrap();
+        let listener = IpcListener::bind(&sock).unwrap();
 
         let server = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
+            let mut conn = listener.accept().unwrap();
             let mut reader = BufReader::new(conn.try_clone().unwrap());
             let mut req_line = String::new();
             reader.read_line(&mut req_line).unwrap();

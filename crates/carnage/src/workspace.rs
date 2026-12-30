@@ -453,7 +453,10 @@ fn resolve_cache_base_dir(
 pub fn cache_base_dir() -> PathBuf {
     let carnage_cache_dir = std::env::var("CARNAGE_CACHE_DIR").ok();
     let xdg_cache_home = std::env::var("XDG_CACHE_HOME").ok();
-    let home = std::env::var("HOME").ok();
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()));
     resolve_cache_base_dir(
         carnage_cache_dir.as_deref(),
         xdg_cache_home.as_deref(),
