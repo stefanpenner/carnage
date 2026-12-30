@@ -6,7 +6,7 @@
 <h1 align="center">carnage</h1>
 
 <p align="center">
-  <strong>Rust velocity for AI agents (and humans)</strong><br>
+  <strong>Experimental Rust velocity for AI agents (and humans)</strong><br>
   Isolated warm checks, hot-patched scoped tests, automatic CoW dependency seeding, and CI velocity ratchets.<br>
   Plain Rust, enforced idioms, and targeted build-tool fixes. No language switch required.
 </p>
