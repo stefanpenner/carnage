@@ -47,6 +47,8 @@ allow_io = [
     "bin::carnage_header",
     "bin::stress",
     "callgraph",
+    "cgr1::cli",
+    "cgr1::producer",
     "check",
     "ci",
     "ci::executor",

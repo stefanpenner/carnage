@@ -815,6 +815,79 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     let (mut stages, mq_summary, mut all_ok) = executor::execute_overlapped_plan(&overlap_cfg);
     executor::write_mq_summary_if_requested(&mq_summary);
 
+    if env_bool("CARNAGE_CGR1_SHADOW")
+        && let Some(base) = opts.base_sha.as_deref()
+        && let Some(archive_path) =
+            crate::cgr1::producer::discover_cgr1_archive(&root, &plan.env_key, &plan.deps_hash)
+    {
+        let t_sh = Instant::now();
+        let shadow_failures: Vec<String> = mq_summary
+            .failed_targets
+            .iter()
+            .filter(|t| *t == "full" || t.starts_with("test:"))
+            .cloned()
+            .collect();
+        let compile_failed = !all_ok
+            && shadow_failures.is_empty()
+            && stages.iter().any(|s| {
+                !s.ok
+                    && (s.label.contains("compile")
+                        || s.label.contains("build")
+                        || s.label.contains("test"))
+            });
+        match crate::cgr1::producer::query_cgr1_for_diff(
+            &archive_path,
+            &root,
+            base,
+            &opts.head_sha,
+            &opts.profile,
+            &plan.resolved_rustflags,
+        ) {
+            Ok(eval_res) => {
+                let shadow =
+                    crate::cgr1::compare_shadow_prediction(&eval_res.decision, &shadow_failures);
+                let ok = shadow.ok && !compile_failed;
+                let elapsed_ms = t_sh.elapsed().as_secs_f64() * 1000.0;
+                if !ok {
+                    all_ok = false;
+                    if !silent {
+                        eprintln!(
+                            "✗ CGR1 shadow MISSED failure(s): {}",
+                            if compile_failed {
+                                "compile failed during full verification".into()
+                            } else {
+                                shadow.missed_failures.join(", ")
+                            }
+                        );
+                    }
+                } else if !silent {
+                    println!(
+                        "✓ CGR1 shadow parity OK (shards_loaded={}, 0 missed failures, {:.1} ms)",
+                        eval_res.shards_loaded, elapsed_ms
+                    );
+                }
+                stages.push(CiStageResult {
+                    label: "CGR1 shadow parity".into(),
+                    ok,
+                    exit_code: i32::from(!ok),
+                    elapsed_ms,
+                });
+            }
+            Err(e) => {
+                all_ok = false;
+                if !silent {
+                    eprintln!("✗ CGR1 shadow query failed: {e}");
+                }
+                stages.push(CiStageResult {
+                    label: "CGR1 shadow parity".into(),
+                    ok: false,
+                    exit_code: 1,
+                    elapsed_ms: t_sh.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+        }
+    }
+
     if !ratchet_only && all_ok && opts.save_seed && !opts.cache_hit && root.join("Cargo.lock").is_file() {
         let st = save_seed_after_run(&root, opts, &plan, &target_plan, silent);
         all_ok &= st.ok;
@@ -824,6 +897,23 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     if !ratchet_only && all_ok && opts.save_ws_seed && root.join("Cargo.lock").is_file() {
         let st = save_ws_seed_after_run(&root, opts, &plan, silent);
         stages.push(st);
+        if env_bool("CARNAGE_CGR1_SAVE") {
+            let ws_dir = seed::ws::ws_seed_dir_for(&plan.env_key, &plan.deps_hash);
+            let self_exe = env::current_exe().ok();
+            let cgr_opts = crate::cgr1::producer::Cgr1BuildOptions {
+                profile: opts.profile.clone(),
+                rustflags: plan.resolved_rustflags.clone(),
+                out_path: Some(ws_dir.join("cgr1.bin")),
+                carnage_bin: self_exe,
+                publish_mq: false,
+                quiet: silent,
+            };
+            if let Err(e) = crate::cgr1::producer::build_cgr1_archive(&root, &cgr_opts)
+                && !silent
+            {
+                eprintln!("⚠ CGR1 save failed: {e}");
+            }
+        }
     }
 
     if all_ok && opts.dogfood_check {

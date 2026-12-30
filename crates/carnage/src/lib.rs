@@ -3,6 +3,7 @@ pub mod app;
 pub mod backtest;
 pub mod build_inputs;
 pub mod callgraph;
+pub mod cgr1;
 pub mod check;
 pub mod ci;
 pub mod cli;
