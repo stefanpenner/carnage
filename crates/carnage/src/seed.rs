@@ -253,10 +253,9 @@ pub fn compute_seed_env_key(
     profile: &str,
     rustflags: &str,
     target_triple: &str,
-    mutable_pkgs: &BTreeSet<String>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"carnage-dep-seed-env-v2\n");
+    hasher.update(b"carnage-dep-seed-env-v3\n");
     hasher.update(rustc_vv.as_bytes());
     hasher.update(b"\0");
     hasher.update(profile.as_bytes());
@@ -264,12 +263,12 @@ pub fn compute_seed_env_key(
     hasher.update(rustflags.as_bytes());
     hasher.update(b"\0");
     hasher.update(target_triple.as_bytes());
-    hasher.update(b"\0");
-    for m in mutable_pkgs {
-        hasher.update(m.as_bytes());
-        hasher.update(b"\n");
-    }
     hasher.finalize().to_hex()[..16].to_string()
+}
+
+fn local_env_tag(env_key: &str, root: &Path) -> String {
+    let ws_id = blake3::hash(root.to_string_lossy().as_bytes()).to_hex();
+    format!("{env_key}:{}", &ws_id[..16])
 }
 
 pub fn compute_seed_key(
@@ -371,7 +370,7 @@ pub fn resolve_seed_location(
 
 struct ResolvedSeed {
     key: String,
-    env_key: String,
+    local_env: String,
     seed_dir: PathBuf,
     pkgs: LockPackageSets,
 }
@@ -403,18 +402,13 @@ fn resolve_seed_full(
     }
     let rustc_vv = active_rustc_vv_with_env(root, client_env);
     let target_triple = env_override(client_env, "CARGO_BUILD_TARGET").unwrap_or_default();
-    let env_key = compute_seed_env_key(
-        &rustc_vv,
-        profile,
-        &flags,
-        &target_triple,
-        &pkgs.mutable,
-    );
+    let env_key = compute_seed_env_key(&rustc_vv, profile, &flags, &target_triple);
+    let local_env = local_env_tag(&env_key, root);
     let key = compute_seed_key(&lock_bytes, &rustc_vv, profile, &flags, &target_triple);
     Ok(ResolvedSeed {
         seed_dir: seed_store_dir().join(&key),
         key,
-        env_key,
+        local_env,
         pkgs,
     })
 }
@@ -426,16 +420,13 @@ pub fn resolve_seed_keys_with_rustflags(
 ) -> (String, String) {
     let env_map = env_with_rustflags(rustflags);
     let client_env = Some(&env_map);
-    let (pkgs, deps_hash) = match fs::read(root.join("Cargo.lock")) {
+    let deps_hash = match fs::read(root.join("Cargo.lock")) {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
             let fp = immutable_lock_fingerprint(&text);
-            (
-                parse_lock_packages(&text),
-                blake3::hash(&fp).to_hex()[..16].to_string(),
-            )
+            blake3::hash(&fp).to_hex()[..16].to_string()
         }
-        Err(_) => (LockPackageSets::default(), "nolock".to_string()),
+        Err(_) => "nolock".to_string(),
     };
     let mut flags = format!(
         "{}|{}",
@@ -455,7 +446,7 @@ pub fn resolve_seed_keys_with_rustflags(
     }
     let rustc_vv = active_rustc_vv_with_env(root, client_env);
     let target = env_override(client_env, "CARGO_BUILD_TARGET").unwrap_or_default();
-    let env_key = compute_seed_env_key(&rustc_vv, profile, &flags, &target, &pkgs.mutable);
+    let env_key = compute_seed_env_key(&rustc_vv, profile, &flags, &target);
     (env_key, deps_hash)
 }
 
@@ -649,7 +640,7 @@ fn populate_seed_from_resolved(
 ) -> Result<SeedReport, String> {
     let ResolvedSeed {
         key,
-        env_key,
+        local_env,
         seed_dir,
         pkgs,
     } = resolved;
@@ -697,7 +688,7 @@ fn populate_seed_from_resolved(
             return Err(e);
         }
     };
-    let _ = fs::write(staging.join(".carnage-seed.env"), format!("{env_key}\n"));
+    let _ = fs::write(staging.join(".carnage-seed.env"), format!("{local_env}\n"));
     let sanitize_ms = san_t0.elapsed().as_secs_f64() * 1000.0;
 
     if seed_dir.exists() {
@@ -708,7 +699,7 @@ fn populate_seed_from_resolved(
             return Err(format!("publish seed {}: {e}", seed_dir.display()));
         }
     }
-    prune_stale_seeds_for_env(&env_key, &key);
+    prune_stale_seeds_for_env(&local_env, &key);
 
     Ok(SeedReport {
         repo,
@@ -982,10 +973,10 @@ fn restore_seed_with_env(
     }
 
     let resolved = resolve_seed_full(&root, profile, client_env)?;
-    let (key, env_key, pkgs) = (resolved.key, resolved.env_key, resolved.pkgs);
+    let (key, local_env, pkgs) = (resolved.key, resolved.local_env, resolved.pkgs);
     let (seed_dir, is_partial) = if resolved.seed_dir.is_dir() {
         (resolved.seed_dir, false)
-    } else if let Some(partial_dir) = find_partial_seed_by_env(&env_key, profile) {
+    } else if let Some(partial_dir) = find_partial_seed_by_env(&local_env, profile) {
         (partial_dir, true)
     } else {
         return Ok(SeedReport {

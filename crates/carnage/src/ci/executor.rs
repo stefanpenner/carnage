@@ -377,6 +377,7 @@ struct CompileState {
     compiled: Vec<CompiledTestBin>,
     seen_exes: BTreeSet<PathBuf>,
     crate_bins: CrateBinMap,
+    stderr_log: String,
 }
 
 fn compile_one_invocation(
@@ -395,11 +396,16 @@ fn compile_one_invocation(
     cmd.stdout(Stdio::piped());
     if cfg.silent {
         cmd.stderr(Stdio::null());
+    } else if cfg.gha {
+        cmd.stderr(Stdio::piped());
     } else {
         cmd.stderr(Stdio::inherit());
     }
     match cmd.output() {
         Ok(out) => {
+            if cfg.gha && !cfg.silent {
+                state.stderr_log.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 let Ok(msg) = serde_json::from_str::<CargoMsg>(line) else {
                     continue;
@@ -455,13 +461,11 @@ fn compile_test_binaries(
         compiled: Vec::new(),
         seen_exes: BTreeSet::new(),
         crate_bins: BTreeMap::new(),
+        stderr_log: String::new(),
     };
     let mut ok = true;
     let mut exit_code = 0;
 
-    if cfg.gha {
-        println!("::group::Compile test binaries (--no-run)");
-    }
     for args in &invs {
         if let Err(code) = compile_one_invocation(cfg, args, &mut state) {
             ok = false;
@@ -469,7 +473,9 @@ fn compile_test_binaries(
             break;
         }
     }
-    if cfg.gha {
+    if cfg.gha && !cfg.silent && !state.stderr_log.trim().is_empty() {
+        println!("::group::Compile test binaries (--no-run)");
+        print!("{}", state.stderr_log);
         println!("::endgroup::");
     }
     // Fail-closed invariant: if tests were planned and cargo succeeded, at least one test binary must match.
@@ -482,10 +488,14 @@ fn compile_test_binaries(
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     if !cfg.silent {
+        let mark = status_mark(ok, cfg.gha);
         if ok {
-            println!("✓ Compile test binaries ({} target(s), {:.2}s)", state.compiled.len(), elapsed_ms / 1000.0);
+            println!("{mark} Compile test binaries ({} target(s), {:.2}s)", state.compiled.len(), elapsed_ms / 1000.0);
         } else {
-            eprintln!("✗ Compile test binaries failed (exit {exit_code}, {:.2}s)", elapsed_ms / 1000.0);
+            if cfg.gha {
+                println!("::error title=Compile test binaries failed::Exit {exit_code}");
+            }
+            eprintln!("{mark} Compile test binaries failed (exit {exit_code}, {:.2}s)", elapsed_ms / 1000.0);
         }
     }
     let stage = CiStageResult {
@@ -700,6 +710,25 @@ fn run_ratchet_check(root: &Path, bin_str: &str) -> (CiStageResult, String) {
     }
 }
 
+fn status_mark(ok: bool, color: bool) -> &'static str {
+    match (ok, color) {
+        (true, true) => "\x1b[1;32m✓\x1b[0m",
+        (true, false) => "✓",
+        (false, true) => "\x1b[1;31m✗\x1b[0m",
+        (false, false) => "✗",
+    }
+}
+
+fn parse_passed_count(log: &str) -> usize {
+    log.lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("test result: ")?;
+            let after_status = rest.split_once(". ")?.1;
+            after_status.split_whitespace().next()?.parse::<usize>().ok()
+        })
+        .sum()
+}
+
 fn run_doctests(cfg: &OverlapRunConfig<'_>, summary: &mut MqSummaryJson) -> CiStageResult {
     let t0 = Instant::now();
     let mut args = vec!["test".to_string()];
@@ -723,13 +752,24 @@ fn run_doctests(cfg: &OverlapRunConfig<'_>, summary: &mut MqSummaryJson) -> CiSt
     if cfg.disable_incr {
         cmd.env("CARGO_INCREMENTAL", "0");
     }
-    if cfg.silent {
+    let (ok, code, captured) = if cfg.silent {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    }
-    let status = cmd.status();
+        let st = cmd.status();
+        (st.as_ref().is_ok_and(|s| s.success()), st.ok().and_then(|s| s.code()).unwrap_or(1), String::new())
+    } else if cfg.gha {
+        match cmd.output() {
+            Ok(out) => {
+                let mut buf = String::from_utf8_lossy(&out.stderr).into_owned();
+                buf.push_str(&String::from_utf8_lossy(&out.stdout));
+                (out.status.success(), out.status.code().unwrap_or(1), buf)
+            }
+            Err(e) => (false, 1, format!("doctests spawn failed: {e}\n")),
+        }
+    } else {
+        let st = cmd.status();
+        (st.as_ref().is_ok_and(|s| s.success()), st.ok().and_then(|s| s.code()).unwrap_or(1), String::new())
+    };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let ok = status.as_ref().is_ok_and(|s| s.success());
-    let code = status.ok().and_then(|s| s.code()).unwrap_or(1);
     let dest = if ok { &mut summary.passed_targets } else { &mut summary.failed_targets };
     if cfg.plan.full {
         dest.push("full".into());
@@ -737,10 +777,19 @@ fn run_doctests(cfg: &OverlapRunConfig<'_>, summary: &mut MqSummaryJson) -> CiSt
         dest.extend(cfg.plan.doc_crates.iter().map(|c| format!("doc:{c}")));
     }
     if !cfg.silent {
+        if cfg.gha && !captured.trim().is_empty() {
+            println!("::group::Doctests (--doc)");
+            print!("{captured}");
+            println!("::endgroup::");
+        }
+        let mark = status_mark(ok, cfg.gha);
         if ok {
-            println!("✓ Doctests ({:.2}s)", elapsed_ms / 1000.0);
+            println!("{mark} Doctests ({:.2}s)", elapsed_ms / 1000.0);
         } else {
-            eprintln!("✗ Doctests failed (exit {code}, {:.2}s)", elapsed_ms / 1000.0);
+            if cfg.gha {
+                println!("::error title=Doctests failed::Exit {code}");
+            }
+            eprintln!("{mark} Doctests failed (exit {code}, {:.2}s)", elapsed_ms / 1000.0);
         }
     }
     CiStageResult { label: "Doctests (--doc)".into(), ok, exit_code: if ok { 0 } else { code }, elapsed_ms }
@@ -783,10 +832,12 @@ pub fn execute_overlapped_plan(cfg: &OverlapRunConfig<'_>) -> (Vec<CiStageResult
     let mut ratchet_stage = None;
 
     let tests_t0 = Instant::now();
+    let mut tests_elapsed_ms = 0.0;
     std::thread::scope(|s| {
+        let mut test_handles = Vec::new();
         for _ in 0..compiled_bins.len().min(4) {
             let (bins_ref, cbins_ref, idx_ref, out_ref) = (&compiled_bins, &crate_bins, &next_idx, &test_results);
-            s.spawn(move || loop {
+            test_handles.push(s.spawn(move || loop {
                 let i = idx_ref.fetch_add(1, Ordering::Relaxed);
                 if i >= bins_ref.len() {
                     break;
@@ -798,13 +849,17 @@ pub fn execute_overlapped_plan(cfg: &OverlapRunConfig<'_>) -> (Vec<CiStageResult
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push(TestBinOutcome { title, ok, code, log, passed, failed });
-            });
+            }));
         }
         let ch = (!clippy_invs.is_empty()).then(|| {
             let invs_ref = &clippy_invs;
             s.spawn(move || run_clippy_batch(cfg.root, invs_ref, cfg.rustflags, cfg.disable_incr))
         });
         let rh = cfg.run_ratchet_bin.map(|b| s.spawn(move || run_ratchet_check(cfg.root, b)));
+        for h in test_handles {
+            let _ = h.join();
+        }
+        tests_elapsed_ms = tests_t0.elapsed().as_secs_f64() * 1000.0;
         if let Some(h) = ch {
             clippy_stage = h.join().ok();
         }
@@ -812,7 +867,6 @@ pub fn execute_overlapped_plan(cfg: &OverlapRunConfig<'_>) -> (Vec<CiStageResult
             ratchet_stage = h.join().ok();
         }
     });
-    let tests_elapsed_ms = tests_t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut all_ok = finish_parallel_stages(
         cfg,
@@ -857,11 +911,12 @@ fn finish_parallel_stages(
     let mut all_ok = true;
     results.sort_by(|a, b| a.title.cmp(&b.title));
     if !results.is_empty() {
-        let (mut tests_ok, mut first_fail_code) = (true, 0);
+        let (mut tests_ok, mut first_fail_code, mut passed_count) = (true, 0, 0usize);
         if cfg.gha {
             println!("::group::Run test binaries (parallel)");
         }
         for r in results {
+            passed_count += parse_passed_count(&r.log);
             summary.passed_targets.extend(r.passed);
             summary.failed_targets.extend(r.failed);
             if !r.ok {
@@ -882,10 +937,14 @@ fn finish_parallel_stages(
             println!("::endgroup::");
         }
         if !cfg.silent {
+            let mark = status_mark(tests_ok, cfg.gha);
             if tests_ok {
-                println!("✓ Run test binaries (parallel, {:.2}s)", tests_elapsed_ms / 1000.0);
+                println!("{mark} Run test binaries ({passed_count} passed, {:.2}s)", tests_elapsed_ms / 1000.0);
             } else {
-                eprintln!("✗ Run test binaries failed (exit {first_fail_code}, {:.2}s)", tests_elapsed_ms / 1000.0);
+                if cfg.gha {
+                    println!("::error title=Test binaries failed::Exit {first_fail_code}");
+                }
+                eprintln!("{mark} Run test binaries failed (exit {first_fail_code}, {:.2}s)", tests_elapsed_ms / 1000.0);
             }
         }
         all_ok &= tests_ok;
@@ -924,10 +983,14 @@ fn emit_captured_stage(st: &CiStageResult, logs: &str, silent: bool, gha: bool) 
             println!("::endgroup::");
         }
     }
+    let mark = status_mark(st.ok, gha);
     if st.ok {
-        println!("✓ {} ({:.2}s)", st.label, st.elapsed_ms / 1000.0);
+        println!("{mark} {} ({:.2}s)", st.label, st.elapsed_ms / 1000.0);
     } else {
-        eprintln!("✗ {} failed (exit {}, {:.2}s)", st.label, st.exit_code, st.elapsed_ms / 1000.0);
+        if gha {
+            println!("::error title={} failed::Exit {}", st.label, st.exit_code);
+        }
+        eprintln!("{mark} {} failed (exit {}, {:.2}s)", st.label, st.exit_code, st.elapsed_ms / 1000.0);
     }
 }
 

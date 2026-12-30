@@ -416,6 +416,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 }
 
 #[test]
+fn env_key_ignores_added_or_renamed_workspace_members() {
+    let base = env::temp_dir().join(format!("carnage_seed_env_ws_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let lock_one = r#"version = 4
+
+[[package]]
+name = "alpha"
+version = "0.1.0"
+
+[[package]]
+name = "serde"
+version = "1.0.219"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+    let lock_two = format!(
+        "{lock_one}\n[[package]]\nname = \"beta\"\nversion = \"0.1.0\"\n"
+    );
+    fs::write(base.join("Cargo.lock"), lock_one).unwrap();
+    let (env_one, deps_one) = resolve_seed_keys_with_rustflags(&base, "debug", "");
+    fs::write(base.join("Cargo.lock"), lock_two).unwrap();
+    let (env_two, deps_two) = resolve_seed_keys_with_rustflags(&base, "debug", "");
+
+    assert_eq!(env_one, env_two, "adding a workspace member must not change env_key");
+    assert_eq!(deps_one, deps_two, "adding a workspace member must not change deps_hash");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn partial_seed_restore_reuses_same_repo_seed_resanitizes_and_prunes_stale_on_save() {
     let base = env::temp_dir().join(format!("carnage_seed_partial_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);

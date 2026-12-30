@@ -376,6 +376,12 @@ fn log_plan_scope(plan: &CiPlan) {
                 plan.rustc_version, plan.rust_source, plan.linker
             );
         }
+        CiScopeMode::Full { reason } if reason.contains("deferred until after cache restore") => {
+            eprintln!(
+                "▸ Plan: code diff (impact scoping runs after cache restore) · Rust {} ({}) · linker={}",
+                plan.rustc_version, plan.rust_source, plan.linker
+            );
+        }
         CiScopeMode::Full { reason } => {
             eprintln!(
                 "▸ Diff: full workspace ({reason}) · Rust {} ({}) · linker={}",
@@ -392,25 +398,31 @@ fn materialize_seed(
     silent: bool,
 ) -> Result<seed::SeedReport, String> {
     let gha = is_gha(silent);
-    if gha {
-        println!("::group::Restore Registry-Only CoW Seed ({profile})");
-    }
     let res = seed::restore_seed_with_rustflags(root, None, profile, resolved_rustflags);
     match &res {
         Ok(sr) if !silent => {
             let card = seed::format_seed_card(sr);
-            println!("{card}");
             if gha {
+                println!("::group::Dep CoW Seed details ({profile})");
+                println!("{card}");
                 println!("::endgroup::");
+            } else {
+                println!("{card}");
             }
             if sr.seed_hit {
-                println!("✓ CoW Seed restored ({profile}) in {:.0} ms", sr.total_ms);
+                let mb = sr.seed_bytes as f64 / (1024.0 * 1024.0);
+                let ok_mark = if gha { "\x1b[1;32m✓\x1b[0m" } else { "✓" };
+                println!(
+                    "{ok_mark} Dep CoW Seed restored ({profile}, {}, {:.1} MiB) in {:.0} ms",
+                    sr.method.as_str(),
+                    mb,
+                    sr.total_ms
+                );
                 append_env_file("GITHUB_STEP_SUMMARY", &format!("### Registry-Only CoW Seed (Restore)\n\n```text\n{card}\n```\n\n"));
             } else {
-                println!("ℹ CoW Seed miss ({profile}) — will populate after verification");
+                println!("ℹ Dep CoW Seed miss ({profile}) — will populate after verification");
             }
         }
-        Err(_) if gha => println!("::endgroup::"),
         _ => {}
     }
     res
@@ -525,6 +537,32 @@ fn write_run_summary(report: &CiRunReport) {
     append_env_file("GITHUB_STEP_SUMMARY", &md);
 }
 
+fn format_impact_headline(rep: &ImpactReport, color: bool) -> String {
+    let mode_lbl = rep.mode.as_str();
+    let (prefix, mode_col, dim, rst) = if color {
+        let mc = match rep.mode {
+            ImpactMode::DocsOnly | ImpactMode::NoChange => "\x1b[1;32m",
+            ImpactMode::TestOnly | ImpactMode::BodyOnly => "\x1b[1;36m",
+            ImpactMode::ScopedCrates => "\x1b[1;34m",
+            ImpactMode::Full => "\x1b[1;33m",
+        };
+        ("\x1b[1;36m▸\x1b[0m", mc, "\x1b[2m", "\x1b[0m")
+    } else {
+        ("▸", "", "", "")
+    };
+    let mut line = format!(
+        "{prefix} Impact: {mode_col}{mode_lbl}{rst} {dim}(fast_lane={}){rst} · {} target(s)",
+        rep.fast_lane,
+        rep.targets.len()
+    );
+    if !rep.skipped_packages.is_empty() {
+        let _ = write!(line, " · skipped: {}", rep.skipped_packages.join(", "));
+    } else if let Some(b) = &rep.boundary_hit {
+        let _ = write!(line, " · {}", b.boundary.label());
+    }
+    line
+}
+
 fn resolve_target_plan_for_ci(
     root: &Path,
     opts: &CiOptions,
@@ -544,7 +582,8 @@ fn resolve_target_plan_for_ci(
     if !silent {
         let color = crate::impact::resolve_color_enabled(opts.color);
         if opts.explain && gha {
-            println!("::group::Carnage Impact Explanation");
+            println!("{}", format_impact_headline(&impact_rep, color));
+            println!("::group::Impact witness tree");
             print!("{}", format_impact_card(&impact_rep, color, true));
             println!("::endgroup::");
         } else {
@@ -570,9 +609,6 @@ fn save_seed_after_run(
     let t0 = Instant::now();
     let gha = is_gha(silent);
     let is_release = opts.profile == "release";
-    if gha {
-        println!("::group::Save Registry-Only CoW Seed ({})", opts.profile);
-    }
     // Always warm the non-dev (`cargo build --workspace`) feature graph once on a dep-seed miss so
     // scoped `-p <crate>` PRs and non-test bins do not rebuild proc-macros / serde against `--workspace`.
     let build_args = cargo_scoped_args("build", is_release, &[], &[]);
@@ -584,39 +620,63 @@ fn save_seed_after_run(
     if disable_incremental_in_ci() {
         cmd.env("CARGO_INCREMENTAL", "0");
     }
-    if silent {
+    let (build_ok, build_log) = if silent {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    }
-    let build_ok = cmd.status().is_ok_and(|s| s.success());
+        (cmd.status().is_ok_and(|s| s.success()), String::new())
+    } else if gha {
+        match cmd.output() {
+            Ok(out) => {
+                let mut log = String::from_utf8_lossy(&out.stderr).into_owned();
+                log.push_str(&String::from_utf8_lossy(&out.stdout));
+                (out.status.success(), log)
+            }
+            Err(e) => (false, format!("cargo build spawn failed: {e}\n")),
+        }
+    } else {
+        (cmd.status().is_ok_and(|s| s.success()), String::new())
+    };
     let res = if build_ok {
         seed::save_seed_with_rustflags(root, None, &opts.profile, &plan.resolved_rustflags)
     } else {
         Err("cargo build --workspace failed while warming non-dev dep-seed".into())
     };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    if gha {
-        println!("::endgroup::");
-    }
     let ok = match res {
         Ok(sr) => {
             if !silent {
-                println!(
-                    "{}\n✓ CoW Seed saved ({}) in {:.2}s",
-                    seed::format_seed_card(&sr),
-                    opts.profile,
-                    elapsed_ms / 1000.0
-                );
+                let card = seed::format_seed_card(&sr);
+                if gha {
+                    println!("::group::Save Dep CoW Seed ({})", opts.profile);
+                    if !build_log.trim().is_empty() {
+                        print!("{build_log}");
+                    }
+                    println!("{card}");
+                    println!("::endgroup::");
+                    println!(
+                        "\x1b[1;32m✓\x1b[0m Dep CoW Seed saved ({}, {:.1} MiB) in {:.2}s",
+                        opts.profile,
+                        sr.seed_bytes as f64 / (1024.0 * 1024.0),
+                        elapsed_ms / 1000.0
+                    );
+                } else {
+                    println!("{card}\n✓ Dep CoW Seed saved ({}) in {:.2}s", opts.profile, elapsed_ms / 1000.0);
+                }
             }
             true
         }
         Err(e) => {
+            if gha && !build_log.trim().is_empty() {
+                println!("::group::Save Dep CoW Seed ({})", opts.profile);
+                print!("{build_log}");
+                println!("::endgroup::");
+            }
             if !opts.quiet {
-                eprintln!("✗ Save CoW seed failed: {e}");
+                eprintln!("✗ Save Dep CoW Seed failed: {e}");
             }
             false
         }
     };
-    CiStageResult { label: "Save CoW seed".into(), ok, exit_code: i32::from(!ok), elapsed_ms }
+    CiStageResult { label: "Save Dep CoW seed".into(), ok, exit_code: i32::from(!ok), elapsed_ms }
 }
 
 fn save_ws_seed_after_run(
@@ -626,13 +686,15 @@ fn save_ws_seed_after_run(
     silent: bool,
 ) -> CiStageResult {
     let t0 = Instant::now();
+    let gha = is_gha(silent);
     let res = seed::ws::save_ws_seed(root, None, &opts.profile, &plan.env_key, &plan.deps_hash);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     match res {
         Ok(r) => {
             if !silent {
+                let mark = if gha { "\x1b[1;32m✓\x1b[0m" } else { "✓" };
                 println!(
-                    "✓ Workspace CoW Seed saved ({} member(s): {}, {:.1} MiB) in {:.0} ms",
+                    "{mark} Workspace CoW Seed saved ({} member(s): {}, {:.1} MiB) in {:.0} ms",
                     r.saved_members.len(),
                     r.saved_members.join(", "),
                     r.seed_bytes as f64 / (1024.0 * 1024.0),
@@ -692,15 +754,14 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
                     &plan.deps_hash,
                 );
                 if !silent {
+                    let ok_mark = if gha { "\x1b[1;32m✓\x1b[0m" } else { "✓" };
                     if ws_rep.hit {
                         println!(
-                            "✓ Workspace CoW Seed restored ({} clean: {}; {} dirty: {}; {} files, {} mtimes) in {:.0} ms",
+                            "{ok_mark} Workspace CoW Seed restored ({} clean: {} · {} dirty: {}) in {:.0} ms",
                             ws_rep.restored_members.len(),
                             ws_rep.restored_members.join(", "),
                             ws_rep.dirty_members.len(),
                             ws_rep.dirty_members.join(", "),
-                            ws_rep.files_restored,
-                            ws_rep.mtimes_restored,
                             ws_rep.total_ms
                         );
                     } else if let Some(reason) = &ws_rep.skipped_reason {
@@ -761,7 +822,8 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     if !silent {
         write_run_summary(&report);
         if report.ok {
-            println!("✓ All verification stages passed in {:.2}s", report.total_ms / 1000.0);
+            let mark = if gha { "\x1b[1;32m✓\x1b[0m" } else { "✓" };
+            println!("{mark} All verification stages passed in {:.2}s", report.total_ms / 1000.0);
         }
     }
     Ok(report)

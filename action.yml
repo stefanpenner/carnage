@@ -30,16 +30,24 @@ runs:
         CARNAGE_CI_RUSTFLAGS: ${{ inputs.rustflags }}
       run: '"${{ steps.boot.outputs.bin }}" ci plan -w "${{ inputs.workspace }}" --profile "${{ inputs.profile }}"'
 
+    - name: Restore Cargo registry cache
+      id: registry_cache
+      if: steps.plan.outputs.skip != 'true'
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/src
+        key: carnage-registry-v1-${{ steps.plan.outputs.deps_hash }}
+        restore-keys: carnage-registry-v1-
+
     - name: Restore CoW Dep Seed cache
       id: cache
       if: steps.plan.outputs.skip != 'true'
       uses: actions/cache@v6
       with:
-        path: |
-          ~/.cache/carnage/dep-seed
-          ~/.cargo/registry/index
-          ~/.cargo/registry/cache
-          ~/.cargo/registry/src
+        path: ~/.cache/carnage/dep-seed
         key: ${{ steps.plan.outputs.cache_key }}
         restore-keys: ${{ steps.plan.outputs.restore_key }}
 

@@ -291,9 +291,10 @@ fn cli_plan_restore_json_missing_lockfile_and_flag_merge() {
     let pr_plan = build_ci_plan(&CiOptions { workspace_dir: dir.clone(), event: "pull_request".into(), base_sha: Some(base.clone()), force_full: true, ..CiOptions::default() }).unwrap();
     assert!(pr_plan.ws_cache_key.ends_with(&base), "PR ws_cache_key must key on base_sha: {}", pr_plan.ws_cache_key);
 
-    // SSOT check: action.yml never duplicates Cargo.toml's package version.
+    // SSOT check: action.yml never duplicates Cargo.toml's package version and separates registry cache.
     let action_yml = fs::read_to_string(repo_root().join("action.yml")).unwrap();
     assert!(!action_yml.contains("--version "), "action.yml must read version from Cargo.toml SSOT instead of hardcoding --version");
+    assert!(action_yml.contains("carnage-registry-v1-"), "action.yml must cache ~/.cargo/registry separately on deps_hash");
 
     // Pre-cache `carnage ci plan` on code diff emits CARGO_INCREMENTAL=0 on GitHub Actions
     // without calling full crates.io network metadata.
