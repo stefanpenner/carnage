@@ -662,9 +662,11 @@ fn nemesis_14_ratchet_only_fast_path_and_all_adversarial_escape_hatches() {
         "pub fn compute(x: i32) -> i32 { x + 1 }\n#[test] fn t_compute() { assert_eq!(compute(1), 2); }\n",
         "pub fn leaf(x: i32) -> i32 { core_crate::compute(x) }\n#[test] fn t_leaf() { assert_eq!(leaf(1), 2); }\n",
     );
-    // Initialize a real .carnage/ratchet.txt baseline.
+    // Initialize a real .carnage/ratchet.txt baseline (unset CI so --init is writable on GHA runners).
     let init_out = Command::new(env!("CARGO_BIN_EXE_carnage"))
         .args(["ratchet", "-w", repo.path().to_str().unwrap(), "--init"])
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
         .output()
         .unwrap();
     assert!(init_out.status.success(), "ratchet --init failed: {}", String::from_utf8_lossy(&init_out.stderr));
@@ -721,6 +723,12 @@ fn nemesis_14_ratchet_only_fast_path_and_all_adversarial_escape_hatches() {
         .args(["ci", "run", "-w", repo.path().to_str().unwrap()])
         .env("MQ_VERIFY_TARGETS_FILE", &targets_file)
         .env("MQ_SUMMARY_JSON", &summary_file)
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITHUB_EVENT_NAME")
+        .env_remove("CARNAGE_CI_BASE_SHA")
+        .env_remove("CARNAGE_CI_FORCE_FULL")
+        .env_remove("CARNAGE_CI_SAVE_SEED")
+        .env_remove("CARNAGE_CI_SAVE_WS_SEED")
         .env_remove("CARNAGE_CI_SKIP_RATCHET")
         .output()
         .unwrap();
@@ -734,6 +742,10 @@ fn nemesis_14_ratchet_only_fast_path_and_all_adversarial_escape_hatches() {
         .args(["ci", "run", "-w", repo.path().to_str().unwrap(), "--skip-ratchet"])
         .env("MQ_VERIFY_TARGETS_FILE", &targets_file)
         .env("MQ_SUMMARY_JSON", &summary_file)
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITHUB_EVENT_NAME")
+        .env_remove("CARNAGE_CI_BASE_SHA")
+        .env_remove("CARNAGE_CI_FORCE_FULL")
         .output()
         .unwrap();
     assert!(!ci_skip.status.success(), "--skip-ratchet must fail closed when ratchet target is required");
@@ -751,6 +763,12 @@ fn nemesis_14_ratchet_only_fast_path_and_all_adversarial_escape_hatches() {
     let ci_bad = Command::new(env!("CARGO_BIN_EXE_carnage"))
         .args(["ci", "run", "-w", repo.path().to_str().unwrap(), "--event", "pull_request", "--base", &base_panic])
         .env("MQ_SUMMARY_JSON", &summary_file)
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITHUB_EVENT_NAME")
+        .env_remove("CARNAGE_CI_BASE_SHA")
+        .env_remove("CARNAGE_CI_FORCE_FULL")
+        .env_remove("CARNAGE_CI_SAVE_SEED")
+        .env_remove("CARNAGE_CI_SAVE_WS_SEED")
         .env_remove("MQ_VERIFY_TARGETS_FILE")
         .env_remove("CARNAGE_CI_SKIP_RATCHET")
         .output()
