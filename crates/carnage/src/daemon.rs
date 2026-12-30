@@ -5354,6 +5354,92 @@ mod tests {
     }
 
     #[test]
+    fn e2e_issue5_workspace_lints_forbid_unsafe_runs_daemon_hot_patch() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_e2e_issue5_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("crates/core_lib/src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            r#"[workspace]
+resolver = "3"
+members = ["crates/core_lib"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/core_lib/Cargo.toml"),
+            r#"[package]
+name = "core_lib"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+"#,
+        )
+        .unwrap();
+        let lib_rs = ws.join("crates/core_lib/src/lib.rs");
+        let v1 = r#"pub fn add_one(x: i64) -> i64 {
+    x + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn check_add_one() {
+        assert_eq!(add_one(41), 42);
+    }
+}
+"#;
+        fs::write(&lib_rs, v1).unwrap();
+
+        let mut daemon = TestDaemonHarness::new(&ws).unwrap();
+        daemon.0.hot_runner_dirty = true;
+        let base = daemon.test_scoped(Some("core_lib"), &[]).unwrap();
+        assert!(base.ok, "baseline failed: {}", base.stderr);
+
+        // Wait deterministically for the background HotRunner build triggered by baseline test.
+        if let Some(rx) = daemon.0.hot_runner_rx.take() {
+            let (build_gen, res) = rx.recv().expect("hot_runner builder thread disconnected");
+            daemon.0.apply_hot_runner_result(build_gen, res);
+        }
+        assert!(
+            daemon.0.hot_runner.is_some(),
+            "HotRunner failed to build on workspace with [workspace.lints.rust] unsafe_code = forbid: {:?}",
+            daemon.0.hot_runner_error
+        );
+
+        // Body edit must execute on the fast `daemon-hot-patch` path and catch the failure!
+        let v2 = v1.replace("x + 1", "x + 2");
+        fs::write(&lib_rs, &v2).unwrap();
+        let fail_run = daemon.test_scoped(Some("core_lib"), &[]).unwrap();
+        assert_eq!(fail_run.mode, "daemon-hot-patch");
+        assert!(!fail_run.ok, "broken body must fail test");
+        assert_eq!(fail_run.tests_failed, vec!["core_lib::tests::check_add_one"]);
+
+        // Fixing the body must pass via `daemon-hot-patch`.
+        fs::write(&lib_rs, v1).unwrap();
+        let pass_run = daemon.test_scoped(Some("core_lib"), &[]).unwrap();
+        assert_eq!(pass_run.mode, "daemon-hot-patch");
+        assert!(pass_run.ok, "fixed body must pass: {}", pass_run.stderr);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn e2e_lib_and_bin_same_named_test_never_false_greens() {
         #[allow(clippy::disallowed_types)]
         let uniq = format!(
