@@ -119,7 +119,8 @@ fn is_safe_builtin_macro(name: &str) -> bool {
             | "panic" | "todo" | "unreachable" | "unimplemented" | "write" | "writeln"
             | "concat" | "stringify" | "cfg" | "env" | "option_env" | "file" | "line"
             | "column" | "module_path" | "include_str" | "include_bytes"
-            | "compile_error" | "pin" | "proptest" | "try_into"
+            | "compile_error" | "pin" | "proptest" | "try_into" | "json" | "Token"
+            | "anyhow" | "bail" | "ensure"
     )
 }
 
@@ -197,6 +198,17 @@ fn collect_all_idents(stream: TokenStream, out: &mut BTreeSet<String>) {
     }
 }
 
+fn is_rust_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else"
+            | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop"
+            | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "self" | "Self"
+            | "static" | "struct" | "super" | "trait" | "true" | "type" | "unsafe" | "use"
+            | "where" | "while" | "yield"
+    )
+}
+
 fn collect_macro_calls_in_tokens(
     stream: TokenStream,
     file: &str,
@@ -212,17 +224,18 @@ fn collect_macro_calls_in_tokens(
                 let is_group = matches!(tts.get(i + 2), Some(TokenTree::Group(_)));
                 if is_bang && is_group {
                     let name = id.to_string();
+                    if is_rust_keyword(&name) || name == "macro_rules" {
+                        continue;
+                    }
                     if matches!(name.as_str(), "line" | "column") {
                         *has_line_reflection = true;
                     }
-                    if name != "macro_rules" {
-                        out.push((
-                            crate_name.to_string(),
-                            name,
-                            file.to_string(),
-                            id.span().start().line,
-                        ));
-                    }
+                    out.push((
+                        crate_name.to_string(),
+                        name,
+                        file.to_string(),
+                        id.span().start().line,
+                    ));
                 }
             }
             TokenTree::Group(g) => {
@@ -230,6 +243,41 @@ fn collect_macro_calls_in_tokens(
             }
             _ => {}
         }
+    }
+}
+
+struct MacroCallVisitor<'a> {
+    file: &'a str,
+    crate_name: &'a str,
+    out: &'a mut Vec<(String, String, String, usize)>,
+    has_line_reflection: &'a mut bool,
+}
+
+impl<'ast> Visit<'ast> for MacroCallVisitor<'_> {
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if let Some(seg) = node.path.segments.last() {
+            let name = seg.ident.to_string();
+            if name != "macro_rules" && !is_rust_keyword(&name) {
+                if matches!(name.as_str(), "line" | "column") {
+                    *self.has_line_reflection = true;
+                }
+                self.out.push((
+                    self.crate_name.to_string(),
+                    name,
+                    self.file.to_string(),
+                    seg.ident.span().start().line,
+                ));
+            }
+        }
+        // Also inspect nested macro calls inside macro arguments (e.g. `assert!(custom!())`).
+        collect_macro_calls_in_tokens(
+            node.tokens.clone(),
+            self.file,
+            self.crate_name,
+            self.out,
+            self.has_line_reflection,
+        );
+        syn::visit::visit_macro(self, node);
     }
 }
 
@@ -380,13 +428,13 @@ impl TokenGraph {
         .visit_file(&parsed);
 
         let mut has_line_refl = false;
-        collect_macro_calls_in_tokens(
-            parsed.to_token_stream(),
-            rel_path,
+        MacroCallVisitor {
+            file: rel_path,
             crate_name,
-            &mut self.pending_macro_calls,
-            &mut has_line_refl,
-        );
+            out: &mut self.pending_macro_calls,
+            has_line_reflection: &mut has_line_refl,
+        }
+        .visit_file(&parsed);
         if has_line_refl {
             self.line_reflection_files.insert(rel_path.to_string());
         }
@@ -463,7 +511,11 @@ impl TokenGraph {
             Item::Mod(ItemMod { attrs, ident, content, .. }) => {
                 let mut b = Vec::new();
                 check_item_attrs(attrs, crate_name, rel_path, &mut b);
-                if attrs.iter().any(|a| a.path().is_ident("path")) {
+                // `#[path]` in a `[[bin]]` target cannot alter `lib`/`test` module paths, and edits
+                // to the referenced file itself are guarded by `any_file_references_rs`.
+                if !matches!(target, TargetKind::Bin(_))
+                    && attrs.iter().any(|a| a.path().is_ident("path"))
+                {
                     let sym = format!("#[path] mod {ident}");
                     b.push(BoundaryWitness {
                         boundary: BoundaryKind::HiddenSyntax,
@@ -1102,5 +1154,31 @@ mod tests {
         };
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].target_label, "test:demo:lib::test_b");
+    }
+
+    #[test]
+    fn unary_not_after_keywords_is_not_treated_as_macro_call() {
+        let mut g = TokenGraph::default();
+        g.add_source_file(
+            "demo",
+            "src/lib.rs",
+            &TargetKind::Lib,
+            "",
+            r#"
+            fn helper(x: bool) -> bool {
+                if !(x) { return !(x); }
+                while !(x) { break; }
+                false
+            }
+            #[test] fn t_hit() { assert!(!helper(true)); }
+            #[test] fn t_other() { assert!(true); }
+            "#,
+        );
+        let res = g.query_impact(&closure(&["demo"]), &["helper".into()]);
+        let GraphQueryResult::Scoped { hits } = res else {
+            panic!("if !(x) must not trigger Boundary 1, got {res:?}");
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].target_label, "test:demo:lib::t_hit");
     }
 }

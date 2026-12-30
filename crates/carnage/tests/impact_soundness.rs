@@ -161,9 +161,9 @@ fn nemesis_01_drop_trait_caller_fails_closed() {
     );
     let head = repo.commit("break drop");
     let rep = compute_impact(repo.path(), "pull_request", Some(&base), &head, false);
-    assert_eq!(rep.mode, ImpactMode::ScopedCrates, "{rep:?}");
+    assert_eq!(rep.mode, ImpactMode::Full, "{rep:?}");
     assert_eq!(rep.boundary_hit.as_ref().map(|b| b.boundary), Some(BoundaryKind::ImplicitDispatch));
-    assert!(rep.targets.contains(&"test:core_crate:all".to_string()));
+    assert_eq!(rep.targets, vec!["full".to_string()]);
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn nemesis_02_display_trait_caller_fails_closed() {
     );
     let head = repo.commit("break display");
     let rep = compute_impact(repo.path(), "pull_request", Some(&base), &head, false);
-    assert_eq!(rep.mode, ImpactMode::ScopedCrates, "{rep:?}");
+    assert_eq!(rep.mode, ImpactMode::Full, "{rep:?}");
     assert_eq!(rep.boundary_hit.as_ref().map(|b| b.boundary), Some(BoundaryKind::ImplicitDispatch));
 }
 
@@ -200,7 +200,7 @@ fn nemesis_03_dyn_trait_dispatch_fails_closed() {
     );
     let head = repo.commit("break dyn");
     let rep = compute_impact(repo.path(), "pull_request", Some(&base), &head, false);
-    assert_eq!(rep.mode, ImpactMode::ScopedCrates, "{rep:?}");
+    assert_eq!(rep.mode, ImpactMode::Full, "{rep:?}");
     assert_eq!(rep.boundary_hit.as_ref().map(|b| b.boundary), Some(BoundaryKind::ImplicitDispatch));
 }
 
@@ -219,7 +219,7 @@ fn nemesis_04_static_lazylock_init_fails_closed() {
     );
     let head = repo.commit("break static");
     let rep = compute_impact(repo.path(), "pull_request", Some(&base), &head, false);
-    assert_eq!(rep.mode, ImpactMode::ScopedCrates, "{rep:?}");
+    assert_eq!(rep.mode, ImpactMode::Full, "{rep:?}");
     assert_eq!(rep.boundary_hit.as_ref().map(|b| b.boundary), Some(BoundaryKind::ImplicitEntry));
 }
 
@@ -284,9 +284,9 @@ fn nemesis_07_cli_bin_main_reachability_fails_closed() {
     repo.write("crates/core/src/lib.rs", "pub fn run_cli() -> i32 { 1 }\n");
     let head = repo.commit("break cli");
     let rep = compute_impact(repo.path(), "pull_request", Some(&base), &head, false);
-    assert_eq!(rep.mode, ImpactMode::ScopedCrates, "{rep:?}");
+    assert_eq!(rep.mode, ImpactMode::Full, "{rep:?}");
     assert_eq!(rep.boundary_hit.as_ref().map(|b| b.boundary), Some(BoundaryKind::ImplicitEntry));
-    assert!(rep.targets.contains(&"test:core_crate:all".to_string()));
+    assert_eq!(rep.targets, vec!["full".to_string()]);
 }
 
 #[test]
@@ -357,7 +357,7 @@ fn nemesis_10_ffi_no_mangle_export_fails_closed() {
     );
     let head = repo.commit("break ffi");
     let rep = compute_impact(repo.path(), "pull_request", Some(&base), &head, false);
-    assert_eq!(rep.mode, ImpactMode::ScopedCrates, "{rep:?}");
+    assert_eq!(rep.mode, ImpactMode::Full, "{rep:?}");
     assert_eq!(rep.boundary_hit.as_ref().map(|b| b.boundary), Some(BoundaryKind::ImplicitEntry));
 }
 
@@ -376,7 +376,7 @@ fn nemesis_11_line_macro_shift_on_whitespace_edit_fails_closed() {
     );
     let head = repo.commit("shift lines");
     let rep = compute_impact(repo.path(), "pull_request", Some(&base), &head, false);
-    assert_eq!(rep.mode, ImpactMode::ScopedCrates, "{rep:?}");
+    assert_eq!(rep.mode, ImpactMode::Full, "{rep:?}");
     assert_eq!(rep.boundary_hit.as_ref().map(|b| b.boundary), Some(BoundaryKind::NonTestTarget));
 }
 
@@ -571,4 +571,83 @@ fn git_mq_end_to_end_targets_file_and_summary_json_attribution() {
         failed.contains(&"test:core_crate:lib::t_compute"),
         "MQ_SUMMARY_JSON must attribute exact failed target: {summary}"
     );
+}
+
+#[test]
+fn regression_all_members_closure_emits_full_with_boundary_witness() {
+    let repo = TempRepo::new("all_members_full");
+    init_two_crate_workspace(
+        &repo,
+        "fn cleanup() {}\npub struct Guard;\nimpl Drop for Guard { fn drop(&mut self) { cleanup(); } }\n#[test] fn t() { let _g = Guard; }\n",
+        "pub fn a() {}\n",
+    );
+    let base = repo.commit("base");
+    repo.write(
+        "crates/core/src/lib.rs",
+        "fn cleanup() { panic!(\"boom\"); }\npub struct Guard;\nimpl Drop for Guard { fn drop(&mut self) { cleanup(); } }\n#[test] fn t() { let _g = Guard; }\n",
+    );
+    let head = repo.commit("break drop");
+    let rep = compute_impact(repo.path(), "pull_request", Some(&base), &head, false);
+    // All 2 workspace members are in closure -> MUST emit `full` (`--workspace`) so Cargo hits CoW Seed!
+    assert_eq!(rep.mode, ImpactMode::Full, "{rep:?}");
+    assert_eq!(rep.targets, vec!["full".to_string()]);
+    assert_eq!(rep.boundary_hit.as_ref().map(|b| b.boundary), Some(BoundaryKind::ImplicitDispatch));
+}
+
+#[test]
+fn regression_benches_dir_with_divan_macro_does_not_block_body_only() {
+    let repo = TempRepo::new("benches_divan");
+    init_two_crate_workspace(
+        &repo,
+        "pub fn base_fn() -> i32 { 1 }\n",
+        "pub fn leaf_fn(x: i32) -> i32 { x + 1 }\n#[test] fn t_leaf() { assert_eq!(leaf_fn(1), 2); }\n#[test] fn t_other() { assert_eq!(1, 1); }\n",
+    );
+    repo.write(
+        "crates/app/benches/perf.rs",
+        "#[divan::bench]\nfn bench_leaf() { let _ = app_crate::leaf_fn(10); }\n",
+    );
+    let base = repo.commit("base with bench");
+    repo.write(
+        "crates/app/src/lib.rs",
+        "pub fn leaf_fn(x: i32) -> i32 { x + 2 }\n#[test] fn t_leaf() { assert_eq!(leaf_fn(1), 2); }\n#[test] fn t_other() { assert_eq!(1, 1); }\n",
+    );
+    let head = repo.commit("body edit in leaf");
+    let rep = compute_impact(repo.path(), "pull_request", Some(&base), &head, false);
+    assert_eq!(rep.mode, ImpactMode::BodyOnly, "benches/ must not trigger Boundary 1: {rep:?}");
+    assert!(rep.targets.contains(&"test:app_crate:lib::t_leaf".to_string()));
+    assert!(!rep.targets.contains(&"test:app_crate:lib::t_other".to_string()));
+}
+
+#[test]
+fn regression_bin_path_attr_does_not_block_unrelated_lib_test_only_but_guards_referenced_file() {
+    let repo = TempRepo::new("bin_path_attr");
+    init_two_crate_workspace(
+        &repo,
+        "mod shared_mod;\n#[test] fn lib_t1() { assert_eq!(1, 1); }\n#[test] fn lib_t2() { assert_eq!(2, 2); }\n",
+        "pub fn a() {}\n",
+    );
+    repo.write("crates/core/src/shared_mod.rs", "pub fn val() -> i32 { 1 }\n");
+    repo.write(
+        "crates/core/src/bin/tool.rs",
+        "#[path = \"../shared_mod.rs\"]\nmod shared_mod;\nfn main() { let _ = shared_mod::val(); }\n",
+    );
+    let base = repo.commit("base with bin #[path]");
+
+    // 1. Editing an unrelated #[test] in lib.rs MUST stay TestOnly (not blocked by bin/tool.rs's #[path]).
+    repo.write(
+        "crates/core/src/lib.rs",
+        "mod shared_mod;\n#[test] fn lib_t1() { assert_eq!(1 + 0, 1); }\n#[test] fn lib_t2() { assert_eq!(2, 2); }\n",
+    );
+    let h_test = repo.commit("edit lib_t1 only");
+    let rep_t = compute_impact(repo.path(), "pull_request", Some(&base), &h_test, false);
+    assert_eq!(rep_t.mode, ImpactMode::TestOnly, "unrelated bin #[path] must not block TestOnly: {rep_t:?}");
+    assert!(rep_t.targets.contains(&"test:core_crate:lib::lib_t1".to_string()));
+    assert!(!rep_t.targets.contains(&"test:core_crate:lib::lib_t2".to_string()));
+
+    // 2. Editing `shared_mod.rs` (referenced by bin/tool.rs via #[path]) MUST fail closed!
+    repo.git(&["reset", "--hard", &base]);
+    repo.write("crates/core/src/shared_mod.rs", "pub fn val() -> i32 { 99 }\n");
+    let h_ref = repo.commit("edit #[path]-referenced shared_mod.rs");
+    let rep_ref = compute_impact(repo.path(), "pull_request", Some(&base), &h_ref, false);
+    assert_ne!(rep_ref.mode, ImpactMode::BodyOnly, "referenced #[path] file must fail closed: {rep_ref:?}");
 }
