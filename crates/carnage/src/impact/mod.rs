@@ -21,7 +21,10 @@ use crate::ci::scope::{
     any_file_includes_or_paths_rs, any_file_references_rs, collect_crate_rs_files, is_doc_path,
     is_non_code_path, is_ratchet_path, load_workspace_graph, read_pr_diff_entries,
 };
-use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
+use crate::scope::{
+    DiffEntryMeta, GateDecision, classify_source_pair, reverse_dep_closure, validate_preflight,
+    validate_rust_entries,
+};
 use format::{
     ColorMode, GitMqImpactRequest, GitMqImpactResponse, GitMqItemImpact, format_impact_card,
 };
@@ -457,11 +460,7 @@ fn classify_one_modified_file(
     if old_s.lines().count() != new_s.lines().count() {
         res.line_count_changed_files.push(rel.to_string());
     }
-    let (Ok(old_fp), Ok(new_fp)) = (fingerprint_source(&old_s), fingerprint_source(&new_s)) else {
-        mark_fallback(res, status, rel, format!("syntax parse failed for `{rel}`"));
-        return true;
-    };
-    match evaluate_gate(&old_fp, &new_fp) {
+    match classify_source_pair(&old_s, &new_s) {
         GateDecision::NoChange => {
             res.summaries.push(FileDiffSummary {
                 status: status.to_string(),
@@ -688,42 +687,37 @@ fn collect_edited_crates(
     graph: &WorkspaceGraph,
     entries: &[(String, String)],
 ) -> Result<(BTreeSet<String>, BTreeSet<PathBuf>, bool), Box<ImpactReport>> {
-    let (mut edited_crates, mut changed_rs, mut all_modified_only) =
-        (BTreeSet::new(), BTreeSet::new(), true);
-    for (status, rel) in entries {
-        if is_non_code_path(rel) {
-            continue;
-        }
-        if !rel.ends_with(".rs") {
-            return Err(Box::new(full_report(format!("non-Rust build input ({rel}) requires full workspace"), Vec::new())));
-        }
-        let abs = root.join(rel);
-        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(Box::new(full_report(format!("symlink source file ({rel}) requires full workspace"), Vec::new())));
-        }
-        if rel.ends_with("/build.rs") || rel == "build.rs" {
-            return Err(Box::new(full_report(format!("build script ({rel}) requires full workspace"), Vec::new())));
-        }
-        let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
-        if graph.build_scripts.contains(&canon) {
-            return Err(Box::new(full_report(format!("build script ({rel}) requires full workspace"), Vec::new())));
-        }
-        let Some(owner) = graph.owner_for_file(&abs) else {
-            return Err(Box::new(full_report(format!("unowned Rust file ({rel}) requires full workspace"), Vec::new())));
-        };
-        if graph.proc_macros.contains(&owner) {
-            return Err(Box::new(full_report(format!("proc-macro crate ({owner}) requires full workspace"), Vec::new())));
-        }
-        if graph.build_rdeps.contains(&owner) {
-            return Err(Box::new(full_report(format!("build-dependency crate ({owner}) requires full workspace"), Vec::new())));
-        }
-        if status != "M" {
-            all_modified_only = false;
-        }
-        edited_crates.insert(owner);
-        changed_rs.insert(canon);
-    }
-    Ok((edited_crates, changed_rs, all_modified_only))
+    let mut changed_rs = BTreeSet::new();
+    let meta: Vec<DiffEntryMeta> = entries
+        .iter()
+        .map(|(status, rel)| {
+            let is_non_code = is_non_code_path(rel);
+            let abs = root.join(rel);
+            let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+            let owner = if is_non_code {
+                None
+            } else {
+                changed_rs.insert(canon.clone());
+                graph.owner_for_file(&abs)
+            };
+            let is_proc_macro = owner.as_ref().is_some_and(|o| graph.proc_macros.contains(o));
+            let is_build_rdep = owner.as_ref().is_some_and(|o| graph.build_rdeps.contains(o));
+            DiffEntryMeta {
+                status: status.clone(),
+                path: rel.clone(),
+                is_doc: is_non_code,
+                is_symlink: !is_non_code
+                    && fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()),
+                is_build_script: !is_non_code && graph.build_scripts.contains(&canon),
+                owner,
+                is_proc_macro,
+                is_build_rdep,
+            }
+        })
+        .collect();
+    let validated = validate_rust_entries(&meta, true)
+        .map_err(|reason| Box::new(full_report(reason, Vec::new())))?;
+    Ok((validated.edited_crates, changed_rs, validated.all_modified_only))
 }
 
 fn check_head_overlay_boundaries(
@@ -882,7 +876,7 @@ fn evaluate_entries_against_graph(
     if any_cross_crate_source_consumer(root, graph, &changed_rs) {
         return full_report("cross-crate #[path]/include! source sharing requires full workspace", Vec::new());
     }
-    let closure = WorkspaceGraph::bfs_strings(&edited_crates, &graph.rdeps);
+    let closure = reverse_dep_closure(&edited_crates, &graph.rdeps);
     if graph.has_skipped_feature_unification(&closure) {
         return full_report("feature unification across skipped workspace crates", Vec::new());
     }
@@ -1277,14 +1271,9 @@ pub fn compute_impact(
     let root_buf = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root = root_buf.as_path();
 
-    if force_full {
-        return full_report("forced full verification (--full)", Vec::new());
-    }
-    if event != "pull_request" && event != "local" {
-        return full_report(format!("event={event} always runs full workspace"), Vec::new());
-    }
-    let Some(base) = base_sha.filter(|s| !s.is_empty()) else {
-        return full_report("missing base SHA; failing closed", Vec::new());
+    let base = match validate_preflight(event, true, base_sha, force_full) {
+        Ok(b) => b,
+        Err(reason) => return full_report(reason, Vec::new()),
     };
     let entries = match read_pr_diff_entries(root, base, head_sha) {
         Ok(e) => e,

@@ -18,15 +18,14 @@ pub mod impact;
 pub mod init;
 #[cfg(test)]
 mod nemesis_tests;
-pub mod os_seam;
-pub mod profile;
-pub mod promises;
-pub mod proven;
-pub mod ratchet;
-pub use ratchet::*;
+pub use carnage_lint::ratchet::{
+    RATCHET_HEADER, RatchetResult, count_ratchet_categories, evaluate_ratchet,
+    evaluate_ratchet_with_locks, format_category_breakdown, format_ratchet_txt,
+    format_ratchet_txt_with_locks, parse_ratchet_locks, parse_ratchet_txt,
+};
+pub use carnage_lint::{os_seam, profile, promises, proven, ratchet, tcb};
 pub mod rules_tiered;
+pub mod scope;
 pub mod seed;
-pub mod tcb;
 pub mod test_purity;
-mod toml_fields;
 pub mod workspace;

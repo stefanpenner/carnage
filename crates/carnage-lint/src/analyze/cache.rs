@@ -14,7 +14,7 @@ use super::{DependencyAudit, SansIoHotspot, VelocityHotspot};
 use crate::os_seam::NativeLintConfig;
 use crate::rules_tiered::{CrateMeta, HotFinding, WorkspaceTiers};
 use crate::tcb::UnsafeInventory;
-use crate::workspace::{CrateInfo, WorkspaceState, collect_rs_files, ensure_cache_dir};
+use crate::host::{LintCrate, LintHost, LintWorkspace};
 
 const CACHE_SCHEMA_VERSION: &str = "carnage_analyze_cache_v3";
 const META_CACHE_FILE: &str = "analyze_meta_v1.json";
@@ -208,10 +208,11 @@ fn child_crate_dirs(parent: &Path) -> Vec<String> {
 
 fn collect_member_rs_files(
     m: &CachedMember,
+    host: &dyn LintHost,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let mut rs_files = Vec::new();
     let src_dir = m.src_root.parent().unwrap_or(&m.manifest_dir);
-    collect_rs_files(src_dir, &mut rs_files)?;
+    host.collect_rs_files(src_dir, &mut rs_files)?;
     rs_files.sort();
     rs_files.dedup();
 
@@ -221,7 +222,7 @@ fn collect_member_rs_files(
         .try_exists()
         .map_err(|e| format!("{}: {e}", tests_dir.display()))?
     {
-        collect_rs_files(&tests_dir, &mut integration_test_files)?;
+        host.collect_rs_files(&tests_dir, &mut integration_test_files)?;
     }
     for extra in &m.extra_test_files {
         if extra.is_file() {
@@ -237,8 +238,9 @@ pub(super) fn try_load_meta_cache(
     workspace: &Path,
     bin_key: &str,
     host_triple: &str,
-) -> Option<(WorkspaceState, DependencyAudit, bool, bool)> {
-    let cache_dir = ensure_cache_dir(workspace).ok()?;
+    host: &dyn LintHost,
+) -> Option<(LintWorkspace, DependencyAudit, bool, bool)> {
+    let cache_dir = host.ensure_cache_dir(workspace).ok()?;
     let bytes = fs::read(cache_dir.join(META_CACHE_FILE)).ok()?;
     let meta: MetaCache = serde_json::from_slice(&bytes).ok()?;
     if meta.bin_key != bin_key || meta.host_triple != host_triple {
@@ -257,10 +259,10 @@ pub(super) fn try_load_meta_cache(
 
     let mut crates = BTreeMap::new();
     for m in &meta.members {
-        let (rs_files, integration_test_files) = collect_member_rs_files(m).ok()?;
+        let (rs_files, integration_test_files) = collect_member_rs_files(m, host).ok()?;
         crates.insert(
             m.name.clone(),
-            CrateInfo {
+            LintCrate {
                 name: m.name.clone(),
                 lib_name: m.lib_name.clone(),
                 edition: m.edition.clone(),
@@ -271,25 +273,16 @@ pub(super) fn try_load_meta_cache(
                 rdeps: m.rdeps.clone(),
                 rs_files,
                 integration_test_files,
-                shared_target_files: BTreeSet::new(),
-                has_unresolved_refs: true,
                 build_deps: m.build_deps.clone(),
                 build_script_paths: m.build_script_paths.clone(),
-                renamed_deps: Vec::new(),
             },
         );
     }
 
-    let rustc_invocations = WorkspaceState::load_captured_invocations(&meta.workspace_root);
-    let state = WorkspaceState {
+    let state = LintWorkspace {
         root: meta.workspace_root,
         target_dir: meta.target_dir,
         crates,
-        file_to_crate: BTreeMap::new(),
-        fingerprints: BTreeMap::new(),
-        stamps: BTreeMap::new(),
-        build_inputs: crate::build_inputs::BuildInputSnapshot::default(),
-        rustc_invocations,
     };
     let dep_audit = DependencyAudit {
         transitive_deps: meta.dep_audit.transitive_deps,
@@ -310,10 +303,11 @@ pub(super) fn save_meta_cache(
     host_triple: &str,
     has_tcb: bool,
     all_targets_first: bool,
-    state: &WorkspaceState,
+    state: &LintWorkspace,
     dep_audit: &DependencyAudit,
+    host: &dyn LintHost,
 ) {
-    let Ok(cache_dir) = ensure_cache_dir(workspace) else {
+    let Ok(cache_dir) = host.ensure_cache_dir(workspace) else {
         return;
     };
     let mut manifest_hashes = BTreeMap::new();
@@ -388,8 +382,8 @@ pub(super) fn save_meta_cache(
     }
 }
 
-pub(super) fn load_ast_cache(workspace: &Path, bin_key: &str) -> AstCache {
-    let Ok(cache_dir) = ensure_cache_dir(workspace) else {
+pub(super) fn load_ast_cache(workspace: &Path, bin_key: &str, host: &dyn LintHost) -> AstCache {
+    let Ok(cache_dir) = host.ensure_cache_dir(workspace) else {
         return AstCache {
             bin_key: bin_key.to_owned(),
             files: BTreeMap::new(),
@@ -410,8 +404,8 @@ pub(super) fn load_ast_cache(workspace: &Path, bin_key: &str) -> AstCache {
     }
 }
 
-pub(super) fn save_ast_cache(workspace: &Path, cache: &AstCache) {
-    let Ok(cache_dir) = ensure_cache_dir(workspace) else {
+pub(super) fn save_ast_cache(workspace: &Path, cache: &AstCache, host: &dyn LintHost) {
+    let Ok(cache_dir) = host.ensure_cache_dir(workspace) else {
         return;
     };
     if let Ok(bytes) = serde_json::to_vec(cache) {

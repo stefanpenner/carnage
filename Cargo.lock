@@ -81,12 +81,25 @@ name = "carnage"
 version = "0.4.6"
 dependencies = [
  "blake3",
+ "carnage-lint",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
  "libc",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "carnage-lint"
+version = "0.4.5"
+dependencies = [
+ "blake3",
  "proc-macro2",
  "quote",
  "serde",

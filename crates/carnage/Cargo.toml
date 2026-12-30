@@ -27,6 +27,7 @@ test = false
 
 [dependencies]
 blake3 = { version = "1", features = ["pure"] }
+carnage-lint = { path = "../carnage-lint" }
 cranelift-codegen = "0.116"
 cranelift-frontend = "0.116"
 cranelift-jit = "0.116"
@@ -41,7 +42,6 @@ syn = { version = "2", features = ["full", "visit"] }
 
 [package.metadata.carnage]
 allow_io = [
-    "analyze",
     "app",
     "backtest",
     "bin::carnage_header",
