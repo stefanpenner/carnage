@@ -272,6 +272,7 @@ fn build_ci_plan_inner(opts: &CiOptions, pre_cache: bool) -> Result<CiPlan, Stri
     };
     if matches!(mode, CiScopeMode::DocsOnly { .. } | CiScopeMode::RatchetOnly { .. }) {
         let is_docs = matches!(mode, CiScopeMode::DocsOnly { .. });
+        let deps_hash = if is_docs { String::new() } else { seed::compute_deps_hash(&root) };
         return Ok(CiPlan {
             mode,
             skip: is_docs,
@@ -282,7 +283,7 @@ fn build_ci_plan_inner(opts: &CiOptions, pre_cache: bool) -> Result<CiPlan, Stri
             linker: "none".into(),
             resolved_rustflags: String::new(),
             env_key: String::new(),
-            deps_hash: String::new(),
+            deps_hash,
             cache_key: String::new(),
             restore_key: String::new(),
             ws_cache_key: String::new(),
@@ -376,7 +377,7 @@ fn log_plan_scope(plan: &CiPlan) {
             );
         }
         CiScopeMode::RatchetOnly { files } => {
-            eprintln!("▸ Plan: ratchet-only ({} file(s)) — skipping Cargo caches, build & tests", files.len());
+            eprintln!("▸ Plan: ratchet-only ({} file(s)) — skipping CoW seeds, Cargo build & tests", files.len());
         }
         CiScopeMode::ScopedCrates { packages, skipped_packages, .. } => {
             eprintln!(

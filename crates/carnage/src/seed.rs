@@ -413,6 +413,17 @@ fn resolve_seed_full(
     })
 }
 
+pub fn compute_deps_hash(root: &Path) -> String {
+    match fs::read(root.join("Cargo.lock")) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let fp = immutable_lock_fingerprint(&text);
+            blake3::hash(&fp).to_hex()[..16].to_string()
+        }
+        Err(_) => "nolock".to_string(),
+    }
+}
+
 pub fn resolve_seed_keys_with_rustflags(
     root: &Path,
     profile: &str,
@@ -420,14 +431,7 @@ pub fn resolve_seed_keys_with_rustflags(
 ) -> (String, String) {
     let env_map = env_with_rustflags(rustflags);
     let client_env = Some(&env_map);
-    let deps_hash = match fs::read(root.join("Cargo.lock")) {
-        Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
-            let fp = immutable_lock_fingerprint(&text);
-            blake3::hash(&fp).to_hex()[..16].to_string()
-        }
-        Err(_) => "nolock".to_string(),
-    };
+    let deps_hash = compute_deps_hash(root);
     let mut flags = format!(
         "{}|{}",
         env_override(client_env, "RUSTFLAGS").unwrap_or_default(),

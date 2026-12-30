@@ -554,6 +554,10 @@ pub(crate) fn is_ratchet_path(rel: &str) -> bool {
     rel == ".carnage/ratchet.txt"
 }
 
+pub(crate) fn is_non_code_path(rel: &str) -> bool {
+    is_doc_path(rel) || is_ratchet_path(rel)
+}
+
 pub(crate) fn is_doc_path(rel: &str) -> bool {
     rel == "README.md"
         || (rel.starts_with("docs/")
@@ -657,7 +661,7 @@ pub fn classify_ci_diff_for_plan(
         Ok(e) => e,
         Err(reason) => return full(reason),
     };
-    if !entries.iter().all(|(_, p)| is_doc_path(p) || is_ratchet_path(p)) {
+    if !entries.iter().all(|(_, p)| is_non_code_path(p)) {
         return full("code diff (crate scoping deferred until after cache restore)".into());
     }
     let has_ratchet = entries.iter().any(|(_, p)| is_ratchet_path(p));
@@ -717,7 +721,7 @@ pub fn classify_ci_diff(
 
     let non_code_paths: Vec<String> = entries
         .iter()
-        .filter(|(_, p)| is_doc_path(p) || is_ratchet_path(p))
+        .filter(|(_, p)| is_non_code_path(p))
         .map(|(_, p)| p.clone())
         .collect();
     let has_ratchet = entries.iter().any(|(_, p)| is_ratchet_path(p));
@@ -740,7 +744,7 @@ pub fn classify_ci_diff(
     // Fast fail-closed before calling full `cargo metadata` when any code entry is already a full-run hazard.
     if !all_non_code {
         for (status, rel) in &entries {
-            if is_doc_path(rel) || is_ratchet_path(rel) {
+            if is_non_code_path(rel) {
                 continue;
             }
             if status != "M" {
@@ -776,7 +780,7 @@ pub fn classify_ci_diff(
 
     let (mut edited_crates, mut changed_files, mut changed_rs) = (BTreeSet::new(), Vec::new(), BTreeSet::new());
     for (_, rel) in &entries {
-        if is_doc_path(rel) || is_ratchet_path(rel) {
+        if is_non_code_path(rel) {
             continue;
         }
         let abs = root.join(rel);
