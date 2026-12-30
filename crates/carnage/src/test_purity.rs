@@ -148,12 +148,7 @@ fn is_global_state_ident(name: &str) -> bool {
 fn is_process_or_io_ident(name: &str) -> bool {
     matches!(
         name,
-        "Command"
-            | "TcpStream"
-            | "TcpListener"
-            | "UdpSocket"
-            | "UnixStream"
-            | "UnixListener"
+        "TcpStream" | "TcpListener" | "UdpSocket" | "UnixStream" | "UnixListener"
     )
 }
 
@@ -182,6 +177,7 @@ fn is_process_or_io_path(segs: &[String]) -> bool {
         segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
         [.., "fs", _]
             | [.., "File", "open" | "create" | "create_new" | "options"]
+            | [.., "Command", _]
             | [.., "process", "exit" | "abort" | "Command"]
             | [.., "thread", "spawn" | "sleep" | "Builder"]
             | [.., "time", "sleep"]
@@ -245,7 +241,7 @@ fn classify_use_path(segs: &[String], root_only: bool) -> Option<TestImpurity> {
     }
     if !root_only
         && (is_process_or_io_path(segs)
-            || matches!(segs.last().map(String::as_str), Some("fs" | "net")))
+            || matches!(segs.last().map(String::as_str), Some("fs" | "net" | "Command")))
     {
         return Some(TestImpurity::ProcessOrIo);
     }
@@ -271,9 +267,25 @@ fn scan_macro_tokens(
                 if s == "static" || is_global_state_ident(&s) {
                     return Some(TestImpurity::GlobalState);
                 }
+                let next_is_colon = matches!(
+                    tts.get(i + 1),
+                    Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+                );
+                let prev_is_colon = i > 0
+                    && matches!(
+                        tts.get(i - 1),
+                        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+                    );
+                let next_is_as = matches!(
+                    tts.get(i + 1),
+                    Some(proc_macro2::TokenTree::Ident(next_id)) if next_id == "as"
+                );
+                let next_is_group = matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Group(_)));
                 if !root_only
                     && (is_process_or_io_ident(&s)
-                        || matches!(s.as_str(), "fs" | "File" | "spawn" | "sleep"))
+                        || matches!(s.as_str(), "File" | "spawn" | "sleep")
+                        || (s == "fs" && (next_is_colon || prev_is_colon || next_is_as || next_is_group))
+                        || (s == "Command" && !next_is_group))
                 {
                     return Some(TestImpurity::ProcessOrIo);
                 }
@@ -290,15 +302,17 @@ fn scan_macro_tokens(
                     if s == "thread_local" {
                         return Some(TestImpurity::GlobalState);
                     }
+                    if (s == "env" || s == "option_env" || !is_safe_builtin_macro(&s))
+                        && let Some(proc_macro2::TokenTree::Group(g)) = tts.get(i + 2)
+                    {
+                        let body = g.stream().to_string();
+                        if body.contains("CARGO_MANIFEST_DIR") || body.contains("CARGO_BIN_EXE_") {
+                            return Some(TestImpurity::GlobalState);
+                        }
+                    }
                     if !root_only && !is_safe_builtin_macro(&s) {
                         return Some(TestImpurity::Unresolved);
                     }
-                }
-            }
-            proc_macro2::TokenTree::Literal(lit) if !termination_only => {
-                let s = lit.to_string();
-                if s.contains("CARGO_MANIFEST_DIR") || s.contains("CARGO_BIN_EXE_") {
-                    return Some(TestImpurity::GlobalState);
                 }
             }
             proc_macro2::TokenTree::Group(g) => {
@@ -341,8 +355,11 @@ impl<'ast> Visit<'ast> for ImpurityVisitor {
         // Ignore doc comments and attributes; inspect executable code only.
     }
 
-    fn visit_item_static(&mut self, _node: &'ast syn::ItemStatic) {
+    fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
         self.set(TestImpurity::GlobalState);
+        if self.found.is_none() {
+            syn::visit::visit_item_static(self, node);
+        }
     }
 
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
@@ -385,14 +402,21 @@ impl<'ast> Visit<'ast> for ImpurityVisitor {
         syn::visit::visit_path(self, path);
     }
 
-    fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
+    fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
         if self.found.is_some() {
             return;
         }
-        let val = lit.value();
-        if val.contains("CARGO_MANIFEST_DIR") || val.contains("CARGO_BIN_EXE_") {
-            self.set(TestImpurity::GlobalState);
+        if !self.root_scope_only
+            && node
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| unraw(&s.ident) == "Command")
+        {
+            self.set(TestImpurity::ProcessOrIo);
+            return;
         }
+        syn::visit::visit_type_path(self, node);
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
@@ -405,11 +429,13 @@ impl<'ast> Visit<'ast> for ImpurityVisitor {
                 self.set(TestImpurity::UnsupportedHarness);
                 return;
             }
-            if name == "thread_local" {
+            if !self.termination_only && name == "thread_local" {
                 self.set(TestImpurity::GlobalState);
                 return;
             }
-            if name == "env" || name == "option_env" {
+            if !self.termination_only
+                && (name == "env" || name == "option_env" || !is_safe_builtin_macro(&name))
+            {
                 let toks = mac.tokens.to_token_stream().to_string();
                 if toks.contains("CARGO_MANIFEST_DIR") || toks.contains("CARGO_BIN_EXE_") {
                     self.set(TestImpurity::GlobalState);
@@ -898,5 +924,129 @@ mod tests {
             panic!("expected fn");
         };
         assert_eq!(patch_fn_impurity(&abort_fn, f), Some(TestImpurity::ProcessOrIo));
+
+        // Dogfood regression checks: local sans-IO `fs`, enum variant `ParsedCli::Command`,
+        // and ordinary string literal `"CARGO_MANIFEST_DIR"` must stay pure.
+        assert_eq!(
+            classify_single(
+                r#"
+pub fn check(s: &str) -> bool { s == "CARGO_MANIFEST_DIR" }
+pub enum ParsedCli { Command(u32) }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pure_sans_io_and_cli() {
+        let fs = "ok";
+        let ParsedCli::Command(v) = ParsedCli::Command(1);
+        assert_eq!(fs.len(), 2);
+        assert_eq!(v, 1);
+        assert!(check("CARGO_MANIFEST_DIR"));
+    }
+}
+"#
+            ),
+            None
+        );
+        assert_eq!(
+            classify_single(
+                r#"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn env_inside_assert() {
+        assert!(!env!("CARGO_MANIFEST_DIR").is_empty());
+    }
+}
+"#
+            ),
+            Some(TestImpurity::GlobalState)
+        );
+        // Reviewer S1 regressions: qualified `super::Command::new`, macro-local `use std::fs as d`,
+        // `use std::process::Command as C`, and forwarding macro `read_env!("CARGO_MANIFEST_DIR")`.
+        assert_eq!(
+            classify_single(
+                "use std::process::Command;\n#[cfg(test)] mod tests { #[test] fn t() { let _ = super::Command::new(\"sh\"); } }"
+            ),
+            Some(TestImpurity::ProcessOrIo)
+        );
+        assert_eq!(
+            classify_single(
+                "#[cfg(test)] mod tests { #[test] fn t() { assert!({ use std::fs as d; d::read(\"x\").is_ok() }); } }"
+            ),
+            Some(TestImpurity::ProcessOrIo)
+        );
+        assert_eq!(
+            classify_single(
+                "#[cfg(test)] mod tests { #[test] fn t() { assert!({ use std::process::Command as C; let _ = C::new(\"sh\"); true }); } }"
+            ),
+            Some(TestImpurity::ProcessOrIo)
+        );
+        assert_eq!(
+            classify_single(
+                "macro_rules! read_env { ($k:literal) => { env!($k) } }\nfn root_dir() -> &'static str { read_env!(\"CARGO_MANIFEST_DIR\") }\n#[cfg(test)] mod tests { #[test] fn t() { let _ = super::root_dir(); } }"
+            ),
+            Some(TestImpurity::GlobalState)
+        );
+        assert_eq!(
+            classify_single(
+                "use std::process::Command;\n#[cfg(test)] mod tests { use super::Command as C; #[test] fn t() { let _ = C::new(\"sh\"); } }"
+            ),
+            Some(TestImpurity::ProcessOrIo)
+        );
+        assert_eq!(
+            classify_single(
+                "#[cfg(test)] mod tests { #[test] fn t() { assert!({ use std::{fs as d}; d::read(\"x\").is_ok() }); } }"
+            ),
+            Some(TestImpurity::ProcessOrIo)
+        );
+        assert_eq!(
+            classify_single(
+                "macro_rules! read_env { ($k:literal) => { env!($k) } }\nfn root_dir() -> String { format!(\"{}\", read_env!(\"CARGO_MANIFEST_DIR\")) }\n#[cfg(test)] mod tests { #[test] fn t() { let _ = super::root_dir(); } }"
+            ),
+            Some(TestImpurity::GlobalState)
+        );
+        assert_eq!(
+            classify_single(
+                "use std::process::Command;\n#[cfg(test)] mod tests { #[test] fn t() { let _ = <super::Command>::new(\"sh\"); } }"
+            ),
+            Some(TestImpurity::ProcessOrIo)
+        );
+        assert_eq!(
+            classify_single(
+                "#[cfg(test)] mod helpers { fn die() { custom_mac!(\"CARGO_MANIFEST_DIR\", std::process::abort()); } }\n#[cfg(test)] mod tests { #[test] fn t() {} }"
+            ),
+            Some(TestImpurity::ProcessOrIo)
+        );
+        assert_eq!(
+            classify_single(
+                "use std::process::Command;\n#[cfg(test)] mod tests { #[test] fn t() { type C = super::Command; let _ = C::new(\"sh\"); } }"
+            ),
+            Some(TestImpurity::ProcessOrIo)
+        );
+        assert_eq!(
+            classify_single(
+                "#[cfg(test)] mod helpers { pub static DIE: fn() = || std::process::abort(); }\n#[cfg(test)] mod tests { #[test] fn t() { (super::helpers::DIE)(); } }"
+            ),
+            Some(TestImpurity::ProcessOrIo)
+        );
+        assert_eq!(
+            classify_single(
+                "#[cfg(test)] mod tests { #[test] fn t() { assert!({ type C = std::process::Command; C::new(\"true\").status().is_ok() }); } }"
+            ),
+            Some(TestImpurity::ProcessOrIo)
+        );
+        assert_eq!(
+            classify_single(
+                "use std::process::Command;\nfn cmd() -> Command { Command::new(\"true\") }\n#[cfg(test)] mod tests { #[test] fn t() { let _ = super::Command::status(&mut super::cmd()); } }"
+            ),
+            Some(TestImpurity::ProcessOrIo)
+        );
+        assert_eq!(
+            classify_single(
+                "use std::fs::read as fs;\n#[cfg(test)] mod tests { #[test] fn t() { assert!(super::fs(\"x\").is_ok()); } }"
+            ),
+            Some(TestImpurity::ProcessOrIo)
+        );
     }
 }

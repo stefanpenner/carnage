@@ -1,4 +1,5 @@
 # carnage ratchet allowlist (sorted, 1 entry per line, zero line numbers)
+# lock test_impure=0
 build_config bazel::carnage_header
 build_config bazel::fast_linker
 build_config bazel::pipelined_compilation
