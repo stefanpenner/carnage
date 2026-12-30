@@ -97,7 +97,11 @@ pub fn format_impact_card(report: &ImpactReport, color: bool, explain: bool) -> 
     let p = Palette::for_color(color);
     let narrowed = matches!(
         report.mode,
-        ImpactMode::DocsOnly | ImpactMode::NoChange | ImpactMode::TestOnly | ImpactMode::BodyOnly
+        ImpactMode::DocsOnly
+            | ImpactMode::RatchetOnly
+            | ImpactMode::NoChange
+            | ImpactMode::TestOnly
+            | ImpactMode::BodyOnly
     );
     let mode_color = if narrowed { p.bold_cyan } else { p.bold_yellow };
     let mut out = String::new();

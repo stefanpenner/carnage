@@ -25,6 +25,8 @@ use crate::seed;
 pub struct CiPlan {
     pub mode: CiScopeMode,
     pub skip: bool,
+    #[serde(default)]
+    pub skip_caches: bool,
     pub packages: Vec<String>,
     pub rustc_version: String,
     pub rust_source: String,
@@ -268,10 +270,12 @@ fn build_ci_plan_inner(opts: &CiOptions, pre_cache: bool) -> Result<CiPlan, Stri
         CiScopeMode::ScopedCrates { packages, .. } => packages.clone(),
         _ => Vec::new(),
     };
-    if matches!(mode, CiScopeMode::DocsOnly { .. }) {
+    if matches!(mode, CiScopeMode::DocsOnly { .. } | CiScopeMode::RatchetOnly { .. }) {
+        let is_docs = matches!(mode, CiScopeMode::DocsOnly { .. });
         return Ok(CiPlan {
             mode,
-            skip: true,
+            skip: is_docs,
+            skip_caches: true,
             packages,
             rustc_version: String::new(),
             rust_source: "skipped".into(),
@@ -304,6 +308,7 @@ fn build_ci_plan_inner(opts: &CiOptions, pre_cache: bool) -> Result<CiPlan, Stri
     Ok(CiPlan {
         mode,
         skip: false,
+        skip_caches: false,
         packages,
         rustc_version,
         rust_source,
@@ -340,8 +345,9 @@ pub fn emit_ci_plan_outputs(plan: &CiPlan) {
     append_env_file(
         "GITHUB_OUTPUT",
         &format!(
-            "skip={}\ncache_key={}\nrestore_key={}\nws_cache_key={}\nws_restore_key={}\nenv_key={}\ndeps_hash={}\npackages={}\n",
+            "skip={}\nskip_caches={}\ncache_key={}\nrestore_key={}\nws_cache_key={}\nws_restore_key={}\nenv_key={}\ndeps_hash={}\npackages={}\n",
             plan.skip,
+            plan.skip_caches,
             plan.cache_key,
             plan.restore_key,
             plan.ws_cache_key,
@@ -368,6 +374,9 @@ fn log_plan_scope(plan: &CiPlan) {
                 "GITHUB_STEP_SUMMARY",
                 &format!("### Carnage CI Summary\n\n- **Diff:** docs-only ({} files) — skipped Rust stages\n", files.len()),
             );
+        }
+        CiScopeMode::RatchetOnly { files } => {
+            eprintln!("▸ Plan: ratchet-only ({} file(s)) — skipping Cargo caches, build & tests", files.len());
         }
         CiScopeMode::ScopedCrates { packages, skipped_packages, .. } => {
             eprintln!(
@@ -518,6 +527,9 @@ fn write_run_summary(report: &CiRunReport) {
         CiScopeMode::DocsOnly { files } => {
             let _ = writeln!(md, "- **Scope:** docs-only ({} files)\n", files.len());
         }
+        CiScopeMode::RatchetOnly { files } => {
+            let _ = writeln!(md, "- **Scope:** ratchet-only ({} file(s))\n", files.len());
+        }
         CiScopeMode::ScopedCrates { packages, skipped_packages, .. } => {
             let _ = writeln!(md, "- **Scope:** scoped (`{}` — skipped {} unrelated)\n", packages.join(", "), skipped_packages.len());
         }
@@ -541,7 +553,7 @@ fn format_impact_headline(rep: &ImpactReport, color: bool) -> String {
     let mode_lbl = rep.mode.as_str();
     let (prefix, mode_col, dim, rst) = if color {
         let mc = match rep.mode {
-            ImpactMode::DocsOnly | ImpactMode::NoChange => "\x1b[1;32m",
+            ImpactMode::DocsOnly | ImpactMode::RatchetOnly | ImpactMode::NoChange => "\x1b[1;32m",
             ImpactMode::TestOnly | ImpactMode::BodyOnly => "\x1b[1;36m",
             ImpactMode::ScopedCrates => "\x1b[1;34m",
             ImpactMode::Full => "\x1b[1;33m",
@@ -743,7 +755,8 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
         return Ok(report);
     }
 
-    if root.join("Cargo.lock").is_file() {
+    let ratchet_only = target_plan.is_ratchet_only();
+    if !ratchet_only && root.join("Cargo.lock").is_file() {
         match materialize_seed(&root, &opts.profile, &plan.resolved_rustflags, silent) {
             Ok(sr) if sr.seed_hit && sr.method != seed::CloneMethod::None => {
                 let ws_rep = seed::ws::restore_ws_seed(
@@ -801,13 +814,13 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     let (mut stages, mq_summary, mut all_ok) = executor::execute_overlapped_plan(&overlap_cfg);
     executor::write_mq_summary_if_requested(&mq_summary);
 
-    if all_ok && opts.save_seed && !opts.cache_hit && root.join("Cargo.lock").is_file() {
+    if !ratchet_only && all_ok && opts.save_seed && !opts.cache_hit && root.join("Cargo.lock").is_file() {
         let st = save_seed_after_run(&root, opts, &plan, &target_plan, silent);
         all_ok &= st.ok;
         stages.push(st);
     }
 
-    if all_ok && opts.save_ws_seed && root.join("Cargo.lock").is_file() {
+    if !ratchet_only && all_ok && opts.save_ws_seed && root.join("Cargo.lock").is_file() {
         let st = save_ws_seed_after_run(&root, opts, &plan, silent);
         stages.push(st);
     }

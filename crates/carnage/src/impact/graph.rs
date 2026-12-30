@@ -107,6 +107,13 @@ pub struct TokenGraph {
     line_reflection_files: BTreeSet<String>,
     /// Integration test targets that declared at least one `#[test]` fn.
     integration_targets_with_tests: BTreeSet<(String, String)>,
+    /// Ingested files mapped to their owning crate (`rel_path -> crate_name`).
+    ingested_file_crates: BTreeMap<String, String>,
+    /// Top-level `#[cfg(test)] #[path = "lit.rs"] mod ident;` mounts deferred until all files are ingested:
+    /// `(crate_name, resolved_target_rel, source_file, line)`.
+    pending_path_mounts: Vec<(String, String, String, usize)>,
+    /// Files mounted via `#[cfg(test)] #[path = "..."]` whose nodes fail closed if reached by BFS.
+    path_mounted_files: BTreeSet<String>,
 }
 
 fn is_safe_builtin_macro(name: &str) -> bool {
@@ -396,6 +403,62 @@ fn check_item_attrs(
     has_ffi
 }
 
+fn is_strict_cfg_test(attr: &Attribute) -> bool {
+    attr.path().is_ident("cfg")
+        && matches!(
+            &attr.meta,
+            syn::Meta::List(list) if list.tokens.to_string().trim() == "test"
+        )
+}
+
+fn resolve_cfg_test_path_mount(attrs: &[Attribute], rel_path: &str) -> Option<String> {
+    if !attrs.iter().any(is_strict_cfg_test) {
+        return None;
+    }
+    let mut path_lit: Option<String> = None;
+    for attr in attrs {
+        if !attr.path().is_ident("path") {
+            continue;
+        }
+        if path_lit.is_some() {
+            return None;
+        }
+        let syn::Meta::NameValue(nv) = &attr.meta else {
+            return None;
+        };
+        let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) = &nv.value else {
+            return None;
+        };
+        path_lit = Some(s.value());
+    }
+    let raw = path_lit?;
+    if raw.is_empty() || std::path::Path::new(&raw).is_absolute() {
+        return None;
+    }
+    let base = std::path::Path::new(rel_path).parent().unwrap_or(std::path::Path::new(""));
+    let mut parts: Vec<String> = base
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    for comp in std::path::Path::new(&raw).components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            std::path::Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
 impl TokenGraph {
     pub fn add_source_file(
         &mut self,
@@ -420,6 +483,9 @@ impl TokenGraph {
             }
         };
 
+        self.ingested_file_crates
+            .insert(rel_path.to_string(), crate_name.to_string());
+
         let shadowed = self.shadowed_builtins.entry(crate_name.to_string()).or_default();
         AliasAndShadowVisitor {
             orig_to_aliases: &mut self.orig_to_aliases,
@@ -439,7 +505,7 @@ impl TokenGraph {
             self.line_reflection_files.insert(rel_path.to_string());
         }
 
-        self.walk_items(crate_name, rel_path, target, mod_prefix, &parsed.items);
+        self.walk_items(crate_name, rel_path, target, mod_prefix, false, &parsed.items);
     }
 
     pub fn has_line_reflection(&self, rel_path: &str) -> bool {
@@ -470,6 +536,7 @@ impl TokenGraph {
         rel_path: &str,
         target: &TargetKind,
         mod_prefix: &str,
+        in_inline_mod: bool,
         item: &Item,
     ) {
         match item {
@@ -512,19 +579,36 @@ impl TokenGraph {
                 let mut b = Vec::new();
                 check_item_attrs(attrs, crate_name, rel_path, &mut b);
                 // `#[path]` in a `[[bin]]` target cannot alter `lib`/`test` module paths, and edits
-                // to the referenced file itself are guarded by `any_file_references_rs`.
+                // to the referenced file itself are guarded by `any_file_includes_or_paths_rs`.
+                // A top-level out-of-line `#[cfg(test)] #[path = "literal.rs"] mod ident;` is
+                // scoped to its target file (failing closed if that target is missing, outside the
+                // crate, edited directly, or reached by reverse BFS). All other `#[path]` mounts
+                // remain crate-level Boundary 1.
                 if !matches!(target, TargetKind::Bin(_))
                     && attrs.iter().any(|a| a.path().is_ident("path"))
                 {
-                    let sym = format!("#[path] mod {ident}");
-                    b.push(BoundaryWitness {
-                        boundary: BoundaryKind::HiddenSyntax,
-                        symbol: sym.clone(),
-                        file: rel_path.to_string(),
-                        line: ident.span().start().line,
-                        chain: vec![sym],
-                        detail: format!("out-of-line `#[path]` module `{ident}` in `{crate_name}`"),
-                    });
+                    if let Some(target_rel) = (!in_inline_mod && content.is_none())
+                        .then(|| resolve_cfg_test_path_mount(attrs, rel_path))
+                        .flatten()
+                    {
+                        self.path_mounted_files.insert(target_rel.clone());
+                        self.pending_path_mounts.push((
+                            crate_name.to_string(),
+                            target_rel,
+                            rel_path.to_string(),
+                            ident.span().start().line,
+                        ));
+                    } else {
+                        let sym = format!("#[path] mod {ident}");
+                        b.push(BoundaryWitness {
+                            boundary: BoundaryKind::HiddenSyntax,
+                            symbol: sym.clone(),
+                            file: rel_path.to_string(),
+                            line: ident.span().start().line,
+                            chain: vec![sym],
+                            detail: format!("out-of-line `#[path]` module `{ident}` in `{crate_name}`"),
+                        });
+                    }
                 }
                 self.crate_boundaries.entry(crate_name.to_string()).or_default().extend(b);
                 if let Some((_, sub)) = content {
@@ -533,7 +617,7 @@ impl TokenGraph {
                     } else {
                         format!("{mod_prefix}::{ident}")
                     };
-                    self.walk_items(crate_name, rel_path, target, &next_mod, sub);
+                    self.walk_items(crate_name, rel_path, target, &next_mod, true, sub);
                 }
             }
             Item::Macro(m) => self.visit_item_macro(crate_name, rel_path, target, mod_prefix, m),
@@ -562,10 +646,11 @@ impl TokenGraph {
         rel_path: &str,
         target: &TargetKind,
         mod_prefix: &str,
+        in_inline_mod: bool,
         items: &[Item],
     ) {
         for item in items {
-            self.walk_one_item(crate_name, rel_path, target, mod_prefix, item);
+            self.walk_one_item(crate_name, rel_path, target, mod_prefix, in_inline_mod, item);
         }
     }
 
@@ -875,6 +960,23 @@ impl TokenGraph {
                 });
             }
         }
+        for (crate_name, target_rel, source_file, line) in &self.pending_path_mounts {
+            if !closure_crates.contains(crate_name) {
+                continue;
+            }
+            if self.ingested_file_crates.get(target_rel) != Some(crate_name) {
+                return Some(BoundaryWitness {
+                    boundary: BoundaryKind::HiddenSyntax,
+                    symbol: format!("#[path = \"{target_rel}\"]"),
+                    file: source_file.clone(),
+                    line: *line,
+                    chain: vec![format!("#[path = \"{target_rel}\"]")],
+                    detail: format!(
+                        "`#[path]` target `{target_rel}` was not ingested in crate `{crate_name}`"
+                    ),
+                });
+            }
+        }
         None
     }
 
@@ -952,6 +1054,21 @@ impl TokenGraph {
                         line: node.line,
                         chain,
                         detail: detail.clone(),
+                    });
+                }
+
+                if self.path_mounted_files.contains(&node.file) {
+                    let chain = reconstruct_chain(caller_id, &parent, &self.nodes);
+                    return GraphQueryResult::FailClosed(BoundaryWitness {
+                        boundary: BoundaryKind::HiddenSyntax,
+                        symbol: node.bare_name.clone(),
+                        file: node.file.clone(),
+                        line: node.line,
+                        chain,
+                        detail: format!(
+                            "reachable node lives in `#[path]`-mounted file `{}`",
+                            node.file
+                        ),
                     });
                 }
 

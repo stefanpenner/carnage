@@ -32,6 +32,7 @@ pub struct TargetPlan {
     pub test_integ_all: BTreeSet<(String, String)>,
     pub test_integ_exact: BTreeMap<(String, String), BTreeSet<String>>,
     pub doc_crates: BTreeSet<String>,
+    pub ratchet: bool,
 }
 
 impl TargetPlan {
@@ -45,6 +46,10 @@ impl TargetPlan {
             if s == "full" {
                 plan.full = true;
                 return plan;
+            }
+            if s == "ratchet" {
+                plan.ratchet = true;
+                continue;
             }
             if let Some(rest) = s.strip_prefix("clippy:") {
                 if let Some((pkg, tail)) = rest.split_once(':') {
@@ -107,6 +112,7 @@ impl TargetPlan {
 
     pub fn is_empty(&self) -> bool {
         !self.full
+            && !self.ratchet
             && self.clippy_all.is_empty()
             && self.clippy_lib.is_empty()
             && self.clippy_test.is_empty()
@@ -115,6 +121,14 @@ impl TargetPlan {
             && self.test_lib_exact.is_empty()
             && self.test_integ_all.is_empty()
             && self.test_integ_exact.is_empty()
+            && self.doc_crates.is_empty()
+    }
+
+    pub fn is_ratchet_only(&self) -> bool {
+        self.ratchet
+            && !self.full
+            && !self.has_tests()
+            && !self.has_clippy()
             && self.doc_crates.is_empty()
     }
 
@@ -801,6 +815,24 @@ pub fn execute_overlapped_plan(cfg: &OverlapRunConfig<'_>) -> (Vec<CiStageResult
     let mut stages = Vec::new();
     let mut summary = MqSummaryJson::default();
 
+    if cfg.plan.ratchet && cfg.run_ratchet_bin.is_none() {
+        let st = CiStageResult {
+            label: "Carnage ratchet (--check)".into(),
+            ok: false,
+            exit_code: 1,
+            elapsed_ms: 0.0,
+        };
+        if !cfg.silent {
+            if cfg.gha {
+                println!("::error title=Carnage ratchet failed::ratchet target requested but ratchet is disabled or .carnage/ratchet.txt is missing");
+            }
+            eprintln!("{} Carnage ratchet (--check) failed (explicit ratchet target cannot be skipped)", status_mark(false, cfg.gha));
+        }
+        summary.failed_targets.push("ratchet".into());
+        stages.push(st);
+        return (stages, summary, false);
+    }
+
     let (compiled_bins, crate_bins) = if cfg.plan.has_tests() {
         let (st, bins, cbins) = compile_test_binaries(cfg);
         let compile_ok = st.ok;
@@ -963,6 +995,13 @@ fn finish_parallel_stages(
         stages.push(co.stage);
     }
     if let Some((st, log)) = ratchet_stage {
+        if cfg.plan.ratchet {
+            if st.ok {
+                summary.passed_targets.push("ratchet".into());
+            } else {
+                summary.failed_targets.push("ratchet".into());
+            }
+        }
         emit_captured_stage(&st, &log, cfg.silent, cfg.gha);
         all_ok &= st.ok;
         stages.push(st);
