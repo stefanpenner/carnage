@@ -404,7 +404,26 @@ fn bootstrap_script_verifies_sha256_tarball_and_cached_binary() {
     let missing_pin = run_boot(&cache_bad, &["--checksums-file", dir.join("nonexistent.txt").to_str().unwrap()]);
     assert!(!missing_pin.status.success());
 
-    // 5. Verify scripts/release.sh has valid bash syntax and rejects unknown subcommands cleanly.
+    // 5. SSOT: omitting --version with a commit-SHA --action-ref resolves version from Cargo.toml.
+    let ssot_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let ssot_out = Command::new(&script)
+        .args([
+            "--action-ref",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--checksums-file",
+            pinned_file.to_str().unwrap(),
+            "--tool-cache",
+            cache_bad.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let ssot_err = String::from_utf8_lossy(&ssot_out.stderr);
+    assert!(
+        !ssot_out.status.success() && ssot_err.contains(&format!("carnage-{ssot_ver}-{target}.tar.gz")),
+        "expected Cargo.toml SSOT version {ssot_ver} in error, got: {ssot_err}"
+    );
+
+    // 6. Verify scripts/release.sh has valid bash syntax and rejects unknown subcommands cleanly.
     let rel_script = repo_root().join("scripts/release.sh");
     assert!(Command::new("bash").args(["-n", rel_script.to_str().unwrap()]).status().unwrap().success());
     let bad_rel = Command::new(&rel_script).arg("unknown").current_dir(repo_root()).output().unwrap();
