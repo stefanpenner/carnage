@@ -565,7 +565,10 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
         stages.push(CiStageResult { label: "Save CoW seed".into(), ok, exit_code: i32::from(!ok), elapsed_ms });
     }
 
-    let local_bin = root.join("target").join(&opts.profile).join("carnage");
+    let local_bin = root
+        .join("target")
+        .join(&opts.profile)
+        .join(crate::platform::exe_filename("carnage"));
     let carnage_str = if opts.dogfood_check && local_bin.is_file() {
         local_bin
     } else {
