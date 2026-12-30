@@ -1,3 +1,7 @@
+pub(crate) mod span {
+    include!("gate/span.rs");
+}
+
 use std::collections::BTreeMap;
 use quote::ToTokens;
 use serde::{Deserialize, Serialize};
@@ -6,9 +10,12 @@ use syn::{Attribute, Block, File, Item, ItemFn, ReturnType, Signature, Type, Vis
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileFingerprint {
+    /// BLAKE3 hash of raw source bytes. Byte-identical files short-circuit to `NoChange`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_hash: String,
     /// BLAKE3 hash of all crate/module interface surfaces (everything outside isolated private fn bodies).
     pub interface_hash: String,
-    /// Map from qualified function name -> BLAKE3 hash of its body tokens.
+    /// Map from qualified function name -> BLAKE3 hash of its body tokens (+ Rule B spans).
     pub private_bodies: BTreeMap<String, String>,
     /// Map from qualified function name -> canonical signature string (for diagnostics / codegen).
     pub private_sigs: BTreeMap<String, String>,
@@ -19,6 +26,14 @@ pub struct FileFingerprint {
     /// and macro invocations in any position) so unchanged external refs skip workspace re-parses.
     #[serde(default)]
     pub external_refs_hash: String,
+    /// Rule A: non-zero span digest when non-isolated items contain calls, operator/control-flow
+    /// desugars, macros, or non-inert attrs. Checked unconditionally whenever `source_hash` changes.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub interface_call_span_hash: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,13 +387,91 @@ pub fn check_fn_isolation_eligibility(item_fn: &ItemFn) -> Result<(), &'static s
     check_sig_and_body_eligibility(&item_fn.vis, &item_fn.attrs, &item_fn.sig, &item_fn.block)
 }
 
-fn hash_bytes(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
+fn hash_block(block: &Block) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(block.to_token_stream().to_string().as_bytes());
+    span::hash_block_spans(block, &mut hasher);
+    hasher.finalize().to_hex().to_string()
 }
 
-fn hash_block(block: &Block) -> String {
-    let s = block.to_token_stream().to_string();
-    hash_bytes(s.as_bytes())
+struct HashCtx {
+    iface_hasher: blake3::Hasher,
+    call_hasher: blake3::Hasher,
+    has_non_iso_calls: bool,
+    private_bodies: BTreeMap<String, String>,
+    private_sigs: BTreeMap<String, String>,
+    test_bodies: BTreeMap<String, String>,
+}
+
+impl HashCtx {
+    fn new() -> Self {
+        Self {
+            iface_hasher: blake3::Hasher::new(),
+            call_hasher: blake3::Hasher::new(),
+            has_non_iso_calls: false,
+            private_bodies: BTreeMap::new(),
+            private_sigs: BTreeMap::new(),
+            test_bodies: BTreeMap::new(),
+        }
+    }
+
+    fn record_non_isolated_item(&mut self, tag: &[u8], item: &Item) {
+        self.iface_hasher.update(tag);
+        self.iface_hasher
+            .update(item.to_token_stream().to_string().as_bytes());
+        span::hash_span_sensitive_item(item, &mut self.iface_hasher);
+        self.iface_hasher.update(b"\n");
+        span::hash_non_isolated_span_risk_item(
+            item,
+            &mut self.call_hasher,
+            &mut self.has_non_iso_calls,
+        );
+    }
+
+    fn record_isolated_test(&mut self, qual_name: String, item_fn: &ItemFn) {
+        self.iface_hasher.update(b"ISOLATED_TEST:");
+        for attr in &item_fn.attrs {
+            self.iface_hasher
+                .update(attr.to_token_stream().to_string().as_bytes());
+            span::hash_span_sensitive_attr(attr, &mut self.iface_hasher);
+        }
+        self.iface_hasher
+            .update(item_fn.vis.to_token_stream().to_string().as_bytes());
+        self.iface_hasher.update(b" ");
+        self.iface_hasher
+            .update(item_fn.sig.to_token_stream().to_string().as_bytes());
+        span::hash_span_sensitive_sig(&item_fn.sig, &mut self.iface_hasher);
+        self.iface_hasher.update(b"\n");
+
+        self.test_bodies.insert(qual_name, hash_block(&item_fn.block));
+    }
+
+    fn record_isolated_fn(
+        &mut self,
+        tag: &[u8],
+        qual_name: String,
+        attrs: &[Attribute],
+        vis: &Visibility,
+        sig: &Signature,
+        block: &Block,
+    ) {
+        self.iface_hasher.update(tag);
+        for attr in attrs {
+            self.iface_hasher
+                .update(attr.to_token_stream().to_string().as_bytes());
+            span::hash_span_sensitive_attr(attr, &mut self.iface_hasher);
+        }
+        self.iface_hasher
+            .update(vis.to_token_stream().to_string().as_bytes());
+        self.iface_hasher.update(b" ");
+        let sig_str = sig.to_token_stream().to_string();
+        self.iface_hasher.update(sig_str.as_bytes());
+        span::hash_span_sensitive_sig(sig, &mut self.iface_hasher);
+        self.iface_hasher.update(b"\n");
+
+        self.private_bodies.insert(qual_name.clone(), hash_block(block));
+        self.private_sigs.insert(qual_name, sig_str);
+    }
 }
 
 struct ExternalRefHasher {
@@ -416,60 +509,64 @@ impl<'ast> Visit<'ast> for ExternalRefHasher {
 /// Computes a deterministic `FileFingerprint` for Rust source code.
 /// Fails closed (returns `Err`) if the file does not parse as valid Rust.
 pub fn fingerprint_source(source: &str) -> Result<FileFingerprint, String> {
+    let source_hash = blake3::hash(source.as_bytes()).to_hex().to_string();
     let file: File = syn::parse_file(source).map_err(|e| format!("parse error: {e}"))?;
 
-    let mut iface_hasher = blake3::Hasher::new();
-    let mut private_bodies = BTreeMap::new();
-    let mut private_sigs = BTreeMap::new();
-    let mut test_bodies = BTreeMap::new();
+    let mut ctx = HashCtx::new();
 
-    // Hash crate-level inner attributes (#![...])
+    // Hash crate-level inner attributes (#![...]). If any crate attr is non-inert
+    // (e.g. inner proc-macro or Meta::NameValue with `!`), hash full file spans.
     for attr in &file.attrs {
-        iface_hasher.update(b"CRATE_ATTR:");
-        iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
-        iface_hasher.update(b"\n");
+        ctx.iface_hasher.update(b"CRATE_ATTR:");
+        ctx.iface_hasher
+            .update(attr.to_token_stream().to_string().as_bytes());
+        span::hash_span_sensitive_attr(attr, &mut ctx.iface_hasher);
+        ctx.iface_hasher.update(b"\n");
+    }
+    if span::has_non_inert_attr(&file.attrs) {
+        ctx.iface_hasher.update(b"CRATE_FILE_SPAN:");
+        span::hash_token_stream_spans(file.to_token_stream(), &mut ctx.iface_hasher);
+        ctx.iface_hasher.update(b"\n");
     }
 
-    hash_items(
-        &file.items,
-        "",
-        false,
-        &mut iface_hasher,
-        &mut private_bodies,
-        &mut private_sigs,
-        &mut test_bodies,
-    );
+    hash_items(&file.items, "", false, &mut ctx);
 
     let mut ext_hasher = ExternalRefHasher {
         hasher: blake3::Hasher::new(),
     };
     ext_hasher.visit_file(&file);
 
+    let interface_call_span_hash = if ctx.has_non_iso_calls {
+        span::digest_u64(&ctx.call_hasher)
+    } else {
+        0
+    };
+
     Ok(FileFingerprint {
-        interface_hash: iface_hasher.finalize().to_hex().to_string(),
-        private_bodies,
-        private_sigs,
-        test_bodies,
+        source_hash,
+        interface_hash: ctx.iface_hasher.finalize().to_hex().to_string(),
+        private_bodies: ctx.private_bodies,
+        private_sigs: ctx.private_sigs,
+        test_bodies: ctx.test_bodies,
         external_refs_hash: ext_hasher.hasher.finalize().to_hex().to_string(),
+        interface_call_span_hash,
     })
 }
 
-fn hash_items(
-    items: &[Item],
-    mod_prefix: &str,
-    in_cfg_test: bool,
-    iface_hasher: &mut blake3::Hasher,
-    private_bodies: &mut BTreeMap<String, String>,
-    private_sigs: &mut BTreeMap<String, String>,
-    test_bodies: &mut BTreeMap<String, String>,
-) {
+fn qual_name_in(mod_prefix: &str, ident: &syn::Ident) -> String {
+    if mod_prefix.is_empty() {
+        ident.to_string()
+    } else {
+        format!("{mod_prefix}::{ident}")
+    }
+}
+
+fn hash_items(items: &[Item], mod_prefix: &str, in_cfg_test: bool, ctx: &mut HashCtx) {
     // Fail closed on modules declaring TAIT (`type X = impl Trait`), since any sibling body
     // may define the hidden opaque type.
     if has_tait(items) {
         for item in items {
-            iface_hasher.update(b"TAIT_MOD_ITEM:");
-            iface_hasher.update(item.to_token_stream().to_string().as_bytes());
-            iface_hasher.update(b"\n");
+            ctx.record_non_isolated_item(b"TAIT_MOD_ITEM:", item);
         }
         return;
     }
@@ -477,22 +574,8 @@ fn hash_items(
         if in_cfg_test {
             match item {
                 Item::Fn(item_fn) if check_test_isolation_eligibility(item_fn).is_ok() => {
-                    let qual_name = if mod_prefix.is_empty() {
-                        item_fn.sig.ident.to_string()
-                    } else {
-                        format!("{mod_prefix}::{}", item_fn.sig.ident)
-                    };
-                    iface_hasher.update(b"ISOLATED_TEST:");
-                    for attr in &item_fn.attrs {
-                        iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
-                    }
-                    iface_hasher.update(item_fn.vis.to_token_stream().to_string().as_bytes());
-                    iface_hasher.update(b" ");
-                    iface_hasher.update(item_fn.sig.to_token_stream().to_string().as_bytes());
-                    iface_hasher.update(b"\n");
-
-                    let body_h = hash_block(&item_fn.block);
-                    test_bodies.insert(qual_name, body_h);
+                    let qual = qual_name_in(mod_prefix, &item_fn.sig.ident);
+                    ctx.record_isolated_test(qual, item_fn);
                 }
                 Item::Mod(item_mod)
                     if (matches!(item_mod.vis, Visibility::Inherited)
@@ -500,135 +583,73 @@ fn hash_items(
                         && item_mod.content.is_some())
                         || is_cfg_test_mod(item_mod) =>
                 {
-                    iface_hasher.update(b"TEST_MOD:");
+                    ctx.iface_hasher.update(b"TEST_MOD:");
                     for attr in &item_mod.attrs {
-                        iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
+                        ctx.iface_hasher
+                            .update(attr.to_token_stream().to_string().as_bytes());
+                        span::hash_span_sensitive_attr(attr, &mut ctx.iface_hasher);
                     }
-                    iface_hasher.update(item_mod.ident.to_string().as_bytes());
-                    iface_hasher.update(b"{\n");
-                    let next_prefix = if mod_prefix.is_empty() {
-                        item_mod.ident.to_string()
-                    } else {
-                        format!("{mod_prefix}::{}", item_mod.ident)
-                    };
+                    ctx.iface_hasher
+                        .update(item_mod.ident.to_string().as_bytes());
+                    ctx.iface_hasher.update(b"{\n");
+                    let next_prefix = qual_name_in(mod_prefix, &item_mod.ident);
                     if let Some((_, sub_items)) = &item_mod.content {
-                        hash_items(
-                            sub_items,
-                            &next_prefix,
-                            true,
-                            iface_hasher,
-                            private_bodies,
-                            private_sigs,
-                            test_bodies,
-                        );
+                        hash_items(sub_items, &next_prefix, true, ctx);
                     }
-                    iface_hasher.update(b"}\n");
+                    ctx.iface_hasher.update(b"}\n");
                 }
-                other => {
-                    // ALL non-test items inside `#[cfg(test)] mod` (helpers, `use`, `const`,
-                    // `#[should_panic]`/`#[ignore]` tests, etc.) go verbatim into interface_hash.
-                    iface_hasher.update(b"TEST_MOD_ITEM:");
-                    iface_hasher.update(other.to_token_stream().to_string().as_bytes());
-                    iface_hasher.update(b"\n");
-                }
+                other => ctx.record_non_isolated_item(b"TEST_MOD_ITEM:", other),
             }
             continue;
         }
 
         match item {
             Item::Fn(item_fn) if check_test_isolation_eligibility(item_fn).is_ok() => {
-                let qual_name = if mod_prefix.is_empty() {
-                    item_fn.sig.ident.to_string()
-                } else {
-                    format!("{mod_prefix}::{}", item_fn.sig.ident)
-                };
-                iface_hasher.update(b"ISOLATED_TEST:");
-                for attr in &item_fn.attrs {
-                    iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
-                }
-                iface_hasher.update(item_fn.vis.to_token_stream().to_string().as_bytes());
-                iface_hasher.update(b" ");
-                iface_hasher.update(item_fn.sig.to_token_stream().to_string().as_bytes());
-                iface_hasher.update(b"\n");
-
-                let body_h = hash_block(&item_fn.block);
-                test_bodies.insert(qual_name, body_h);
+                let qual = qual_name_in(mod_prefix, &item_fn.sig.ident);
+                ctx.record_isolated_test(qual, item_fn);
             }
             Item::Fn(item_fn) if check_fn_isolation_eligibility(item_fn).is_ok() => {
-                let qual_name = if mod_prefix.is_empty() {
-                    item_fn.sig.ident.to_string()
-                } else {
-                    format!("{mod_prefix}::{}", item_fn.sig.ident)
-                };
-                // Hash the attributes, visibility, and signature into the interface surface,
-                // EXCLUDING the body block so isolated body edits keep interface_hash identical.
-                iface_hasher.update(b"ISOLATED_FN:");
-                for attr in &item_fn.attrs {
-                    iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
-                }
-                iface_hasher.update(item_fn.vis.to_token_stream().to_string().as_bytes());
-                iface_hasher.update(b" ");
-                let sig_str = item_fn.sig.to_token_stream().to_string();
-                iface_hasher.update(sig_str.as_bytes());
-                iface_hasher.update(b"\n");
-
-                let body_h = hash_block(&item_fn.block);
-                private_bodies.insert(qual_name.clone(), body_h);
-                private_sigs.insert(qual_name, sig_str);
+                let qual = qual_name_in(mod_prefix, &item_fn.sig.ident);
+                ctx.record_isolated_fn(
+                    b"ISOLATED_FN:",
+                    qual,
+                    &item_fn.attrs,
+                    &item_fn.vis,
+                    &item_fn.sig,
+                    &item_fn.block,
+                );
             }
             Item::Mod(item_mod) => {
                 let is_plain_private_inline = matches!(item_mod.vis, Visibility::Inherited)
                     && item_mod.attrs.is_empty()
                     && item_mod.content.is_some();
                 if is_cfg_test_mod(item_mod) {
-                    iface_hasher.update(b"CFG_TEST_MOD:");
+                    ctx.iface_hasher.update(b"CFG_TEST_MOD:");
                     for attr in &item_mod.attrs {
-                        iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
+                        ctx.iface_hasher
+                            .update(attr.to_token_stream().to_string().as_bytes());
+                        span::hash_span_sensitive_attr(attr, &mut ctx.iface_hasher);
                     }
-                    iface_hasher.update(item_mod.ident.to_string().as_bytes());
-                    iface_hasher.update(b"{\n");
-                    let next_prefix = if mod_prefix.is_empty() {
-                        item_mod.ident.to_string()
-                    } else {
-                        format!("{mod_prefix}::{}", item_mod.ident)
-                    };
+                    ctx.iface_hasher
+                        .update(item_mod.ident.to_string().as_bytes());
+                    ctx.iface_hasher.update(b"{\n");
+                    let next_prefix = qual_name_in(mod_prefix, &item_mod.ident);
                     if let Some((_, sub_items)) = &item_mod.content {
-                        hash_items(
-                            sub_items,
-                            &next_prefix,
-                            true,
-                            iface_hasher,
-                            private_bodies,
-                            private_sigs,
-                            test_bodies,
-                        );
+                        hash_items(sub_items, &next_prefix, true, ctx);
                     }
-                    iface_hasher.update(b"}\n");
+                    ctx.iface_hasher.update(b"}\n");
                 } else if is_plain_private_inline {
-                    iface_hasher.update(b"INLINE_MOD:");
-                    iface_hasher.update(item_mod.ident.to_string().as_bytes());
-                    iface_hasher.update(b"{\n");
-                    let next_prefix = if mod_prefix.is_empty() {
-                        item_mod.ident.to_string()
-                    } else {
-                        format!("{mod_prefix}::{}", item_mod.ident)
-                    };
+                    ctx.iface_hasher.update(b"INLINE_MOD:");
+                    ctx.iface_hasher
+                        .update(item_mod.ident.to_string().as_bytes());
+                    ctx.iface_hasher.update(b"{\n");
+                    let next_prefix = qual_name_in(mod_prefix, &item_mod.ident);
                     if let Some((_, sub_items)) = &item_mod.content {
-                        hash_items(
-                            sub_items,
-                            &next_prefix,
-                            false,
-                            iface_hasher,
-                            private_bodies,
-                            private_sigs,
-                            test_bodies,
-                        );
+                        hash_items(sub_items, &next_prefix, false, ctx);
                     }
-                    iface_hasher.update(b"}\n");
+                    ctx.iface_hasher.update(b"}\n");
                 } else {
-                    iface_hasher.update(b"OPAQUE_MOD:");
-                    iface_hasher.update(item_mod.to_token_stream().to_string().as_bytes());
-                    iface_hasher.update(b"\n");
+                    ctx.record_non_isolated_item(b"OPAQUE_MOD:", item);
                 }
             }
             Item::Impl(item_impl)
@@ -638,9 +659,10 @@ fn hash_items(
                     && item_impl.generics.where_clause.is_none() =>
             {
                 let self_ty_str = item_impl.self_ty.to_token_stream().to_string();
-                iface_hasher.update(b"INHERENT_IMPL:");
-                iface_hasher.update(self_ty_str.as_bytes());
-                iface_hasher.update(b"{\n");
+                ctx.iface_hasher.update(b"INHERENT_IMPL:");
+                ctx.iface_hasher.update(self_ty_str.as_bytes());
+                span::hash_span_sensitive_type(&item_impl.self_ty, &mut ctx.iface_hasher);
+                ctx.iface_hasher.update(b"{\n");
                 for ii in &item_impl.items {
                     match ii {
                         syn::ImplItem::Fn(m)
@@ -649,50 +671,71 @@ fn hash_items(
                             )
                             .is_ok() =>
                         {
-                            let qual_name = if mod_prefix.is_empty() {
+                            let qual = if mod_prefix.is_empty() {
                                 format!("{self_ty_str}::{}", m.sig.ident)
                             } else {
                                 format!("{mod_prefix}::{self_ty_str}::{}", m.sig.ident)
                             };
-                            iface_hasher.update(b"ISOLATED_METHOD:");
-                            for attr in &m.attrs {
-                                iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
-                            }
-                            iface_hasher.update(m.vis.to_token_stream().to_string().as_bytes());
-                            iface_hasher.update(b" ");
-                            let sig_str = m.sig.to_token_stream().to_string();
-                            iface_hasher.update(sig_str.as_bytes());
-                            iface_hasher.update(b"\n");
-
-                            let body_h = hash_block(&m.block);
-                            private_bodies.insert(qual_name.clone(), body_h);
-                            private_sigs.insert(qual_name, sig_str);
+                            ctx.record_isolated_fn(
+                                b"ISOLATED_METHOD:",
+                                qual,
+                                &m.attrs,
+                                &m.vis,
+                                &m.sig,
+                                &m.block,
+                            );
                         }
                         other => {
-                            iface_hasher.update(b"IMPL_ITEM:");
-                            iface_hasher.update(other.to_token_stream().to_string().as_bytes());
-                            iface_hasher.update(b"\n");
+                            ctx.iface_hasher.update(b"IMPL_ITEM:");
+                            ctx.iface_hasher
+                                .update(other.to_token_stream().to_string().as_bytes());
+                            span::hash_span_sensitive_impl_item(other, &mut ctx.iface_hasher);
+                            ctx.iface_hasher.update(b"\n");
+                            span::hash_non_isolated_span_risk_impl_item(
+                                other,
+                                &mut ctx.call_hasher,
+                                &mut ctx.has_non_iso_calls,
+                            );
                         }
                     }
                 }
-                iface_hasher.update(b"}\n");
+                ctx.iface_hasher.update(b"}\n");
             }
-            other => {
-                // Every pub fn, const fn, async fn, RPIT fn, generic fn, struct, enum, trait,
-                // impl, macro, use, const, static, etc. goes verbatim into interface_hash.
-                iface_hasher.update(b"ITEM:");
-                iface_hasher.update(other.to_token_stream().to_string().as_bytes());
-                iface_hasher.update(b"\n");
-            }
+            other => ctx.record_non_isolated_item(b"ITEM:", other),
         }
     }
 }
 
 /// Compare previous and current fingerprints to decide whether body-only or test-only fast path is sound.
 pub fn evaluate_gate(prev: &FileFingerprint, curr: &FileFingerprint) -> GateDecision {
+    evaluate_gate_inner(prev, curr, false)
+}
+
+/// Non-test `carnage check` gate: `rustc` without `--test` does not compile `#[test]` items, so
+/// when concrete production bodies change alongside `#[test]` bodies (e.g. a multi-line edit
+/// shifting a `#[cfg(test)]` block down), `carnage check` can still run `BodyOnly` while
+/// `daemon::handle_check` demotes the test session so the next `carnage test` re-verifies tests.
+pub fn evaluate_gate_for_check(prev: &FileFingerprint, curr: &FileFingerprint) -> GateDecision {
+    evaluate_gate_inner(prev, curr, true)
+}
+
+fn evaluate_gate_inner(
+    prev: &FileFingerprint,
+    curr: &FileFingerprint,
+    ignore_test_when_prod_changed: bool,
+) -> GateDecision {
+    if !prev.source_hash.is_empty() && prev.source_hash == curr.source_hash {
+        return GateDecision::NoChange;
+    }
     if prev.interface_hash != curr.interface_hash {
         return GateDecision::Fallback {
             reason: "interface hash changed (signature, pub item, RPIT, const, generic, macro, or module edit)".into(),
+        };
+    }
+    if prev.interface_call_span_hash != curr.interface_call_span_hash {
+        return GateDecision::Fallback {
+            reason: "span shift in non-isolated item containing a call, operator, macro, or attribute"
+                .into(),
         };
     }
     if prev.private_bodies.len() != curr.private_bodies.len() {
@@ -733,6 +776,7 @@ pub fn evaluate_gate(prev: &FileFingerprint, curr: &FileFingerprint) -> GateDeci
         (true, true) => GateDecision::NoChange,
         (false, true) => GateDecision::BodyOnly { changed_fns },
         (true, false) => GateDecision::TestOnly { changed_tests },
+        (false, false) if ignore_test_when_prod_changed => GateDecision::BodyOnly { changed_fns },
         (false, false) => GateDecision::Fallback {
             reason: "both production and test bodies changed".into(),
         },
@@ -1344,5 +1388,64 @@ pub unsafe fn raw_len<'a>(s: &'a str) -> usize {
             evaluate_gate(&fp_base, &fp_abi),
             GateDecision::Fallback { .. }
         ));
+    }
+
+    #[test]
+    fn prod_body_edit_above_cfg_test_catches_shifted_assert_eq_and_preserves_non_shifting_body_only() {
+        let v1 = concat!(
+            "pub fn calc(x: i64) -> i64 {\n",
+            "    x * 2 + 1\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use super::*;\n",
+            "    #[test]\n",
+            "    fn works() { assert_eq!(calc(2), 5); }\n",
+            "}\n",
+        );
+        // Single-line edit does not shift `tests::works` -> BodyOnly(["calc"]).
+        let single_line = v1.replace("x * 2 + 1", "x * 2 + 2");
+        assert_eq!(
+            evaluate_gate(
+                &fingerprint_source(v1).unwrap(),
+                &fingerprint_source(&single_line).unwrap(),
+            ),
+            GateDecision::BodyOnly {
+                changed_fns: vec!["calc".into()]
+            }
+        );
+
+        // Multi-line edit shifts `assert_eq!(...)` down -> fail closed so shifted
+        // `assert_eq!(caller_line(), 8)` or parent-shadowed `assert_eq!` is never skipped.
+        let multi_line = v1.replace("x * 2 + 1", "let _ = 1;\n    x * 2 + 1");
+        assert!(matches!(
+            evaluate_gate(
+                &fingerprint_source(v1).unwrap(),
+                &fingerprint_source(&multi_line).unwrap(),
+            ),
+            GateDecision::Fallback { .. }
+        ));
+
+        // Multi-line edit above a plain macro-free/call-free test still stays BodyOnly.
+        let plain_test_v1 = concat!(
+            "pub fn calc(x: i64) -> i64 {\n",
+            "    x * 2 + 1\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    #[test]\n",
+            "    fn plain() { let v = 1; let _ = v; }\n",
+            "}\n",
+        );
+        let plain_test_v2 = plain_test_v1.replace("x * 2 + 1", "let _ = 1;\n    x * 2 + 1");
+        assert_eq!(
+            evaluate_gate(
+                &fingerprint_source(plain_test_v1).unwrap(),
+                &fingerprint_source(&plain_test_v2).unwrap(),
+            ),
+            GateDecision::BodyOnly {
+                changed_fns: vec!["calc".into()]
+            }
+        );
     }
 }

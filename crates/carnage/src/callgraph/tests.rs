@@ -467,3 +467,42 @@ fn nested_block_scoped_macro_alias_shadows_builtin_vec() {
     );
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn symbol_index_detects_line_macro_shift_in_exported_const() {
+    let ws = tmp_ws("sym_line_shift", "sym_line");
+    let lib = ws.join("src/lib.rs");
+    fs::write(&lib, "pub const LINE: usize = line!() as usize;\n").unwrap();
+    let sym1 = SymbolIndex::build(&WorkspaceState::discover(&ws).unwrap());
+
+    fs::write(&lib, "// comment\npub const LINE: usize = line!() as usize;\n").unwrap();
+    let sym2 = SymbolIndex::build(&WorkspaceState::discover(&ws).unwrap());
+
+    assert_ne!(
+        sym1.exported_hashes.get("sym_line::LINE"),
+        sym2.exported_hashes.get("sym_line::LINE"),
+        "shifting line!() in exported pub const must change SymbolIndex hash"
+    );
+    let impacted = impacted_crates_for_symbol_diff(&sym1, &sym2);
+    assert!(impacted.contains("sym_line"));
+
+    // S0-A: Location::caller() in exported pub const must also change SymbolIndex hash.
+    fs::write(
+        &lib,
+        "pub const CALLER: usize = core::panic::Location::caller().line() as usize;\n",
+    )
+    .unwrap();
+    let sym3 = SymbolIndex::build(&WorkspaceState::discover(&ws).unwrap());
+    fs::write(
+        &lib,
+        "// comment\npub const CALLER: usize = core::panic::Location::caller().line() as usize;\n",
+    )
+    .unwrap();
+    let sym4 = SymbolIndex::build(&WorkspaceState::discover(&ws).unwrap());
+    assert_ne!(
+        sym3.exported_hashes.get("sym_line::CALLER"),
+        sym4.exported_hashes.get("sym_line::CALLER"),
+        "shifting Location::caller() in exported pub const must change SymbolIndex hash"
+    );
+    let _ = fs::remove_dir_all(&ws);
+}

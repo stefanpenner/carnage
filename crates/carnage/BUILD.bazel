@@ -13,12 +13,14 @@ rust_binary(
     srcs = [
         "src/bin/carnage_header.rs",
         "src/gate.rs",
+        "src/gate/span.rs",
         "src/header.rs",
     ],
     crate_root = "src/bin/carnage_header.rs",
     edition = "2024",
     deps = [
         "@carnage_crates//:blake3",
+        "@carnage_crates//:proc-macro2",
         "@carnage_crates//:quote",
         "@carnage_crates//:serde",
         "@carnage_crates//:syn",

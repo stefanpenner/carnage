@@ -21,7 +21,7 @@ use crate::check::{
 };
 use crate::cranelift_cache::CraneliftCache;
 use crate::driver_client::DriverClient;
-use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
+use crate::gate::{GateDecision, evaluate_gate, evaluate_gate_for_check, fingerprint_source};
 use crate::hot_runner::{HotRunner, find_item_fn_in_file};
 use crate::workspace::{
     WorkspaceState, merge_dep_info_into_build_inputs, merge_emitted_dep_infos_into_build_inputs,
@@ -1440,6 +1440,7 @@ impl ResidentWorker {
         &self,
         scope_crates: Option<&BTreeSet<String>>,
         client_env: Option<&BTreeMap<String, String>>,
+        for_check: bool,
     ) -> Result<ScanChanges, String> {
         let ineligible_fallback = |reason: String| ScanChanges {
             updated_fps: Vec::new(),
@@ -1518,7 +1519,12 @@ impl ResidentWorker {
             {
                 external_refs_changed = true;
             }
-            match evaluate_gate(prev_fp, &curr_fp) {
+            let decision = if for_check {
+                evaluate_gate_for_check(prev_fp, &curr_fp)
+            } else {
+                evaluate_gate(prev_fp, &curr_fp)
+            };
+            match decision {
                 GateDecision::NoChange => {
                     updated_fps.push((path.clone(), crate_name.clone(), curr_fp));
                 }
@@ -1685,7 +1691,7 @@ impl ResidentWorker {
             fallback_fps,
             symbol_cutoff_eligible,
             external_refs_changed,
-        } = self.scan_changes_for(scope_closure.as_ref(), client_env)?;
+        } = self.scan_changes_for(scope_closure.as_ref(), client_env, true)?;
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
         let is_test_only = !changed_tests.is_empty() && changed_fn_details.is_empty();
         let has_dynamic_in_scope = match &scope_closure {
@@ -2079,7 +2085,7 @@ impl ResidentWorker {
             fallback,
             external_refs_changed,
             ..
-        } = self.scan_changes_for(scope_closure.as_ref(), stream_opts.client_env)?;
+        } = self.scan_changes_for(scope_closure.as_ref(), stream_opts.client_env, false)?;
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
 
         if let Some(reason) = fallback {
@@ -6299,7 +6305,7 @@ mod tests {
             format!("{manifest}\n[lints.rust]\nunused_variables = \"deny\"\n"),
         )
         .unwrap();
-        let scan_manifest = harness.0.scan_changes_for(None, None).unwrap();
+        let scan_manifest = harness.0.scan_changes_for(None, None, false).unwrap();
         assert!(
             scan_manifest
                 .fallback
@@ -6313,7 +6319,7 @@ mod tests {
         assert_eq!(harness.check().unwrap().mode, "daemon-no-change");
 
         fs::write(ws.join("build.rs"), "fn main() {}\n").unwrap();
-        let scan_build = harness.0.scan_changes_for(None, None).unwrap();
+        let scan_build = harness.0.scan_changes_for(None, None, false).unwrap();
         assert!(
             scan_build
                 .fallback
@@ -6327,7 +6333,7 @@ mod tests {
 
         fs::create_dir_all(ws.join("tests")).unwrap();
         fs::write(ws.join("tests/new_broken.rs"), "#[test] fn t() {}\n").unwrap();
-        let scan_test = harness.0.scan_changes_for(None, None).unwrap();
+        let scan_test = harness.0.scan_changes_for(None, None, false).unwrap();
         assert!(
             scan_test
                 .fallback
@@ -6375,7 +6381,7 @@ mod tests {
         let mut custom_env = harness.0.state.build_inputs.env.clone();
         let prev = custom_env.get("RUSTFLAGS").cloned().unwrap_or_default();
         custom_env.insert("RUSTFLAGS".into(), format!("{prev} -C debug-assertions=on"));
-        let env_scan = harness.0.scan_changes_for(None, Some(&custom_env)).unwrap();
+        let env_scan = harness.0.scan_changes_for(None, Some(&custom_env), false).unwrap();
         assert!(
             env_scan
                 .fallback
@@ -6608,5 +6614,109 @@ mod tests {
 
         let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn daemon_check_catches_line_column_macro_wrapper_and_fn_body_shifts() {
+        let cases: &[(&str, &str, &str, bool)] = &[
+            (
+                "line_const",
+                "const _: [(); 1] = [(); line!() as usize];\n",
+                "// comment\nconst _: [(); 1] = [(); line!() as usize];\n",
+                false,
+            ),
+            (
+                "column_const",
+                "const _: [(); 26] = [(); column!() as usize];\n",
+                "const _: [(); 26] = [();   column!() as usize];\n",
+                false,
+            ),
+            (
+                "macro_rules_line",
+                "macro_rules! cur_line { () => { line!() as usize }; }\nconst _: [(); 2] = [(); cur_line!()];\n",
+                "macro_rules! cur_line { () => { line!() as usize }; }\n// comment\nconst _: [(); 2] = [(); cur_line!()];\n",
+                false,
+            ),
+            (
+                "fn_body_line",
+                "pub fn check_line() -> usize {\n    let _: [(); 2] = [(); line!() as usize];\n    0\n}\n",
+                "pub fn check_line() -> usize {\n    // comment\n    let _: [(); 2] = [(); line!() as usize];\n    0\n}\n",
+                true,
+            ),
+            (
+                "const_location_caller",
+                "const _: [(); 1] = [(); core::panic::Location::caller().line() as usize];\n",
+                "// comment\nconst _: [(); 1] = [(); core::panic::Location::caller().line() as usize];\n",
+                false,
+            ),
+            (
+                "fn_body_location_caller",
+                "pub fn check_caller() {\n    let _: [(); 2] = [(); core::panic::Location::caller().line() as usize];\n}\n",
+                "pub fn check_caller() {\n    // comment\n    let _: [(); 2] = [(); core::panic::Location::caller().line() as usize];\n}\n",
+                true,
+            ),
+        ];
+
+        for (label, valid, broken, expect_body_error) in cases {
+            let ws = std::env::temp_dir().join(format!(
+                "carnage_daemon_span_{label}_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&ws);
+            fs::create_dir_all(ws.join("src")).unwrap();
+            fs::write(
+                ws.join("Cargo.toml"),
+                "[package]\nname = \"span_daemon\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            let lib = ws.join("src/lib.rs");
+            fs::write(&lib, valid).unwrap();
+
+            let mut harness = TestDaemonHarness::new(&ws).unwrap();
+
+            // 1. Byte-identical green control -> daemon-no-change.
+            let warm = harness.check().unwrap();
+            assert!(warm.ok, "{label}: warm failed: {warm:?}");
+            assert_eq!(warm.mode, "daemon-no-change", "{label}: expected daemon-no-change");
+
+            // 2. Broken edit MUST fail (no false green).
+            fs::write(&lib, broken).unwrap();
+            let broke1 = harness.check().unwrap();
+            assert!(!broke1.ok, "{label}: broken edit falsely passed: {broke1:?}");
+            if *expect_body_error {
+                assert!(
+                    broke1.mode == "daemon-body-only-error"
+                        || broke1.mode == "daemon-driver-error",
+                    "{label}: expected daemon body/driver error, got {broke1:?}"
+                );
+            } else {
+                assert_eq!(
+                    broke1.mode, "fallback-full",
+                    "{label}: expected fallback-full, got {broke1:?}"
+                );
+            }
+
+            // 3. Unchanged broken repeat MUST ALSO fail (stamps/hashes never advanced on error).
+            let broke2 = harness.check().unwrap();
+            assert!(
+                !broke2.ok,
+                "{label}: unchanged broken repeat falsely passed: {broke2:?}"
+            );
+
+            // 4. Repaired source passes, and subsequent unchanged repeat hits daemon-no-change.
+            fs::write(&lib, valid).unwrap();
+            let fixed = harness.check().unwrap();
+            assert!(fixed.ok, "{label}: repaired failed: {}", fixed.stderr);
+
+            let warm2 = harness.check().unwrap();
+            assert!(warm2.ok, "{label}: post-repair warm failed: {warm2:?}");
+            assert_eq!(
+                warm2.mode, "daemon-no-change",
+                "{label}: expected post-repair daemon-no-change"
+            );
+
+            let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+            let _ = fs::remove_dir_all(&ws);
+        }
     }
 }
