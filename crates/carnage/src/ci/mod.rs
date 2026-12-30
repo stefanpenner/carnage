@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod scope;
-pub use scope::{CiScopeMode, classify_ci_diff};
+pub use scope::{CiScopeMode, classify_ci_diff, classify_ci_diff_for_plan};
 
 use std::env;
 use std::fmt::Write as _;
@@ -200,6 +200,10 @@ fn is_gha(json_out: bool) -> bool {
     !json_out && env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
 }
 
+fn disable_incremental_in_ci() -> bool {
+    env::var("GITHUB_ACTIONS").as_deref() == Ok("true") && env::var_os("CARGO_INCREMENTAL").is_none()
+}
+
 fn append_env_file(env_var: &str, content: &str) {
     if let Ok(path) = env::var(env_var)
         && !path.is_empty()
@@ -210,8 +214,16 @@ fn append_env_file(env_var: &str, content: &str) {
 }
 
 pub fn build_ci_plan(opts: &CiOptions) -> Result<CiPlan, String> {
+    build_ci_plan_inner(opts, false)
+}
+
+fn build_ci_plan_inner(opts: &CiOptions, pre_cache: bool) -> Result<CiPlan, String> {
     let root = fs::canonicalize(&opts.workspace_dir).unwrap_or_else(|_| opts.workspace_dir.clone());
-    let mode = classify_ci_diff(&root, &opts.event, opts.base_sha.as_deref(), &opts.head_sha, opts.force_full);
+    let mode = if pre_cache {
+        classify_ci_diff_for_plan(&root, &opts.event, opts.base_sha.as_deref(), &opts.head_sha, opts.force_full)
+    } else {
+        classify_ci_diff(&root, &opts.event, opts.base_sha.as_deref(), &opts.head_sha, opts.force_full)
+    };
     let packages = match &mode {
         CiScopeMode::ScopedCrates { packages, .. } => packages.clone(),
         _ => Vec::new(),
@@ -266,6 +278,13 @@ pub fn emit_ci_plan_outputs(plan: &CiPlan) {
     if !plan.resolved_rustflags.is_empty() {
         append_env_file("GITHUB_ENV", &format!("RUSTFLAGS={}\n", plan.resolved_rustflags));
     }
+    if !plan.skip && disable_incremental_in_ci() {
+        append_env_file("GITHUB_ENV", "CARGO_INCREMENTAL=0\n");
+    }
+    log_plan_scope(plan);
+}
+
+fn log_plan_scope(plan: &CiPlan) {
     match &plan.mode {
         CiScopeMode::DocsOnly { files } => {
             eprintln!("✓ Diff classification: docs-only ({} files) — skipping Rust build & tests", files.len());
@@ -336,6 +355,9 @@ fn run_stage(label: &str, root: &Path, prog: &str, args: &[String], rustflags: &
     cmd.args(args).current_dir(root);
     if !rustflags.is_empty() {
         cmd.env("RUSTFLAGS", rustflags);
+    }
+    if disable_incremental_in_ci() {
+        cmd.env("CARGO_INCREMENTAL", "0");
     }
     if json_out {
         cmd.stdout(Stdio::null());
@@ -416,6 +438,10 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     let total_t0 = Instant::now();
     let root = fs::canonicalize(&opts.workspace_dir).unwrap_or_else(|_| opts.workspace_dir.clone());
     let plan = build_ci_plan(opts)?;
+    if !opts.json_out {
+        append_env_file("GITHUB_OUTPUT", &format!("packages={}\n", plan.packages.join(" ")));
+        log_plan_scope(&plan);
+    }
     if plan.skip {
         let report = CiRunReport { plan, stages: Vec::new(), ok: true, total_ms: total_t0.elapsed().as_secs_f64() * 1000.0 };
         if !opts.json_out {
@@ -530,7 +556,7 @@ fn emit_json<T: Serialize>(val: &T) {
 
 pub fn run_cli(action: Option<&str>, opts: &CiOptions) -> ExitCode {
     match action.unwrap_or("run") {
-        "plan" => match build_ci_plan(opts) {
+        "plan" => match build_ci_plan_inner(opts, !opts.json_out) {
             Ok(plan) => {
                 if opts.json_out { emit_json(&plan); } else { emit_ci_plan_outputs(&plan); }
                 ExitCode::SUCCESS

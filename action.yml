@@ -9,7 +9,7 @@ inputs:
 outputs:
   skip:      { description: "Docs-only PR skipped Rust stages", value: "${{ steps.plan.outputs.skip }}" }
   cache-hit: { description: "Exact CoW Seed cache hit", value: "${{ steps.cache.outputs.cache-hit }}" }
-  packages:  { description: "Scoped packages (empty on full/docs-only)", value: "${{ steps.plan.outputs.packages }}" }
+  packages:  { description: "Scoped packages (empty on full/docs-only)", value: "${{ steps.verify.outputs.packages }}" }
 
 runs:
   using: composite
@@ -21,7 +21,7 @@ runs:
         GH_TOKEN: ${{ github.token }}
       run: >-
         "${{ github.action_path }}/scripts/bootstrap-carnage.sh"
-        --action-ref "${{ github.action_ref }}" --version v0.3.0
+        --action-ref "${{ github.action_ref }}" --version v0.3.1
 
     - name: Plan CI scope & cache keys
       id: plan
@@ -44,6 +44,7 @@ runs:
         restore-keys: ${{ steps.plan.outputs.restore_key }}
 
     - name: Verify workspace
+      id: verify
       if: steps.plan.outputs.skip != 'true'
       shell: bash
       env:

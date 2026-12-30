@@ -94,13 +94,21 @@ struct WorkspaceGraph {
     build_scripts: BTreeSet<PathBuf>,
 }
 
-fn load_workspace_graph(root: &Path) -> Result<WorkspaceGraph, String> {
-    let mut cmd = Command::new("cargo");
-    cmd.args(["metadata", "--format-version", "1"]).current_dir(root);
-    if root.join("Cargo.lock").is_file() {
-        cmd.arg("--locked");
-    }
-    let out = cmd.output().map_err(|e| format!("cargo metadata: {e}"))?;
+fn load_workspace_graph(root: &Path, no_deps: bool) -> Result<WorkspaceGraph, String> {
+    let has_lock = root.join("Cargo.lock").is_file();
+    let run_meta = |extra: &[&str]| {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["metadata", "--format-version", "1"]).args(extra).current_dir(root);
+        cmd.output().map_err(|e| format!("cargo metadata: {e}"))
+    };
+    let out = if no_deps {
+        run_meta(&["--no-deps"])?
+    } else if has_lock {
+        let offline = run_meta(&["--locked", "--offline"])?;
+        if offline.status.success() { offline } else { run_meta(&["--locked"])? }
+    } else {
+        run_meta(&[])?
+    };
     if !out.status.success() {
         return Err(format!("cargo metadata failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -530,6 +538,48 @@ fn read_pr_diff_entries(root: &Path, base_sha: &str, head_sha: &str) -> Result<V
     Ok(out)
 }
 
+/// Fast pre-cache classifier for `carnage ci plan` (runs BEFORE `actions/cache@v6`).
+/// Avoids full `cargo metadata` (which would hit crates.io before registry cache restore):
+/// returns `DocsOnly` via offline `--no-deps` when all changed files are unreferenced docs,
+/// or `Full` immediately on any code/non-doc change (deferring scoped crate closure to `run`).
+pub fn classify_ci_diff_for_plan(
+    root: &Path,
+    event: &str,
+    base_sha: Option<&str>,
+    head_sha: &str,
+    force_full: bool,
+) -> CiScopeMode {
+    let full = |reason: String| CiScopeMode::Full { reason };
+    let root_buf = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root = root_buf.as_path();
+
+    if force_full {
+        return full("forced full verification (--full)".into());
+    }
+    if event != "pull_request" {
+        return full(format!("event={event} always runs full workspace"));
+    }
+    let Some(base) = base_sha.filter(|s| !s.is_empty()) else {
+        return full("missing base SHA; failing closed".into());
+    };
+    let entries = match read_pr_diff_entries(root, base, head_sha) {
+        Ok(e) => e,
+        Err(reason) => return full(reason),
+    };
+    if !entries.iter().all(|(_, p)| is_doc_path(p)) {
+        return full("code diff (crate scoping deferred until after cache restore)".into());
+    }
+    let doc_paths: Vec<String> = entries.into_iter().map(|(_, p)| p).collect();
+    let graph = match load_workspace_graph(root, true) {
+        Ok(g) => g,
+        Err(reason) => return full(reason),
+    };
+    if any_crate_includes_doc_files(root, &graph, &doc_paths) {
+        return full("changed doc file referenced by include_str!/include! macro".into());
+    }
+    CiScopeMode::DocsOnly { files: doc_paths }
+}
+
 /// Fail-closed CI scope classifier backed by `git diff` + `cargo metadata`.
 pub fn classify_ci_diff(
     root: &Path,
@@ -555,36 +605,51 @@ pub fn classify_ci_diff(
         Ok(e) => e,
         Err(reason) => return full(reason),
     };
-    let graph = match load_workspace_graph(root) {
+
+    let doc_paths: Vec<String> = entries.iter().filter(|(_, p)| is_doc_path(p)).map(|(_, p)| p.clone()).collect();
+    let all_docs = doc_paths.len() == entries.len();
+
+    // Fast fail-closed before calling full `cargo metadata` when any non-doc entry is already a full-run hazard.
+    if !all_docs {
+        for (status, rel) in &entries {
+            if is_doc_path(rel) {
+                continue;
+            }
+            if status != "M" {
+                return full(format!("file addition/deletion ({status} {rel}) requires full workspace"));
+            }
+            if !rel.ends_with(".rs") {
+                return full(format!("non-Rust build input ({rel}) requires full workspace"));
+            }
+            if fs::symlink_metadata(root.join(rel)).is_ok_and(|m| m.file_type().is_symlink()) {
+                return full(format!("symlink source file ({rel}) requires full workspace"));
+            }
+            if rel.ends_with("/build.rs") || rel == "build.rs" {
+                return full(format!("build script ({rel}) requires full workspace"));
+            }
+        }
+    }
+
+    let graph = match load_workspace_graph(root, all_docs) {
         Ok(g) => g,
         Err(reason) => return full(reason),
     };
 
-    let doc_paths: Vec<String> = entries.iter().filter(|(_, p)| is_doc_path(p)).map(|(_, p)| p.clone()).collect();
     if !doc_paths.is_empty() && any_crate_includes_doc_files(root, &graph, &doc_paths) {
         return full("changed doc file referenced by include_str!/include! macro".into());
     }
-    if doc_paths.len() == entries.len() {
+    if all_docs {
         return CiScopeMode::DocsOnly { files: doc_paths };
     }
 
     let (mut edited_crates, mut changed_files, mut changed_rs) = (BTreeSet::new(), Vec::new(), BTreeSet::new());
-    for (status, rel) in &entries {
+    for (_, rel) in &entries {
         if is_doc_path(rel) {
             continue;
         }
-        if status != "M" {
-            return full(format!("file addition/deletion ({status} {rel}) requires full workspace"));
-        }
-        if !rel.ends_with(".rs") {
-            return full(format!("non-Rust build input ({rel}) requires full workspace"));
-        }
         let abs = root.join(rel);
-        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
-            return full(format!("symlink source file ({rel}) requires full workspace"));
-        }
         let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
-        if graph.build_scripts.contains(&canon) || rel.ends_with("/build.rs") || rel == "build.rs" {
+        if graph.build_scripts.contains(&canon) {
             return full(format!("build script ({rel}) requires full workspace"));
         }
         let Some(owner) = graph.owner_for_file(&abs) else {
