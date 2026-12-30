@@ -7,7 +7,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::build_inputs::{EmittedDepInfo, diff_build_inputs, parse_dep_info};
-use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
+use crate::gate::{GateDecision, evaluate_gate_for_check, fingerprint_source};
 use crate::workspace::{
     CapturedRustc, CrateInfo, WorkspaceState, ensure_cache_dir,
     merge_emitted_dep_infos_into_build_inputs, read_file_stamp,
@@ -454,7 +454,7 @@ pub fn run_check_scoped_with_color(
             let msg = push_reason_with_path("external refs changed in ", path);
             return cold_full_check(&root, package, &msg, total_t0, color);
         }
-        match evaluate_gate(prev_fp, &curr_fp) {
+        match evaluate_gate_for_check(prev_fp, &curr_fp) {
             GateDecision::NoChange => {
                 updated_fps.push((path.clone(), curr_fp, new_stamp));
             }

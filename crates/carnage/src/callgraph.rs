@@ -1100,8 +1100,11 @@ pub struct SymbolIndex {
     pub opaque_hashes: BTreeMap<String, String>,
 }
 
-fn hash_signature(tokens: proc_macro2::TokenStream) -> String {
-    blake3::hash(tokens.to_string().as_bytes()).to_hex().to_string()
+fn hash_item_symbol(item: &Item) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(item.to_token_stream().to_string().as_bytes());
+    crate::gate::span::hash_span_sensitive_item(item, &mut hasher);
+    hasher.finalize().to_hex().to_string()
 }
 
 fn is_pub(vis: &Visibility) -> bool {
@@ -1126,44 +1129,51 @@ fn collect_exported_symbols(
     for item in items {
         match item {
             Item::Fn(f) if is_pub(&f.vis) => {
-                let mut tokens = proc_macro2::TokenStream::new();
-                for attr in &f.attrs {
-                    attr.to_tokens(&mut tokens);
-                }
-                f.vis.to_tokens(&mut tokens);
-                f.sig.to_tokens(&mut tokens);
-                if crate::gate::check_fn_isolation_eligibility(f).is_err() {
-                    f.block.to_tokens(&mut tokens);
-                }
                 let key = qualify_symbol(crate_name, mod_prefix, &f.sig.ident.to_string());
-                out.insert(key, hash_signature(tokens));
+                if crate::gate::check_fn_isolation_eligibility(f).is_err() {
+                    out.insert(key, hash_item_symbol(item));
+                } else {
+                    let mut tokens = proc_macro2::TokenStream::new();
+                    for attr in &f.attrs {
+                        attr.to_tokens(&mut tokens);
+                    }
+                    f.vis.to_tokens(&mut tokens);
+                    f.sig.to_tokens(&mut tokens);
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(tokens.to_string().as_bytes());
+                    for attr in &f.attrs {
+                        crate::gate::span::hash_span_sensitive_attr(attr, &mut hasher);
+                    }
+                    crate::gate::span::hash_span_sensitive_sig(&f.sig, &mut hasher);
+                    out.insert(key, hasher.finalize().to_hex().to_string());
+                }
             }
             Item::Fn(f) if crate::gate::check_fn_isolation_eligibility(f).is_ok() => {
                 // Concrete private function bodies never affect downstream crates.
             }
             Item::Struct(s) if is_pub(&s.vis) => {
                 let key = qualify_symbol(crate_name, mod_prefix, &s.ident.to_string());
-                out.insert(key, hash_signature(s.to_token_stream()));
+                out.insert(key, hash_item_symbol(item));
             }
             Item::Enum(e) if is_pub(&e.vis) => {
                 let key = qualify_symbol(crate_name, mod_prefix, &e.ident.to_string());
-                out.insert(key, hash_signature(e.to_token_stream()));
+                out.insert(key, hash_item_symbol(item));
             }
             Item::Trait(t) if is_pub(&t.vis) => {
                 let key = qualify_symbol(crate_name, mod_prefix, &t.ident.to_string());
-                out.insert(key, hash_signature(t.to_token_stream()));
+                out.insert(key, hash_item_symbol(item));
             }
             Item::Type(t) if is_pub(&t.vis) => {
                 let key = qualify_symbol(crate_name, mod_prefix, &t.ident.to_string());
-                out.insert(key, hash_signature(t.to_token_stream()));
+                out.insert(key, hash_item_symbol(item));
             }
             Item::Const(c) if is_pub(&c.vis) => {
                 let key = qualify_symbol(crate_name, mod_prefix, &c.ident.to_string());
-                out.insert(key, hash_signature(c.to_token_stream()));
+                out.insert(key, hash_item_symbol(item));
             }
             Item::Static(s) if is_pub(&s.vis) => {
                 let key = qualify_symbol(crate_name, mod_prefix, &s.ident.to_string());
-                out.insert(key, hash_signature(s.to_token_stream()));
+                out.insert(key, hash_item_symbol(item));
             }
             Item::Mod(ItemMod {
                 vis,
@@ -1175,6 +1185,7 @@ fn collect_exported_symbols(
                 for attr in attrs {
                     opaque.update(b"PUB_MOD_ATTR:");
                     opaque.update(attr.to_token_stream().to_string().as_bytes());
+                    crate::gate::span::hash_span_sensitive_attr(attr, opaque);
                 }
                 let next = if mod_prefix.is_empty() {
                     ident.to_string()
@@ -1188,6 +1199,7 @@ fn collect_exported_symbols(
                 opaque.update(mod_prefix.as_bytes());
                 opaque.update(b":");
                 opaque.update(other.to_token_stream().to_string().as_bytes());
+                crate::gate::span::hash_span_sensitive_item(other, opaque);
                 opaque.update(b"\n");
             }
         }
@@ -1354,6 +1366,7 @@ impl SymbolIndex {
                 for attr in &file.attrs {
                     opaque.update(b"CRATE_ATTR:");
                     opaque.update(attr.to_token_stream().to_string().as_bytes());
+                    crate::gate::span::hash_span_sensitive_attr(attr, opaque);
                     opaque.update(b"\n");
                 }
                 let mod_prefix = file_mod_prefix(state.crates.get(crate_name), path);
