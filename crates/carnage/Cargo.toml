@@ -1,6 +1,6 @@
 [package]
 name = "carnage"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/stefanpenner/carnage"
@@ -13,10 +13,17 @@ path = "src/lib.rs"
 [[bin]]
 name = "carnage"
 path = "src/main.rs"
+test = false
 
 [[bin]]
 name = "cargo-carnage"
 path = "src/bin/cargo-carnage.rs"
+test = false
+
+[[bin]]
+name = "stress"
+path = "src/bin/stress.rs"
+test = false
 
 [dependencies]
 blake3 = { version = "1", features = ["pure"] }

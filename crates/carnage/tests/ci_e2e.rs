@@ -280,6 +280,22 @@ fn cli_plan_restore_json_missing_lockfile_and_flag_merge() {
     let expected_tag = format!("--version v{}", env!("CARGO_PKG_VERSION"));
     assert!(action_yml.contains(&expected_tag), "action.yml must contain `{expected_tag}` for lockstep releases");
 
+    // Pre-cache `carnage ci plan` on code diff emits CARGO_INCREMENTAL=0 on GitHub Actions
+    // without calling full crates.io network metadata.
+    let gh_env = dir.join("gh_env.txt");
+    let code_out = Command::new(carnage_bin())
+        .args(["ci", "plan", "-w", dir.to_str().unwrap(), "--event", "push"])
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_ENV", &gh_env)
+        .env_remove("GITHUB_OUTPUT")
+        .env_remove("CARGO_INCREMENTAL")
+        .env_remove("CARNAGE_CI_FORCE_FULL")
+        .env_remove("CARNAGE_CI_RUSTFLAGS")
+        .output()
+        .unwrap();
+    assert!(code_out.status.success(), "{}", String::from_utf8_lossy(&code_out.stderr));
+    assert!(fs::read_to_string(&gh_env).unwrap().contains("CARGO_INCREMENTAL=0\n"));
+
     // Missing Cargo.lock returns clean JSON on stdout from `carnage ci run --json` (no log contamination).
     fs::remove_file(dir.join("Cargo.lock")).unwrap();
     let res = Command::new(carnage_bin())
