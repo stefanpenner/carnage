@@ -460,7 +460,23 @@ pub fn install_driver() -> Result<PathBuf, String> {
         return Err(format!("`cargo +nightly install` failed ({status})"));
     }
 
+    // If an earlier PATH directory (e.g. ~/.local/bin) holds an older carnage-driver that
+    // shadows cargo's installed binary (~/.cargo/bin), atomically update the shadowing copy too.
+    let cargo_installed = env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+        .map(|base| base.join("bin").join(driver_exe_name()));
     let driver_bin = locate_driver_binary().unwrap_or_else(|| PathBuf::from(driver_exe_name()));
+    if let Some(ref fresh) = cargo_installed
+        && fresh.is_file()
+        && fs::canonicalize(fresh).ok() != fs::canonicalize(&driver_bin).ok()
+        && driver_bin.is_file()
+    {
+        let tmp = driver_bin.with_extension(format!("new.{}", std::process::id()));
+        if fs::copy(fresh, &tmp).is_ok() && fs::rename(&tmp, &driver_bin).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
     let verify = Command::new(&driver_bin)
         .arg("--version")
         .output()
