@@ -86,7 +86,8 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
                     env: captured_env,
                     cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                 };
-                let cap_path = PathBuf::from(&capture_dir).join(format!("{crate_name}.json"));
+                let cap_stem = capture_file_stem(&crate_name, rustc_args);
+                let cap_path = PathBuf::from(&capture_dir).join(format!("{cap_stem}.json"));
                 let _ = fs::create_dir_all(&capture_dir);
                 if let Ok(bytes) = serde_json::to_vec(&cap) {
                     let _ = fs::write(cap_path, bytes);
@@ -117,6 +118,48 @@ fn is_captured_rustc_env_key(k: &str) -> bool {
         || k == "PROFILE"
         || k == "TARGET"
         || k == "HOST"
+}
+
+fn is_library_crate_type(args: &[String]) -> bool {
+    let mut saw_crate_type = false;
+    let mut is_lib = false;
+    let mut i = 0;
+    while i < args.len() {
+        let val = if args[i] == "--crate-type" {
+            i += 1;
+            args.get(i).map(String::as_str)
+        } else {
+            args[i].strip_prefix("--crate-type=")
+        };
+        if let Some(ct_list) = val {
+            saw_crate_type = true;
+            for ct in ct_list.split(',') {
+                if matches!(
+                    ct.trim(),
+                    "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+                ) {
+                    is_lib = true;
+                }
+            }
+        }
+        i += 1;
+    }
+    saw_crate_type && is_lib
+}
+
+/// Key captured rustc invocations so a binary target (`src/main.rs`) sharing the same
+/// `--crate-name` as `src/lib.rs` never overwrites the library capture.
+fn capture_file_stem(crate_name: &str, rustc_args: &[String]) -> String {
+    if is_library_crate_type(rustc_args) {
+        return crate_name.to_string();
+    }
+    let src_arg = rustc_args
+        .iter()
+        .find(|a| !a.starts_with('-') && a.ends_with(".rs"))
+        .map(String::as_str)
+        .unwrap_or("bin");
+    let hash = blake3::hash(src_arg.as_bytes()).to_hex();
+    format!("{crate_name}__bin_{}", &hash.as_str()[..8])
 }
 
 fn extract_flag_value(args: &[String], flag: &str) -> Option<String> {
@@ -172,16 +215,19 @@ pub fn apply_cached_macos_sdkroot(cmd: &mut Command) {
     }
 }
 
-/// Detect whether Cargo should be invoked with `--locked` / `--offline`.
+/// Detect whether Cargo should be invoked with `--offline` (or `--locked` when explicitly configured).
+/// Never forces `--locked` merely because `Cargo.lock` exists, so editing `Cargo.toml` works
+/// identically to plain `cargo check` / `cargo test`.
 pub fn cargo_lock_offline_flags(root: &Path) -> Vec<&'static str> {
     let mut flags = Vec::new();
-    if root.join("Cargo.lock").exists() {
-        flags.push("--locked");
-    }
-    if let Ok(cfg) = fs::read_to_string(root.join(".cargo").join("config.toml"))
-        && (cfg.contains("offline = true") || cfg.contains("vendored-sources")) {
+    if let Ok(cfg) = fs::read_to_string(root.join(".cargo").join("config.toml")) {
+        if cfg.contains("offline = true") || cfg.contains("vendored-sources") {
             flags.push("--offline");
         }
+        if cfg.contains("locked = true") {
+            flags.push("--locked");
+        }
+    }
     flags
 }
 
@@ -630,7 +676,7 @@ fn run_single_captured_rustc(
     ))
 }
 
-fn run_direct_rustc_check_with_color_for_files(
+pub fn run_direct_rustc_check_with_color_for_files(
     state: &WorkspaceState,
     cinfo: &CrateInfo,
     edited_files: &[PathBuf],
@@ -819,5 +865,60 @@ mod tests {
                 "cached SDKROOT should point to an existing directory: {path}"
             );
         }
+    }
+
+    #[test]
+    fn capture_file_stem_separates_lib_and_bin_sharing_crate_name() {
+        let lib_args = vec![
+            "--crate-name".to_string(),
+            "app".to_string(),
+            "--crate-type".to_string(),
+            "lib".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        let main_args = vec![
+            "--crate-name".to_string(),
+            "app".to_string(),
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "src/main.rs".to_string(),
+        ];
+        let other_bin_args = vec![
+            "--crate-name".to_string(),
+            "app".to_string(),
+            "src/bin/other.rs".to_string(),
+        ];
+        let lib_stem = capture_file_stem("app", &lib_args);
+        let main_stem = capture_file_stem("app", &main_args);
+        let other_stem = capture_file_stem("app", &other_bin_args);
+        assert_eq!(lib_stem, "app");
+        assert_ne!(lib_stem, main_stem);
+        assert_ne!(main_stem, other_stem);
+        assert!(main_stem.starts_with("app__bin_"));
+    }
+
+    #[test]
+    fn cargo_lock_offline_flags_does_not_force_locked_on_stale_lockfile() {
+        let dir = std::env::temp_dir().join(format!(
+            "carnage_lock_flags_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Cargo.lock"), "version = 4\n").unwrap();
+        assert!(
+            !cargo_lock_offline_flags(&dir).contains(&"--locked"),
+            "existing Cargo.lock alone must not force --locked"
+        );
+        fs::create_dir_all(dir.join(".cargo")).unwrap();
+        fs::write(
+            dir.join(".cargo/config.toml"),
+            "[net]\noffline = true\nlocked = true\n",
+        )
+        .unwrap();
+        let flags = cargo_lock_offline_flags(&dir);
+        assert!(flags.contains(&"--offline"));
+        assert!(flags.contains(&"--locked"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

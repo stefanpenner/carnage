@@ -727,7 +727,12 @@ impl Callbacks for BodyOnlyCallbacks {
         }
 
         #[cfg(carnage_rustc_1_103)]
-        if !self.query_graph {
+        if !self.query_graph
+            && !tcx
+                .crate_types()
+                .iter()
+                .any(|ct| format!("{ct:?}") == "ProcMacro")
+        {
             USE_SHALLOW_HIR_CRATE_ITEMS.store(true, Ordering::SeqCst);
         }
 
@@ -2092,6 +2097,91 @@ pub fn compute() -> usize {
         assert!(
             !resp.ok && resp.targeted && resp.checked_defs >= 2,
             "nested const with E0499 inside edited fn MUST fail loudly: {resp:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_edition_2024_and_deny_warnings_pass_with_stubbed_sibling() {
+        let _guard = DRIVER_TEST_LOCK.lock().unwrap();
+        let dir = env::temp_dir().join(format!(
+            "carnage_driver_valid_ed2024_deny_warnings_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let lib_rs = dir.join("lib.rs");
+        let sibling_rs = dir.join("sibling.rs");
+        let edited_rs = dir.join("edited.rs");
+
+        fs::write(
+            &lib_rs,
+            "#![deny(warnings)]\npub mod sibling;\npub mod edited;\n",
+        )
+        .unwrap();
+        fs::write(
+            &sibling_rs,
+            r#"
+pub fn sibling_work(x: i64, y: i64) -> i64 {
+    let sum = x.wrapping_add(y);
+    sum.wrapping_mul(2)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn exported_sym(v: i64) -> i64 {
+    v.wrapping_add(1)
+}
+
+pub fn use_precise<'a>(s: &'a str) -> impl core::fmt::Display + use<'a> {
+    s
+}
+
+pub fn cstr_and_raw(x: &i64) -> (*const i64, &'static core::ffi::CStr) {
+    (&raw const *x, c"hello")
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &edited_rs,
+            r#"
+pub fn check_ed24(a: Option<i64>, b: Option<i64>) -> i64 {
+    if let Some(x) = a && let Some(y) = b {
+        let (ptr, _c) = crate::sibling::cstr_and_raw(&x);
+        let _ = ptr;
+        let _disp = crate::sibling::use_precise("ok");
+        crate::sibling::sibling_work(x, y)
+    } else {
+        0
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let cache = StubCache::default();
+        let mut args = base_args(&dir, &lib_rs);
+        for arg in &mut args {
+            if arg == "--edition=2021" {
+                *arg = "--edition=2024".to_string();
+            }
+        }
+        let req = DriverRequest {
+            args,
+            env: BTreeMap::new(),
+            cwd: dir.clone(),
+            target_fns: vec!["edited::check_ed24".to_string()],
+            edited_files: vec![edited_rs.clone()],
+            stub_siblings: true,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp = run_one(req, &cache);
+        assert!(
+            resp.ok && resp.targeted && resp.stubbed,
+            "valid Edition 2024 + #![deny(warnings)] crate must pass stubbed targeted check: {resp:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

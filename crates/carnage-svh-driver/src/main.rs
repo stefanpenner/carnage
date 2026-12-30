@@ -59,10 +59,7 @@ fn has_cranelift_backend(sysroot: &Path) -> bool {
     false
 }
 
-fn source_uses_asm_or_arch(input: &rustc_session::config::Input) -> bool {
-    let rustc_session::config::Input::File(path) = input else {
-        return false;
-    };
+fn file_uses_asm_or_arch(path: &Path) -> bool {
     let Ok(src) = fs::read_to_string(path) else {
         return false;
     };
@@ -70,6 +67,44 @@ fn source_uses_asm_or_arch(input: &rustc_session::config::Input) -> bool {
         || src.contains("global_asm!")
         || src.contains("core::arch::")
         || src.contains("std::arch::")
+        || src.contains("target_feature")
+}
+
+fn dir_uses_asm_or_arch(dir: &Path, remaining: &mut usize) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if *remaining == 0 {
+            return false;
+        }
+        let p = entry.path();
+        if p.is_dir() {
+            if dir_uses_asm_or_arch(&p, remaining) {
+                return true;
+            }
+        } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+            *remaining -= 1;
+            if file_uses_asm_or_arch(&p) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn source_uses_asm_or_arch(input: &rustc_session::config::Input) -> bool {
+    let rustc_session::config::Input::File(path) = input else {
+        return false;
+    };
+    if file_uses_asm_or_arch(path) {
+        return true;
+    }
+    if let Some(parent) = path.parent() {
+        let mut budget = 256usize;
+        return dir_uses_asm_or_arch(parent, &mut budget);
+    }
+    false
 }
 
 fn find_sysroot_from_args() -> Option<std::path::PathBuf> {
@@ -83,6 +118,59 @@ fn find_sysroot_from_args() -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+fn is_embed_bitcode_cg_value(val: &str) -> bool {
+    let key = val.split('=').next().unwrap_or(val);
+    key == "embed-bitcode" || key == "embed_bitcode"
+}
+
+fn expand_rustc_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    for arg in args {
+        if let Some(path) = arg.strip_prefix('@') {
+            if !path.is_empty() {
+                if let Ok(contents) = fs::read_to_string(path) {
+                    for line in contents.lines() {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            out.push(trimmed.to_string());
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+fn args_explicitly_set_embed_bitcode(args: &[String]) -> bool {
+    let expanded = expand_rustc_args(args);
+    let mut i = 0;
+    while i < expanded.len() {
+        let a = &expanded[i];
+        if a == "-C" || a == "--codegen" {
+            if let Some(next) = expanded.get(i + 1) {
+                if is_embed_bitcode_cg_value(next) {
+                    return true;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a
+            .strip_prefix("-C")
+            .or_else(|| a.strip_prefix("--codegen="))
+        {
+            if is_embed_bitcode_cg_value(rest) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 struct SvhCallbacks;
@@ -101,6 +189,21 @@ impl Callbacks for SvhCallbacks {
                         providers.queries.crate_hash = custom_crate_hash;
                     });
                 }
+            }
+        }
+
+        // Skip LLVM bitcode embedding on non-LTO opt-level=0 dev builds (~41% smaller .rlibs,
+        // faster dev compiles) unless the caller explicitly passed `-C embed-bitcode`.
+        // Release and LTO builds are untouched.
+        if config.opts.optimize == rustc_session::config::OptLevel::No
+            && matches!(
+                config.opts.cg.lto,
+                rustc_session::config::LtoCli::No | rustc_session::config::LtoCli::Unspecified
+            )
+        {
+            let args: Vec<String> = env::args().collect();
+            if !args_explicitly_set_embed_bitcode(&args) {
+                config.opts.cg.embed_bitcode = false;
             }
         }
 

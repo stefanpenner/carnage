@@ -17,7 +17,7 @@ use crate::callgraph::{
 };
 use crate::check::{
     CheckReport, run_cargo_check_with_capture, run_cargo_check_with_capture_opts,
-    run_direct_rustc_check_with_color,
+    run_direct_rustc_check_with_color, run_direct_rustc_check_with_color_for_files,
 };
 use crate::cranelift_cache::CraneliftCache;
 use crate::driver_client::DriverClient;
@@ -3665,24 +3665,33 @@ impl ResidentWorker {
         used_driver: &mut bool,
         color: bool,
     ) -> Result<(bool, String), String> {
-        if let (Some(drv), Some(cap)) = (
-            self.driver.as_mut(),
-            self.state.captured_rustc_for(cinfo),
+        let caps = self
+            .state
+            .captured_rustc_for_edited_files(cinfo, edited_files);
+        if let Some(drv) = self.driver.as_mut()
+            && caps.len() == 1
+            && !target_fns.is_empty()
+            && drv.is_compatible(caps[0])
+            && let Ok((resp, stderr)) =
+                drv.check_targeted(caps[0], &cinfo.lib_name, scratch_dir, target_fns, edited_files)
+            && resp.targeted
+        {
+            *used_driver = true;
+            let err_msg = if !resp.ok && stderr.is_empty() {
+                resp.error
+                    .unwrap_or_else(|| "carnage-driver reported error".into())
+            } else {
+                stderr
+            };
+            return Ok((resp.ok, err_msg));
+        }
+        run_direct_rustc_check_with_color_for_files(
+            &self.state,
+            cinfo,
+            edited_files,
+            scratch_dir,
+            color,
         )
-            && !target_fns.is_empty() && drv.is_compatible(cap)
-                && let Ok((resp, stderr)) =
-                    drv.check_targeted(cap, &cinfo.lib_name, scratch_dir, target_fns, edited_files)
-                    && resp.targeted {
-                        *used_driver = true;
-                        let err_msg = if !resp.ok && stderr.is_empty() {
-                            resp.error
-                                .unwrap_or_else(|| "carnage-driver reported error".into())
-                        } else {
-                            stderr
-                        };
-                        return Ok((resp.ok, err_msg));
-                    }
-        run_direct_rustc_check_with_color(&self.state, cinfo, scratch_dir, color)
     }
 
     fn status(&self) -> DaemonStatus {

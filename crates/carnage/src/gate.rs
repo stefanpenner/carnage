@@ -77,6 +77,7 @@ fn has_tait(items: &[Item]) -> bool {
             finder.visit_type(&t.ty);
             finder.found
         }
+        Item::Mod(m) => m.content.as_ref().is_some_and(|(_, sub)| has_tait(sub)),
         _ => false,
     })
 }

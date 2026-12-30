@@ -844,3 +844,87 @@ fn build_rs_without_rerun_directives_fails_closed_and_isolates_clean_sibling() {
         .output();
     let _ = daemon.wait();
 }
+
+#[test]
+fn mixed_lib_and_bin_same_crate_name_and_cargo_toml_edit_with_lockfile() {
+    let ws = TempWs::new("carnage_mixed_lib_bin");
+    fs::create_dir_all(ws.root.join("src")).unwrap();
+    fs::write(
+        ws.root.join("Cargo.toml"),
+        "[package]\nname = \"mixed_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.root.join("src/lib.rs"),
+        "pub fn compute(x: i64) -> i64 {\n    x.wrapping_add(1)\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.root.join("src/main.rs"),
+        "fn main() {\n    let _ = mixed_app::compute(1);\n}\n",
+    )
+    .unwrap();
+
+    // Generate Cargo.lock before starting daemon.
+    let init = Command::new("cargo")
+        .arg("check")
+        .current_dir(&ws.root)
+        .output()
+        .expect("initial cargo check");
+    assert!(init.status.success());
+    assert!(ws.root.join("Cargo.lock").is_file());
+
+    let mut daemon = start_daemon(&ws.root);
+
+    // 1. Body-only valid edit in src/lib.rs must pass on fast path (not overwritten by main.rs!).
+    fs::write(
+        ws.root.join("src/lib.rs"),
+        "pub fn compute(x: i64) -> i64 {\n    x.wrapping_add(2)\n}\n",
+    )
+    .unwrap();
+    let (ok, rep) = run_check_json(&ws.root);
+    assert!(
+        ok && rep.ok
+            && (rep.mode == "daemon-body-only" || rep.mode == "daemon-driver-targeted"),
+        "valid lib.rs body edit in mixed lib+bin crate must pass fast path: {rep:?}"
+    );
+
+    // 2. Type error in src/lib.rs MUST be caught (proving lib.rs, not main.rs, was checked).
+    fs::write(
+        ws.root.join("src/lib.rs"),
+        "pub fn compute(x: i64) -> i64 {\n    let _: i64 = \"bad\";\n    x\n}\n",
+    )
+    .unwrap();
+    let (ok_bad, rep_bad) = run_check_json(&ws.root);
+    assert!(
+        !ok_bad && !rep_bad.ok,
+        "type error in lib.rs of mixed lib+bin crate must be rejected: {rep_bad:?}"
+    );
+
+    // Restore valid lib.rs.
+    fs::write(
+        ws.root.join("src/lib.rs"),
+        "pub fn compute(x: i64) -> i64 {\n    x.wrapping_add(2)\n}\n",
+    )
+    .unwrap();
+    let (ok_fix, _) = run_check_json(&ws.root);
+    assert!(ok_fix);
+
+    // 3. Version bump in Cargo.toml with existing Cargo.lock must NOT fail with `--locked`!
+    fs::write(
+        ws.root.join("Cargo.toml"),
+        "[package]\nname = \"mixed_app\"\nversion = \"0.2.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    let (ok_bump, rep_bump) = run_check_json(&ws.root);
+    assert!(
+        ok_bump && rep_bump.ok && rep_bump.mode == "fallback-full",
+        "Cargo.toml version bump with existing Cargo.lock must succeed without --locked failure: {rep_bump:?}"
+    );
+
+    let _ = Command::new(carnage_bin())
+        .args(["stop", "-w"])
+        .arg(&ws.root)
+        .output();
+    let _ = daemon.wait();
+}

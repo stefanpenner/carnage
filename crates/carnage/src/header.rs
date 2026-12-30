@@ -33,10 +33,14 @@ pub fn strip_concrete_bodies(src: &str) -> Option<String> {
     // so we can safely drop unreferenced private `fn` helpers and unreferenced private
     // inline `mod` blocks (multiplying RBE early-cutoff hit rate on commits that add or
     // refactor private helpers/modules without touching `pub` APIs).
+    // Never drop private `use` items when any unstripped body/macro remains, because a
+    // private `use some::Trait;` can be required for method resolution without mentioning
+    // the trait identifier in the body.
+    let allow_drop_private_use = !items_have_unstripped_body(&file.items);
     let mut kept: Vec<bool> = file
         .items
         .iter()
-        .map(|item| droppable_item_ident(item).is_none())
+        .map(|item| droppable_item_ident(item, allow_drop_private_use).is_none())
         .collect();
     loop {
         let kept_tokens: String = file
@@ -50,7 +54,7 @@ pub fn strip_concrete_bodies(src: &str) -> Option<String> {
         let mut changed = false;
         for (item, is_kept) in file.items.iter().zip(kept.iter_mut()) {
             if !*is_kept
-                && let Some(name) = droppable_item_ident(item)
+                && let Some(name) = droppable_item_ident(item, allow_drop_private_use)
                 && kept_tokens.contains(&name)
             {
                 *is_kept = true;
@@ -65,6 +69,38 @@ pub fn strip_concrete_bodies(src: &str) -> Option<String> {
     file.items.retain(|_| keep_iter.next().unwrap_or(true));
 
     Some(file.to_token_stream().to_string())
+}
+
+fn is_stub_loop_block(block: &syn::Block) -> bool {
+    block.stmts.len() == 1
+        && matches!(
+            &block.stmts[0],
+            syn::Stmt::Expr(syn::Expr::Loop(el), None)
+                if el.attrs.is_empty() && el.label.is_none() && el.body.stmts.is_empty()
+        )
+}
+
+fn items_have_unstripped_body(items: &[Item]) -> bool {
+    items.iter().any(|item| match item {
+        Item::Fn(f) => !is_stub_loop_block(&f.block),
+        Item::Impl(ii) => ii.items.iter().any(|sub| match sub {
+            ImplItem::Fn(m) => !is_stub_loop_block(&m.block),
+            ImplItem::Const(_) | ImplItem::Macro(_) => true,
+            _ => false,
+        }),
+        Item::Trait(t) => t.items.iter().any(|sub| match sub {
+            syn::TraitItem::Fn(m) => m.default.is_some(),
+            syn::TraitItem::Const(c) => c.default.is_some(),
+            syn::TraitItem::Macro(_) => true,
+            _ => false,
+        }),
+        Item::Mod(m) => m
+            .content
+            .as_ref()
+            .is_some_and(|(_, sub)| items_have_unstripped_body(sub)),
+        Item::Const(_) | Item::Static(_) | Item::Macro(_) => true,
+        _ => false,
+    })
 }
 
 fn droppable_private_use_ident(item: &Item) -> Option<String> {
@@ -91,7 +127,7 @@ fn droppable_private_use_ident(item: &Item) -> Option<String> {
     leaf_ident(&u.tree)
 }
 
-fn droppable_item_ident(item: &Item) -> Option<String> {
+fn droppable_item_ident(item: &Item, allow_drop_private_use: bool) -> Option<String> {
     if let Item::Fn(f) = item
         && is_droppable_private_fn(item)
     {
@@ -108,7 +144,9 @@ fn droppable_item_ident(item: &Item) -> Option<String> {
     {
         return Some(c.ident.to_string());
     }
-    if let Some(use_ident) = droppable_private_use_ident(item) {
+    if allow_drop_private_use
+        && let Some(use_ident) = droppable_private_use_ident(item)
+    {
         return Some(use_ident);
     }
     None
@@ -145,14 +183,14 @@ impl<'ast> Visit<'ast> for TaitFinder {
 }
 
 fn has_tait(items: &[Item]) -> bool {
-    items.iter().any(|item| {
-        if let Item::Type(t) = item {
+    items.iter().any(|item| match item {
+        Item::Type(t) => {
             let mut f = TaitFinder { found: false };
             f.visit_type(&t.ty);
             f.found
-        } else {
-            false
         }
+        Item::Mod(m) => m.content.as_ref().is_some_and(|(_, sub)| has_tait(sub)),
+        _ => false,
     })
 }
 
@@ -1970,5 +2008,23 @@ pub fn api() -> S { S }
         assert_eq!(s1, s2, "body-only private const must not change stripped header");
         assert!(s1.contains("BUF_LEN"), "signature-referenced const must be kept");
         assert!(s1.contains("pub const API_VER"), "pub const must be kept");
+    }
+
+    #[test]
+    fn private_trait_use_is_kept_when_unstripped_generic_body_remains() {
+        let src = r#"
+            use std::fmt::Write;
+
+            pub fn render_generic<T: core::fmt::Display>(val: T) -> String {
+                let mut out = String::new();
+                let _ = write!(out, "{val}");
+                out
+            }
+        "#;
+        let stripped = strip_concrete_bodies(src).unwrap();
+        assert!(
+            stripped.contains("use std :: fmt :: Write ;"),
+            "trait use required by unstripped generic body must be kept:\n{stripped}"
+        );
     }
 }
