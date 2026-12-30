@@ -170,6 +170,107 @@ pub fn parse_lock_packages(lock_toml: &str) -> LockPackageSets {
     LockPackageSets { immutable, mutable }
 }
 
+/// Deterministic bytes representing ONLY immutable external `(name, version, source)` tuples
+/// from `Cargo.lock`. Workspace version bumps or internal crate additions leave this unchanged.
+pub fn immutable_lock_fingerprint(lock_toml: &str) -> Vec<u8> {
+    let mut imm_entries: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut mutable_norm: BTreeSet<String> = BTreeSet::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_ver: Option<String> = None;
+    let mut cur_source: Option<String> = None;
+
+    let flush = |name: Option<String>,
+                 ver: Option<String>,
+                 source: Option<String>,
+                 imm: &mut BTreeSet<(String, String, String)>,
+                 muts: &mut BTreeSet<String>| {
+        let Some(n) = name else { return };
+        let is_imm = source
+            .as_deref()
+            .is_some_and(|s| s.starts_with("registry+") || s.starts_with("git+"));
+        if is_imm {
+            imm.insert((n, ver.unwrap_or_default(), source.unwrap_or_default()));
+        } else {
+            muts.insert(n.replace('-', "_").to_ascii_lowercase());
+        }
+    };
+
+    for raw in lock_toml.lines() {
+        let line = raw.trim();
+        if line == "[[package]]" || line.starts_with('[') {
+            flush(
+                cur_name.take(),
+                cur_ver.take(),
+                cur_source.take(),
+                &mut imm_entries,
+                &mut mutable_norm,
+            );
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name")
+            && let Some(val) = rest.trim_start().strip_prefix('=')
+            && let Some(s) = val.trim().strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+        {
+            cur_name = Some(s.to_string());
+        } else if let Some(rest) = line.strip_prefix("version")
+            && let Some(val) = rest.trim_start().strip_prefix('=')
+            && let Some(s) = val.trim().strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+        {
+            cur_ver = Some(s.to_string());
+        } else if let Some(rest) = line.strip_prefix("source")
+            && let Some(val) = rest.trim_start().strip_prefix('=')
+            && let Some(s) = val.trim().strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+        {
+            cur_source = Some(s.to_string());
+        }
+    }
+    flush(
+        cur_name,
+        cur_ver,
+        cur_source,
+        &mut imm_entries,
+        &mut mutable_norm,
+    );
+
+    let mut out = Vec::new();
+    for (n, v, s) in imm_entries {
+        if mutable_norm.contains(&n.replace('-', "_").to_ascii_lowercase()) {
+            continue;
+        }
+        out.extend_from_slice(n.as_bytes());
+        out.push(0);
+        out.extend_from_slice(v.as_bytes());
+        out.push(0);
+        out.extend_from_slice(s.as_bytes());
+        out.push(b'\n');
+    }
+    out
+}
+
+pub fn compute_seed_env_key(
+    rustc_vv: &str,
+    profile: &str,
+    rustflags: &str,
+    target_triple: &str,
+    mutable_pkgs: &BTreeSet<String>,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"carnage-dep-seed-env-v2\n");
+    hasher.update(rustc_vv.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(profile.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rustflags.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(target_triple.as_bytes());
+    hasher.update(b"\0");
+    for m in mutable_pkgs {
+        hasher.update(m.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.finalize().to_hex()[..16].to_string()
+}
+
 pub fn compute_seed_key(
     lock_bytes: &[u8],
     rustc_vv: &str,
@@ -177,10 +278,11 @@ pub fn compute_seed_key(
     rustflags: &str,
     target_triple: &str,
 ) -> String {
+    let imm_fp = immutable_lock_fingerprint(&String::from_utf8_lossy(lock_bytes));
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"carnage-dep-seed-v2\n");
-    hasher.update(&(lock_bytes.len() as u64).to_le_bytes());
-    hasher.update(lock_bytes);
+    hasher.update(b"carnage-dep-seed-v3\n");
+    hasher.update(&(imm_fp.len() as u64).to_le_bytes());
+    hasher.update(&imm_fp);
     hasher.update(b"\0");
     hasher.update(rustc_vv.as_bytes());
     hasher.update(b"\0");
@@ -266,11 +368,18 @@ pub fn resolve_seed_location(
     resolve_seed_location_with_env(root, profile, None)
 }
 
-pub fn resolve_seed_location_with_env(
+struct ResolvedSeed {
+    key: String,
+    env_key: String,
+    seed_dir: PathBuf,
+    pkgs: LockPackageSets,
+}
+
+fn resolve_seed_full(
     root: &Path,
     profile: &str,
     client_env: Option<&BTreeMap<String, String>>,
-) -> Result<(String, PathBuf, LockPackageSets), String> {
+) -> Result<ResolvedSeed, String> {
     let lock_path = root.join("Cargo.lock");
     let lock_bytes =
         fs::read(&lock_path).map_err(|e| format!("read {}: {e}", lock_path.display()))?;
@@ -291,14 +400,79 @@ pub fn resolve_seed_location_with_env(
         flags.push('=');
         flags.push_str(&val);
     }
-    let key = compute_seed_key(
-        &lock_bytes,
-        &active_rustc_vv_with_env(root, client_env),
+    let rustc_vv = active_rustc_vv_with_env(root, client_env);
+    let target_triple = env_override(client_env, "CARGO_BUILD_TARGET").unwrap_or_default();
+    let env_key = compute_seed_env_key(
+        &rustc_vv,
         profile,
         &flags,
-        &env_override(client_env, "CARGO_BUILD_TARGET").unwrap_or_default(),
+        &target_triple,
+        &pkgs.mutable,
     );
-    Ok((key.clone(), seed_store_dir().join(key), pkgs))
+    let key = compute_seed_key(&lock_bytes, &rustc_vv, profile, &flags, &target_triple);
+    Ok(ResolvedSeed {
+        seed_dir: seed_store_dir().join(&key),
+        key,
+        env_key,
+        pkgs,
+    })
+}
+
+pub fn resolve_seed_location_with_env(
+    root: &Path,
+    profile: &str,
+    client_env: Option<&BTreeMap<String, String>>,
+) -> Result<(String, PathBuf, LockPackageSets), String> {
+    let r = resolve_seed_full(root, profile, client_env)?;
+    Ok((r.key, r.seed_dir, r.pkgs))
+}
+
+fn find_partial_seed_by_env(env_key: &str, profile: &str) -> Option<PathBuf> {
+    let store = seed_store_dir();
+    let entries = fs::read_dir(&store).ok()?;
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') || !dir.is_dir() {
+            continue;
+        }
+        if !dir.join(profile).is_dir() {
+            continue;
+        }
+        let Ok(stored_env) = fs::read_to_string(dir.join(".carnage-seed.env")) else {
+            continue;
+        };
+        if stored_env.trim() != env_key {
+            continue;
+        }
+        let bytes = read_seed_meta(&dir).map_or(0, |(b, _)| b);
+        if best.as_ref().is_none_or(|(prev, _)| bytes > *prev) {
+            best = Some((bytes, dir));
+        }
+    }
+    best.map(|(_, dir)| dir)
+}
+
+fn prune_stale_seeds_for_env(env_key: &str, keep_key: &str) {
+    let store = seed_store_dir();
+    let Ok(entries) = fs::read_dir(&store) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') || name_str == keep_key || !dir.is_dir() {
+            continue;
+        }
+        let Ok(stored_env) = fs::read_to_string(dir.join(".carnage-seed.env")) else {
+            continue;
+        };
+        if stored_env.trim() == env_key {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 pub fn read_seed_meta(dir: &Path) -> Option<(u64, usize)> {
@@ -334,7 +508,6 @@ pub fn sanitize_seed_dir(
     pkgs: &LockPackageSets,
 ) -> Result<(usize, usize, u64, usize), String> {
     let allow_norm = normalized_allowlist(pkgs);
-    let (mut kept, mut stripped) = (0usize, 0usize);
 
     for entry in fs::read_dir(staging_target).map_err(|e| format!("read_dir: {e}"))? {
         let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
@@ -352,20 +525,7 @@ pub fn sanitize_seed_dir(
         return Err(format!("missing profile dir {}", prof_dir.display()));
     }
 
-    for entry in fs::read_dir(&prof_dir).map_err(|e| format!("read_dir profile: {e}"))? {
-        let entry = entry.map_err(|e| format!("profile entry: {e}"))?;
-        let name = entry.file_name();
-        let path = entry.path();
-        match name.to_string_lossy().as_ref() {
-            "build" if path.is_dir() => {
-                prune_dir(&path, &allow_norm, true, &mut kept, &mut stripped)?;
-            }
-            ".fingerprint" | "deps" if path.is_dir() => {
-                prune_dir(&path, &allow_norm, false, &mut kept, &mut stripped)?;
-            }
-            _ => remove_entry(&path)?,
-        }
-    }
+    let (kept, stripped) = sanitize_profile_dir(&prof_dir, &allow_norm)?;
 
     let (bytes, files) = measure_tree(staging_target);
     let _ = fs::write(
@@ -373,6 +533,28 @@ pub fn sanitize_seed_dir(
         format!("{bytes} {files}\n"),
     );
     Ok((kept, stripped, bytes, files))
+}
+
+fn sanitize_profile_dir(
+    prof_dir: &Path,
+    allow_norm: &BTreeSet<String>,
+) -> Result<(usize, usize), String> {
+    let (mut kept, mut stripped) = (0usize, 0usize);
+    for entry in fs::read_dir(prof_dir).map_err(|e| format!("read_dir profile: {e}"))? {
+        let entry = entry.map_err(|e| format!("profile entry: {e}"))?;
+        let name = entry.file_name();
+        let path = entry.path();
+        match name.to_string_lossy().as_ref() {
+            "build" if path.is_dir() => {
+                prune_dir(&path, allow_norm, true, &mut kept, &mut stripped)?;
+            }
+            ".fingerprint" | "deps" if path.is_dir() => {
+                prune_dir(&path, allow_norm, false, &mut kept, &mut stripped)?;
+            }
+            _ => remove_entry(&path)?,
+        }
+    }
+    Ok((kept, stripped))
 }
 
 fn remove_entry(path: &Path) -> Result<(), String> {
@@ -414,18 +596,22 @@ pub fn populate_seed_from_target(
     profile: &str,
 ) -> Result<SeedReport, String> {
     let repo = detect_repo_profile(root);
-    let (key, seed_dir, pkgs) = resolve_seed_location_with_env(root, profile, None)?;
-    populate_seed_from_resolved(repo, key, seed_dir, &pkgs, source_target, profile)
+    let resolved = resolve_seed_full(root, profile, None)?;
+    populate_seed_from_resolved(repo, resolved, source_target, profile)
 }
 
 fn populate_seed_from_resolved(
     repo: RepoProfile,
-    key: String,
-    seed_dir: PathBuf,
-    pkgs: &LockPackageSets,
+    resolved: ResolvedSeed,
     source_target: &Path,
     profile: &str,
 ) -> Result<SeedReport, String> {
+    let ResolvedSeed {
+        key,
+        env_key,
+        seed_dir,
+        pkgs,
+    } = resolved;
     let total_t0 = Instant::now();
 
     if seed_dir.is_dir() {
@@ -463,13 +649,14 @@ fn populate_seed_from_resolved(
     let clone_ms = clone_t0.elapsed().as_secs_f64() * 1000.0;
 
     let san_t0 = Instant::now();
-    let (kept, stripped, bytes, files) = match sanitize_seed_dir(&staging, profile, pkgs) {
+    let (kept, stripped, bytes, files) = match sanitize_seed_dir(&staging, profile, &pkgs) {
         Ok(res) => res,
         Err(e) => {
             let _ = fs::remove_dir_all(&staging);
             return Err(e);
         }
     };
+    let _ = fs::write(staging.join(".carnage-seed.env"), format!("{env_key}\n"));
     let sanitize_ms = san_t0.elapsed().as_secs_f64() * 1000.0;
 
     if seed_dir.exists() {
@@ -480,6 +667,7 @@ fn populate_seed_from_resolved(
             return Err(format!("publish seed {}: {e}", seed_dir.display()));
         }
     }
+    prune_stale_seeds_for_env(&env_key, &key);
 
     Ok(SeedReport {
         repo,
@@ -521,11 +709,12 @@ pub fn try_populate_seed_from_target_with_env(
     if !repo.has_cargo || !repo.has_cargo_lock {
         return None;
     }
-    let (key, seed_dir, pkgs) = resolve_seed_location_with_env(root, profile, client_env).ok()?;
-    if pkgs.immutable.len() < MIN_AUTO_SEED_IMMUTABLE_CRATES || seed_dir.is_dir() {
+    let resolved = resolve_seed_full(root, profile, client_env).ok()?;
+    if resolved.pkgs.immutable.len() < MIN_AUTO_SEED_IMMUTABLE_CRATES || resolved.seed_dir.is_dir()
+    {
         return None;
     }
-    populate_seed_from_resolved(repo, key, seed_dir, &pkgs, source_target, profile).ok()
+    populate_seed_from_resolved(repo, resolved, source_target, profile).ok()
 }
 
 /// Auto-seed an empty `dst_target` from an existing Registry-Only CoW Seed.
@@ -722,12 +911,17 @@ pub fn restore_seed(
         return Err(format!("missing Cargo.lock in {}", root.display()));
     }
 
-    let (key, seed_dir, pkgs) = resolve_seed_location(&root, profile)?;
-    if !seed_dir.is_dir() {
+    let resolved = resolve_seed_full(&root, profile, None)?;
+    let (key, env_key, pkgs) = (resolved.key, resolved.env_key, resolved.pkgs);
+    let (seed_dir, is_partial) = if resolved.seed_dir.is_dir() {
+        (resolved.seed_dir, false)
+    } else if let Some(partial_dir) = find_partial_seed_by_env(&env_key, profile) {
+        (partial_dir, true)
+    } else {
         return Ok(SeedReport {
             repo,
             seed_key: key,
-            seed_dir,
+            seed_dir: resolved.seed_dir,
             target_dir: dst_target,
             method: CloneMethod::None,
             clone_ms: 0.0,
@@ -743,7 +937,7 @@ pub fn restore_seed(
             seed_bytes: 0,
             cow_saved_bytes: 0,
         });
-    }
+    };
 
     let (bytes, cached_files) = read_seed_meta(&seed_dir).unwrap_or_else(|| measure_tree(&seed_dir));
     let dst_profile = dst_target.join(profile);
@@ -777,6 +971,19 @@ pub fn restore_seed(
     };
     let clone_ms = clone_t0.elapsed().as_secs_f64() * 1000.0;
 
+    // On a partial (prefix) restore, re-sanitize against CURRENT Cargo.lock so any newly
+    // added workspace or local path crate colliding with a prior dependency is stripped.
+    let mut sanitize_ms = 0.0;
+    if is_partial && dst_profile.is_dir() {
+        let san_t0 = Instant::now();
+        let allow_norm = normalized_allowlist(&pkgs);
+        if let Err(e) = sanitize_profile_dir(&dst_profile, &allow_norm) {
+            let _ = fs::remove_dir_all(&dst_profile);
+            return Err(e);
+        }
+        sanitize_ms = san_t0.elapsed().as_secs_f64() * 1000.0;
+    }
+
     Ok(SeedReport {
         repo,
         seed_key: key,
@@ -784,7 +991,7 @@ pub fn restore_seed(
         target_dir: dst_target,
         method,
         clone_ms,
-        sanitize_ms: 0.0,
+        sanitize_ms,
         build_ms: 0.0,
         total_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
         seed_hit: true,

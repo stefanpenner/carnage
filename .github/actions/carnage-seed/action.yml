@@ -11,8 +11,8 @@ inputs:
   key-suffix:
     description: Cache key suffix differentiating jobs/env
     default: debug
-  lock-pattern:
-    description: Glob passed to hashFiles() for cache keying
+  lockfile:
+    description: Path to Cargo.lock for external-only dependency hashing
     default: Cargo.lock
   workspaces:
     description: Whitespace-separated workspaces to restore on cache hit
@@ -20,7 +20,7 @@ inputs:
 
 outputs:
   cache-hit:
-    description: Whether the seed cache hit
+    description: Whether the exact seed cache hit
     value: ${{ steps.cache.outputs.cache-hit }}
 
 runs:
@@ -29,7 +29,7 @@ runs:
     - name: Setup Rust & fast linker
       id: rust
       shell: bash
-      run: .github/scripts/setup-rust-env.sh "${{ inputs.components }}"
+      run: .github/scripts/setup-rust-env.sh "${{ inputs.components }}" "${{ inputs.lockfile }}"
     - name: Restore seed and registry cache
       uses: actions/cache@v6
       id: cache
@@ -39,8 +39,9 @@ runs:
           ~/.cache/carnage/ci-bin
           ~/.cargo/registry/src
           ~/.cargo/registry/index
-        key: carnage-seed-v4-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key-suffix }}-${{ steps.rust.outputs.hash }}-${{ hashFiles(inputs.lock-pattern) }}
+        key: carnage-seed-v5-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key-suffix }}-${{ steps.rust.outputs.hash }}-${{ steps.rust.outputs.deps_hash }}
+        restore-keys: |
+          carnage-seed-v5-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key-suffix }}-${{ steps.rust.outputs.hash }}-
     - name: Restore CoW seed via carnage
-      if: steps.cache.outputs.cache-hit == 'true'
       shell: bash
       run: .github/scripts/restore-seed.sh "${{ inputs.profile }}" ${{ inputs.workspaces }}

@@ -389,3 +389,97 @@ fn save_and_restore_seed_roundtrip_preserves_other_profiles_and_strips_workspace
     let _ = fs::remove_dir_all(&saved.seed_dir);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn seed_key_ignores_workspace_version_bump_and_tracks_external_dep_bump() {
+    let lock_v1 = r#"
+version = 4
+
+[[package]]
+name = "carnage"
+version = "0.2.0"
+
+[[package]]
+name = "serde"
+version = "1.0.219"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+    let lock_ws_bump = lock_v1.replace("0.2.0", "0.2.1");
+    let lock_dep_bump = lock_v1.replace("1.0.219", "1.0.220");
+
+    let k1 = compute_seed_key(lock_v1.as_bytes(), "rustc 1.101.0", "debug", "", "");
+    let k_ws = compute_seed_key(lock_ws_bump.as_bytes(), "rustc 1.101.0", "debug", "", "");
+    let k_dep = compute_seed_key(lock_dep_bump.as_bytes(), "rustc 1.101.0", "debug", "", "");
+
+    assert_eq!(k1, k_ws, "workspace version bump must keep exact seed key");
+    assert_ne!(k1, k_dep, "external crate bump must produce new seed key");
+}
+
+#[test]
+fn partial_seed_restore_reuses_same_repo_seed_resanitizes_and_prunes_stale_on_save() {
+    let base = env::temp_dir().join(format!("carnage_seed_partial_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("target/debug/deps")).unwrap();
+    fs::write(
+        base.join("target/debug/deps/libserde-0123456789abcdef.rlib"),
+        b"serde-ok",
+    )
+    .unwrap();
+    fs::write(
+        base.join("target/debug/deps/libold_dep-1111111122222222.rlib"),
+        b"old-dep",
+    )
+    .unwrap();
+    let app_name = format!("app-partial-{}", std::process::id());
+    fs::write(
+        base.join("Cargo.toml"),
+        format!("[package]\nname = \"{app_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+    )
+    .unwrap();
+
+    let lock_v1 = format!(
+        "version = 4\n\n\
+         [[package]]\nname = \"{app_name}\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"serde\"\nversion = \"1.0.219\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n\
+         [[package]]\nname = \"old-dep\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+    );
+    fs::write(base.join("Cargo.lock"), &lock_v1).unwrap();
+    let saved_v1 = save_seed(&base, None, "debug").unwrap();
+    assert!(saved_v1.seed_dir.is_dir());
+
+    // Lockfile v2 drops `old-dep` and bumps `serde` version; partial restore must still hit
+    // the v1 seed for the same repo, keep `serde`, and re-sanitize out dropped `old-dep`.
+    let lock_v2 = format!(
+        "version = 4\n\n\
+         [[package]]\nname = \"{app_name}\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"serde\"\nversion = \"1.0.220\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+    );
+    fs::write(base.join("Cargo.lock"), &lock_v2).unwrap();
+
+    let fresh_target = base.join("fresh-target");
+    let partial = restore_seed(&base, Some(&fresh_target), "debug").unwrap();
+    assert!(partial.ok && partial.seed_hit, "expected partial seed hit");
+    assert!(
+        fresh_target
+            .join("debug/deps/libserde-0123456789abcdef.rlib")
+            .exists()
+    );
+    assert!(
+        !fresh_target
+            .join("debug/deps/libold_dep-1111111122222222.rlib")
+            .exists(),
+        "partial restore must re-sanitize dropped crates against current Cargo.lock"
+    );
+
+    // Saving v2 must prune the stale v1 seed for the same repo env_key.
+    let saved_v2 = save_seed(&base, Some(&fresh_target), "debug").unwrap();
+    assert_ne!(saved_v1.seed_key, saved_v2.seed_key);
+    assert!(saved_v2.seed_dir.is_dir());
+    assert!(
+        !saved_v1.seed_dir.exists(),
+        "saving v2 must prune stale v1 seed for the same repo env"
+    );
+
+    let _ = fs::remove_dir_all(&saved_v2.seed_dir);
+    let _ = fs::remove_dir_all(&base);
+}

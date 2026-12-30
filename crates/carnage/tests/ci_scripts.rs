@@ -264,29 +264,68 @@ fn setup_rust_env_uses_preinstalled_toolchain_and_emits_hash_and_lld_rustflags()
         "#!/usr/bin/env bash\necho 'clippy 0.1.101'\n",
     );
 
+    let lock_v1 = dir.join("Cargo.lock");
+    fs::write(
+        &lock_v1,
+        "version = 4\n\n[[package]]\nname = \"carnage\"\nversion = \"0.2.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.219\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    let lock_ws_bump = dir.join("Cargo.ws-bump.lock");
+    fs::write(
+        &lock_ws_bump,
+        "version = 4\n\n[[package]]\nname = \"carnage\"\nversion = \"0.2.1\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.219\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    let lock_dep_bump = dir.join("Cargo.dep-bump.lock");
+    fs::write(
+        &lock_dep_bump,
+        "version = 4\n\n[[package]]\nname = \"carnage\"\nversion = \"0.2.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.220\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+
+    let run_setup = |lock: &Path, out_file: &Path, env_file: &Path| {
+        let out = Command::new(&script)
+            .args(["clippy", lock.to_str().unwrap()])
+            .env("CARNAGE_RUSTC_BIN", &fake_rustc)
+            .env("CARNAGE_CARGO_BIN", &fake_cargo)
+            .env("CARNAGE_OS_OVERRIDE", "Linux")
+            .env("PATH", "/usr/bin:/bin")
+            .env("RUSTFLAGS", "-D warnings")
+            .env("GITHUB_OUTPUT", out_file)
+            .env("GITHUB_ENV", env_file)
+            .output()
+            .expect("run setup-rust-env.sh");
+        assert!(
+            out.status.success(),
+            "setup-rust-env.sh failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
     let gh_out = dir.join("gh_out.txt");
     let gh_env = dir.join("gh_env.txt");
-    let out = Command::new(&script)
-        .arg("clippy")
-        .env("CARNAGE_RUSTC_BIN", &fake_rustc)
-        .env("CARNAGE_CARGO_BIN", &fake_cargo)
-        .env("CARNAGE_OS_OVERRIDE", "Linux")
-        .env("PATH", "/usr/bin:/bin")
-        .env("RUSTFLAGS", "-D warnings")
-        .env("GITHUB_OUTPUT", &gh_out)
-        .env("GITHUB_ENV", &gh_env)
-        .output()
-        .expect("run setup-rust-env.sh");
-    assert!(
-        out.status.success(),
-        "setup-rust-env.sh failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    run_setup(&lock_v1, &gh_out, &gh_env);
     let out_txt = fs::read_to_string(&gh_out).unwrap();
-    assert!(out_txt.starts_with("hash=") && out_txt.trim().len() == "hash=".len() + 16);
+    assert!(out_txt.contains("hash="));
+    assert!(out_txt.contains("deps_hash="));
     let env_txt = fs::read_to_string(&gh_env).unwrap();
     assert!(env_txt.contains("RUSTFLAGS=-D warnings "));
     assert!(env_txt.contains("-fuse-ld=lld"));
+
+    let gh_out_ws = dir.join("gh_out_ws.txt");
+    let gh_out_dep = dir.join("gh_out_dep.txt");
+    run_setup(&lock_ws_bump, &gh_out_ws, &dir.join("gh_env_ws.txt"));
+    run_setup(&lock_dep_bump, &gh_out_dep, &dir.join("gh_env_dep.txt"));
+    assert_eq!(
+        fs::read_to_string(&gh_out).unwrap(),
+        fs::read_to_string(&gh_out_ws).unwrap(),
+        "workspace version bump must keep exact deps_hash"
+    );
+    assert_ne!(
+        fs::read_to_string(&gh_out).unwrap(),
+        fs::read_to_string(&gh_out_dep).unwrap(),
+        "external dep bump must change deps_hash"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

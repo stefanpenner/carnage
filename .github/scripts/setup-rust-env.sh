@@ -3,13 +3,22 @@ set -euo pipefail
 
 # Ensure stable Rust (>= 1.85 for edition 2024) and optional components are ready,
 # detect a fast Linux linker (mold, system ld.lld, or rustc's bundled gcc-ld/ld.lld),
-# export RUSTFLAGS to $GITHUB_ENV, and emit a 16-char rustc+linker hash to $GITHUB_OUTPUT.
-# Usage: setup-rust-env.sh [components]
+# export RUSTFLAGS to $GITHUB_ENV, and emit 16-char rustc+linker and external-deps hashes.
+# Usage: setup-rust-env.sh [components] [lockfile]
 
 components="${1:-}"
+lockfile="${2:-Cargo.lock}"
 rustc_bin="${CARNAGE_RUSTC_BIN:-rustc}"
 cargo_bin="${CARNAGE_CARGO_BIN:-cargo}"
 os_name="${CARNAGE_OS_OVERRIDE:-$(uname -s)}"
+
+sha16() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -c1-16
+  else
+    shasum -a 256 | cut -c1-16
+  fi
+}
 
 needs_install=0
 source_label="preinstalled"
@@ -80,17 +89,51 @@ if [ -n "${GITHUB_ENV:-}" ] && [ -n "$resolved_rustflags" ]; then
 fi
 
 rustc_vv="$("$rustc_bin" -vV)"
-if command -v sha256sum >/dev/null 2>&1; then
-  hash="$(printf '%s\n%s\n' "$rustc_vv" "$resolved_rustflags" | sha256sum | cut -c1-16)"
+hash="$(printf '%s\n%s\n' "$rustc_vv" "$resolved_rustflags" | sha16)"
+
+# Hash ONLY immutable external packages (registry+/git+) from Cargo.lock so workspace
+# version bumps or internal crate additions never bust the dependency cache.
+if [ -f "$lockfile" ]; then
+  deps_hash="$(awk '
+    function flush() {
+      if (name != "") {
+        if (source ~ /^(registry|git)\+/) {
+          imm[++ni] = name "|" ver "|" source
+        } else {
+          norm = tolower(name); gsub(/-/, "_", norm)
+          mut[norm] = 1
+        }
+      }
+      name = ""; ver = ""; source = ""
+    }
+    /^\[\[package\]\]/ || /^\[/ { flush(); next }
+    /^name[[:space:]]*=[[:space:]]*"/ {
+      s = $0; sub(/^name[[:space:]]*=[[:space:]]*"/, "", s); sub(/".*$/, "", s); name = s
+    }
+    /^version[[:space:]]*=[[:space:]]*"/ {
+      s = $0; sub(/^version[[:space:]]*=[[:space:]]*"/, "", s); sub(/".*$/, "", s); ver = s
+    }
+    /^source[[:space:]]*=[[:space:]]*"/ {
+      s = $0; sub(/^source[[:space:]]*=[[:space:]]*"/, "", s); sub(/".*$/, "", s); source = s
+    }
+    END {
+      flush()
+      for (i = 1; i <= ni; i++) {
+        split(imm[i], p, "|")
+        norm = tolower(p[1]); gsub(/-/, "_", norm)
+        if (!(norm in mut)) print imm[i]
+      }
+    }
+  ' "$lockfile" | LC_ALL=C sort | sha16)"
 else
-  hash="$(printf '%s\n%s\n' "$rustc_vv" "$resolved_rustflags" | shasum -a 256 | cut -c1-16)"
+  deps_hash="nolock"
 fi
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
-  printf 'hash=%s\n' "$hash" >> "$GITHUB_OUTPUT"
+  printf 'hash=%s\ndeps_hash=%s\n' "$hash" "$deps_hash" >> "$GITHUB_OUTPUT"
 else
-  printf 'hash=%s\n' "$hash"
+  printf 'hash=%s\ndeps_hash=%s\n' "$hash" "$deps_hash"
 fi
 
 ver_short="$("$rustc_bin" --version | awk '{print $2}')"
-printf '✓ Rust %s (%s) · linker=%s · key=%s\n' "$ver_short" "$source_label" "$linker_label" "$hash" >&2
+printf '✓ Rust %s (%s) · linker=%s · env=%s · deps=%s\n' "$ver_short" "$source_label" "$linker_label" "$hash" "$deps_hash" >&2
