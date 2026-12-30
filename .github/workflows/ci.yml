@@ -26,3 +26,5 @@ jobs:
       - name: Bench check + fault injection
         if: steps.carnage.outputs.skip != 'true'
         run: cargo run --bin bench -- check 2
+
+# probe full warm
