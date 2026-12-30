@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,6 +7,7 @@ use quote::ToTokens;
 use syn::{FnArg, Item, ItemFn, Pat, ReturnType, Type, Visibility};
 
 use crate::gate::check_fn_isolation_eligibility;
+use crate::platform::{self, DynLib};
 use crate::workspace::WorkspaceState;
 
 type PatchSlotFn = unsafe extern "C" fn(*const u8, usize, usize) -> i32;
@@ -461,7 +461,7 @@ fn find_cargo_config_rustflags(workspace_root: &Path) -> Option<PathBuf> {
     }
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+        .or_else(|| platform::home_dir().map(|h| h.join(".cargo")));
     if let Some(ch) = cargo_home {
         for rel in ["config.toml", "config"] {
             let candidate = ch.join(rel);
@@ -731,11 +731,12 @@ fn resolve_in_items(
     ))
 }
 
-/// Warm resident dlopen'd test runner dylib supporting atomic in-place function patching
-/// and call-graph-scoped test execution on darwin_arm64 / Linux.
+/// Warm resident dynamically loaded test runner supporting atomic in-place function patching
+/// and call-graph-scoped test execution.
 pub struct HotRunner {
-    handle: *mut libc::c_void,
-    patch_handles: Vec<*mut libc::c_void>,
+    // Field order matters: patch libraries unload before the base harness library.
+    patch_handles: Vec<DynLib>,
+    _handle: DynLib,
     patch_seq: u64,
     cranelift_backend: CraneliftBackend,
     patch_slot: PatchSlotFn,
@@ -744,7 +745,10 @@ pub struct HotRunner {
     pub registered_tests: BTreeSet<String>,
 }
 
-unsafe impl Send for HotRunner {}
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<HotRunner>();
+};
 
 /// Recursively copy non-`.rs` asset files (e.g. `flags.json` for `include_str!`) from `src_dir`
 /// into `dst_src_dir`, preserving subdirectory structure.
@@ -1145,23 +1149,6 @@ fn extract_root_workspace_sections(root: &Path, state: &WorkspaceState) -> Strin
     out
 }
 
-impl Drop for HotRunner {
-    fn drop(&mut self) {
-        for h in self.patch_handles.drain(..) {
-            if !h.is_null() {
-                unsafe {
-                    libc::dlclose(h);
-                }
-            }
-        }
-        if !self.handle.is_null() {
-            unsafe {
-                libc::dlclose(self.handle);
-            }
-        }
-    }
-}
-
 fn toml_sets_dev_panic_abort(raw: &str) -> bool {
     let mut section: Vec<String> = Vec::new();
     for raw_line in raw.lines() {
@@ -1218,7 +1205,7 @@ fn workspace_dev_panic_is_abort(root: &Path) -> bool {
     ];
     if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+        .or_else(|| platform::home_dir().map(|h| h.join(".cargo")))
     {
         candidates.push(cargo_home.join("config.toml"));
         candidates.push(cargo_home.join("config"));
@@ -1548,49 +1535,24 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             ));
         }
 
-        let ext = if cfg!(target_os = "macos") {
-            "dylib"
-        } else {
-            "so"
-        };
         let dylib_path = shadow_root
             .join("target")
             .join("debug")
-            .join(format!("lib__carnage_harness.{ext}"));
+            .join(platform::cdylib_filename("__carnage_harness"));
         if !dylib_path.exists() {
             return Err(format!("missing hot_runner dylib: {}", dylib_path.display()));
         }
 
-        let cpath = CString::new(dylib_path.to_string_lossy().as_bytes())
-            .map_err(|e| format!("dylib path cstr: {e}"))?;
-        let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            let err = unsafe {
-                let p = libc::dlerror();
-                if p.is_null() {
-                    "unknown dlopen error".to_string()
-                } else {
-                    std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
-                }
-            };
-            return Err(format!("dlopen failed: {err}"));
-        }
-
-        let sym_patch = CString::new("carnage_patch_slot").unwrap();
-        let sym_test = CString::new("carnage_run_test").unwrap();
-        let patch_raw = unsafe { libc::dlsym(handle, sym_patch.as_ptr()) };
-        let test_raw = unsafe { libc::dlsym(handle, sym_test.as_ptr()) };
-        if patch_raw.is_null() || test_raw.is_null() {
-            unsafe { libc::dlclose(handle) };
-            return Err("dlsym failed for carnage_patch_slot or carnage_run_test".into());
-        }
+        let handle = DynLib::open(&dylib_path)?;
+        let patch_raw = handle.symbol("carnage_patch_slot")?;
+        let test_raw = handle.symbol("carnage_run_test")?;
 
         let patch_slot: PatchSlotFn = unsafe { std::mem::transmute(patch_raw) };
         let run_test: RunTestFn = unsafe { std::mem::transmute(test_raw) };
 
         Ok(Self {
-            handle,
             patch_handles: Vec::new(),
+            _handle: handle,
             patch_seq: 0,
             cranelift_backend,
             patch_slot,
@@ -1778,31 +1740,21 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             ));
         }
 
-        let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
         let built_path = shadow_root
             .join("target")
             .join("debug")
-            .join(format!("lib__carnage_patch.{ext}"));
+            .join(platform::cdylib_filename("__carnage_patch"));
         let unique_path = shadow_root
             .join("target")
             .join("debug")
-            .join(format!("lib__carnage_patch_{seq}.{ext}"));
+            .join(platform::cdylib_filename(&format!("__carnage_patch_{seq}")));
         fs::copy(&built_path, &unique_path)
             .map_err(|e| format!("copy patch dylib: {e}"))?;
 
-        let cpath = CString::new(unique_path.to_string_lossy().as_bytes())
-            .map_err(|e| format!("patch dylib cstr: {e}"))?;
-        let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            return Err("dlopen __carnage_patch failed".into());
-        }
+        let handle = DynLib::open(&unique_path)?;
+        let sym = handle.symbol(&sym_name)?;
         self.patch_handles.push(handle);
 
-        let csym = CString::new(sym_name.as_str()).map_err(|e| format!("csym: {e}"))?;
-        let sym = unsafe { libc::dlsym(handle, csym.as_ptr()) };
-        if sym.is_null() {
-            return Err(format!("missing symbol {sym_name} in __carnage_patch"));
-        }
         let getter: extern "C" fn() -> usize = unsafe { std::mem::transmute(sym) };
         Ok(getter())
     }
@@ -2193,10 +2145,7 @@ fn symlink_root_assets(ws_root: &Path, shadow_root: &Path) {
         if dst.symlink_metadata().is_ok() {
             continue;
         }
-        #[cfg(unix)]
-        {
-            let _ = std::os::unix::fs::symlink(entry.path(), &dst);
-        }
+        let _ = platform::link_or_copy_dir(&entry.path(), &dst);
     }
 }
 
@@ -2348,10 +2297,7 @@ fn symlink_root_assets(ws_root: &Path, shadow_root: &Path) {
         if dst.symlink_metadata().is_ok() {
             continue;
         }
-        #[cfg(unix)]
-        {
-            let _ = std::os::unix::fs::symlink(entry.path(), &dst);
-        }
+        let _ = platform::link_or_copy_dir(&entry.path(), &dst);
     }
 }
 

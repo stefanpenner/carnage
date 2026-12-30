@@ -104,8 +104,8 @@ pub fn locate_driver_binary() -> Option<PathBuf> {
         if candidate.is_file() {
             return Some(candidate);
         }
-    } else if let Some(home) = env::var_os("HOME") {
-        let candidate = PathBuf::from(home).join(".cargo/bin").join(exe_name);
+    } else if let Some(home) = crate::platform::home_dir() {
+        let candidate = home.join(".cargo/bin").join(exe_name);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -341,9 +341,17 @@ pub fn resolve_local_driver_dir(
 
 /// Construct `RUSTFLAGS` required to link and run `carnage-driver` against nightly `rustc_private`.
 pub fn install_driver_rustflags(sysroot: &Path) -> String {
+    install_driver_rustflags_for_target(sysroot, cfg!(unix))
+}
+
+fn install_driver_rustflags_for_target(sysroot: &Path, use_rpath: bool) -> String {
     let lib_dir = sysroot.join("lib");
     let lib = lib_dir.display();
-    format!("-L {lib} -C link-arg=-Wl,-rpath,{lib}")
+    if use_rpath {
+        format!("-L {lib} -C link-arg=-Wl,-rpath,{lib}")
+    } else {
+        format!("-L {lib}")
+    }
 }
 
 /// Install the optional nightly `carnage-driver` binary and verify it runs.
@@ -769,11 +777,20 @@ mod tests {
 
     #[test]
     fn install_driver_rustflags_sets_lib_and_rpath() {
-        let flags = install_driver_rustflags(Path::new("/opt/rust/nightly"));
         assert_eq!(
-            flags,
+            install_driver_rustflags_for_target(Path::new("/opt/rust/nightly"), true),
             "-L /opt/rust/nightly/lib -C link-arg=-Wl,-rpath,/opt/rust/nightly/lib"
         );
+        assert_eq!(
+            install_driver_rustflags_for_target(Path::new("/opt/rust/nightly"), false),
+            "-L /opt/rust/nightly/lib"
+        );
+        let flags = install_driver_rustflags(Path::new("/opt/rust/nightly"));
+        if cfg!(unix) {
+            assert!(flags.contains("-C link-arg=-Wl,-rpath,"));
+        } else {
+            assert!(!flags.contains("-Wl,-rpath"));
+        }
     }
 
     #[test]
