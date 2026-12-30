@@ -17,32 +17,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_TERM_COLOR: always
       CARNAGE_CI_DOGFOOD_CHECK: "true"
-      CARNAGE_CI_RUSTFLAGS: -D warnings
-      CARNAGE_CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
-      # Once v0.3.0 is published via release.yml, replace these steps with:
-      #   - uses: stefanpenner/carnage@v0.3.0
-      #     with: { rustflags: -D warnings }
       - uses: actions/checkout@v7
-      - name: Build carnage (pre-v0.3.0 bootstrap)
-        run: CARGO_TARGET_DIR="${{ runner.temp }}/carnage-boot" cargo build --locked -p carnage --bin carnage
-      - name: Plan CI scope & cache keys
-        id: plan
-        run: '"${{ runner.temp }}/carnage-boot/debug/carnage" ci plan -w .'
-      - name: Restore CoW Seed cache
-        id: cache
-        if: steps.plan.outputs.skip != 'true'
-        uses: actions/cache@v6
+      - uses: stefanpenner/carnage@v0.3.0
         with:
-          path: |
-            ~/.cache/carnage/dep-seed
-            ~/.cargo/registry/index
-            ~/.cargo/registry/src
-          key: ${{ steps.plan.outputs.cache_key }}
-          restore-keys: ${{ steps.plan.outputs.restore_key }}
-      - name: Verify workspace
-        if: steps.plan.outputs.skip != 'true'
-        env:
-          CARNAGE_CI_SAVE_SEED: "true"
-          CARNAGE_SEED_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
-        run: '"${{ runner.temp }}/carnage-boot/debug/carnage" ci run -w .'
+          rustflags: -D warnings
