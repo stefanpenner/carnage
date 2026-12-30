@@ -22,6 +22,10 @@ while [ $# -gt 0 ]; do
 done
 
 case "$ACTION_REF" in v*) VERSION="$ACTION_REF" ;; esac
+if [ -z "$VERSION" ] && [ -f "${SCRIPT_DIR}/../crates/carnage/Cargo.toml" ]; then
+  TOML_VER="$(awk -F'"' '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^version[[:space:]]*=/{print $2;exit}' "${SCRIPT_DIR}/../crates/carnage/Cargo.toml")"
+  [ -n "$TOML_VER" ] && VERSION="v${TOML_VER}"
+fi
 [ -n "$VERSION" ] || { echo "ERROR: release version is required" >&2; exit 2; }
 
 gha() { [ "${GITHUB_ACTIONS:-}" = "true" ] && echo "$1" || true; }

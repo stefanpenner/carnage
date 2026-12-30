@@ -20,7 +20,7 @@ runs:
       shell: bash
       run: >-
         "${{ github.action_path }}/scripts/bootstrap-carnage.sh"
-        --action-ref "${{ github.action_ref }}" --version v0.4.0
+        --action-ref "${{ github.action_ref }}"
 
     - name: Plan CI scope & cache keys
       id: plan

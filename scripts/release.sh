@@ -11,10 +11,6 @@ ver="v$(cargo pkgid -p carnage | sed 's/.*#//')"
 case "$cmd" in
   build)
     target="${2:?missing target triple}"
-    grep -q -- "--version ${ver}" action.yml || {
-      echo "ERROR: action.yml out of lockstep with ${ver}" >&2
-      exit 1
-    }
     cargo build --locked --release --bin carnage --bin carnage_header
     tar -czf "carnage-${ver}-${target}.tar.gz" -C target/release carnage carnage_header
     ;;
