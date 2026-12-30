@@ -50,3 +50,5 @@ mod tests {
         assert_eq!(price_tag(10), "20 USD each");
     }
 }
+
+// e2e scoped leaf probe
