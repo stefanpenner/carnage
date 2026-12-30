@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use crate::{
-    analyze, backtest, check, ci, compare, daemon, driver_client, header, init, profile,
+    analyze, backtest, check, ci, compare, daemon, driver_client, header, impact, init, profile,
     rules_tiered, seed, workspace,
 };
 use daemon::{DaemonDriverHealth, DaemonRequest, DaemonResponse};
@@ -190,6 +190,9 @@ pub fn run() -> ExitCode {
         ci_dogfood_check,
         ci_save_seed,
         ci_cache_hit,
+        explain,
+        format_git_mq,
+        color_mode,
     } = *opts;
     let pkg = package.or_else(|| env::var("CARNAGE_PACKAGE").ok().filter(|s| !s.is_empty()));
     let client_env: Option<std::collections::BTreeMap<String, String>> =
@@ -1068,7 +1071,34 @@ pub fn run() -> ExitCode {
                 }
             }
         }
+        Some(Subcommand::Impact) => {
+            let color = match impact::format::ColorMode::parse(&color_mode) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("carnage impact error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let impact_opts = impact::ImpactCliOptions {
+                workspace_dir: ws_dir,
+                base_ref: ci_base_sha.or(Some(base_ref)),
+                head_ref,
+                force_full: ci_force_full,
+                explain,
+                json_out,
+                format_git_mq,
+                color,
+            };
+            impact::run_impact_cli(&impact_opts)
+        }
         Some(Subcommand::Ci) => {
+            let color = match impact::format::ColorMode::parse(&color_mode) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("carnage ci error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
             let d = ci::CiOptions::from_env();
             let ci_opts = ci::CiOptions {
                 workspace_dir: ws_dir,
@@ -1083,6 +1113,8 @@ pub fn run() -> ExitCode {
                 dogfood_check: ci_dogfood_check || d.dogfood_check,
                 save_seed: ci_save_seed || d.save_seed,
                 cache_hit: ci_cache_hit.unwrap_or(d.cache_hit),
+                explain: explain || d.explain,
+                color,
                 json_out,
                 quiet: false,
             };

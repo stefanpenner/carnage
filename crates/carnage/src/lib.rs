@@ -13,6 +13,7 @@ pub mod driver_client;
 pub mod gate;
 pub mod header;
 pub mod hot_runner;
+pub mod impact;
 pub mod init;
 #[cfg(test)]
 mod nemesis_tests;

@@ -49,12 +49,12 @@ struct MetaNode {
 }
 
 #[derive(Deserialize)]
-struct MetaPkg {
-    id: String,
-    name: String,
-    manifest_path: PathBuf,
+pub(crate) struct MetaPkg {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) manifest_path: PathBuf,
     dependencies: Vec<MetaDep>,
-    targets: Vec<MetaTarget>,
+    pub(crate) targets: Vec<MetaTarget>,
     #[serde(default)]
     features: BTreeMap<String, Vec<String>>,
 }
@@ -72,29 +72,35 @@ struct MetaDep {
 }
 
 #[derive(Deserialize)]
-struct MetaTarget {
-    kind: Vec<String>,
-    src_path: PathBuf,
+pub(crate) struct MetaTarget {
+    #[serde(default)]
+    pub(crate) name: String,
+    pub(crate) kind: Vec<String>,
+    pub(crate) src_path: PathBuf,
+    #[serde(default = "default_true")]
+    pub(crate) test: bool,
+    #[serde(default)]
+    pub(crate) doctest: bool,
 }
 
 fn default_true() -> bool {
     true
 }
 
-struct WorkspaceGraph {
-    members: BTreeSet<String>,
-    member_id: BTreeMap<String, String>,
-    pkgs: BTreeMap<String, MetaPkg>,
+pub(crate) struct WorkspaceGraph {
+    pub(crate) members: BTreeSet<String>,
+    pub(crate) member_id: BTreeMap<String, String>,
+    pub(crate) pkgs: BTreeMap<String, MetaPkg>,
     resolve_deps: BTreeMap<String, Vec<String>>,
     resolve_feats: BTreeMap<String, Vec<String>>,
-    manifest_dirs: BTreeMap<String, PathBuf>,
-    rdeps: BTreeMap<String, BTreeSet<String>>,
-    build_rdeps: BTreeSet<String>,
-    proc_macros: BTreeSet<String>,
-    build_scripts: BTreeSet<PathBuf>,
+    pub(crate) manifest_dirs: BTreeMap<String, PathBuf>,
+    pub(crate) rdeps: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) build_rdeps: BTreeSet<String>,
+    pub(crate) proc_macros: BTreeSet<String>,
+    pub(crate) build_scripts: BTreeSet<PathBuf>,
 }
 
-fn load_workspace_graph(root: &Path, no_deps: bool) -> Result<WorkspaceGraph, String> {
+pub(crate) fn load_workspace_graph(root: &Path, no_deps: bool) -> Result<WorkspaceGraph, String> {
     let has_lock = root.join("Cargo.lock").is_file();
     let run_meta = |extra: &[&str]| {
         let mut cmd = Command::new("cargo");
@@ -174,7 +180,7 @@ fn load_workspace_graph(root: &Path, no_deps: bool) -> Result<WorkspaceGraph, St
 }
 
 impl WorkspaceGraph {
-    fn bfs_strings(seeds: &BTreeSet<String>, adj: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
+    pub(crate) fn bfs_strings(seeds: &BTreeSet<String>, adj: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
         let mut seen = seeds.clone();
         let mut q: VecDeque<String> = seeds.iter().cloned().collect();
         while let Some(cur) = q.pop_front() {
@@ -209,7 +215,7 @@ impl WorkspaceGraph {
         seen
     }
 
-    fn owner_for_file(&self, abs_file: &Path) -> Option<String> {
+    pub(crate) fn owner_for_file(&self, abs_file: &Path) -> Option<String> {
         let canon = fs::canonicalize(abs_file).unwrap_or_else(|_| abs_file.to_path_buf());
         self.manifest_dirs
             .iter()
@@ -259,7 +265,7 @@ impl WorkspaceGraph {
 
     /// Returns `true` if `--workspace` activates features on any crate in `closure`'s active
     /// dependency graph that `-p <closure>` alone would not activate.
-    fn has_skipped_feature_unification(&self, closure: &BTreeSet<String>) -> bool {
+    pub(crate) fn has_skipped_feature_unification(&self, closure: &BTreeSet<String>) -> bool {
         let closure_ids = self.transitive_pkg_ids(closure);
         let mut closure_feats = BTreeMap::new();
         let mut closure_defaults: BTreeSet<String> = closure
@@ -432,7 +438,7 @@ fn scan_workspace_assets(
     false
 }
 
-fn any_crate_includes_doc_files(root: &Path, graph: &WorkspaceGraph, doc_files: &[String]) -> bool {
+pub(crate) fn any_crate_includes_doc_files(root: &Path, graph: &WorkspaceGraph, doc_files: &[String]) -> bool {
     let canon_docs: BTreeSet<PathBuf> = doc_files.iter().map(|r| resolve_asset_path(root, r)).collect();
     if canon_docs.is_empty() {
         return false;
@@ -447,7 +453,7 @@ fn any_crate_includes_doc_files(root: &Path, graph: &WorkspaceGraph, doc_files: 
     })
 }
 
-fn any_cross_crate_source_consumer(
+pub(crate) fn any_cross_crate_source_consumer(
     root: &Path,
     graph: &WorkspaceGraph,
     changed_rs: &BTreeSet<PathBuf>,
@@ -463,7 +469,62 @@ fn any_cross_crate_source_consumer(
     })
 }
 
-fn is_doc_path(rel: &str) -> bool {
+/// Fail-closed check: returns `true` if ANY workspace `.rs` file references `target_path`
+/// via `include!`/`#[path]`, or declares `mod <stem>;` in the same directory.
+pub(crate) fn any_file_references_rs(
+    root: &Path,
+    graph: &WorkspaceGraph,
+    target_path: &Path,
+) -> bool {
+    let canon_target = resolve_asset_path(root, &target_path.to_string_lossy());
+    let target_stem = target_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let target_dir = canon_target.parent().map(Path::to_path_buf);
+    let mod_needle = format!("mod {target_stem};");
+    if scan_workspace_assets(root, graph, true, &mut |rs, scan| {
+        if scan.unresolved_include || scan.unresolved_path_attr {
+            return true;
+        }
+        let rs_canon = fs::canonicalize(rs).unwrap_or_else(|_| rs.to_path_buf());
+        if rs_canon == canon_target {
+            return false;
+        }
+        scan.includes.iter().chain(&scan.path_attrs).any(|p| *p == canon_target)
+    }) {
+        return true;
+    }
+    if target_stem.is_empty() {
+        return true;
+    }
+    let Some(tdir) = target_dir else { return true };
+    let mut rs_files = Vec::new();
+    for mdir in graph.manifest_dirs.values() {
+        if collect_rs_files(mdir, &mut rs_files).is_err() {
+            return true;
+        }
+    }
+    for rs in rs_files {
+        let rs_canon = fs::canonicalize(&rs).unwrap_or_else(|_| rs.clone());
+        if rs_canon == canon_target {
+            continue;
+        }
+        if rs_canon.parent() == Some(tdir.as_path())
+            && fs::read_to_string(&rs).map_or(true, |s| s.contains(&mod_needle))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn collect_crate_rs_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    collect_rs_files(dir, &mut out)?;
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+pub(crate) fn is_doc_path(rel: &str) -> bool {
     rel == "README.md"
         || (rel.starts_with("docs/")
             && Path::new(rel)
@@ -489,7 +550,7 @@ fn git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
-fn read_pr_diff_entries(root: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn read_pr_diff_entries(root: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<(String, String)>, String> {
     if !git_output(root, &["status", "--porcelain"])?.is_empty() {
         return Err("dirty working tree; failing closed".into());
     }

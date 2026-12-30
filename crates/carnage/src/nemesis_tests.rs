@@ -1393,3 +1393,254 @@ fn model_check_ci_plan_invariants_and_baits() {
         "Invariant violated: NoIgnoredExit"
     );
 }
+
+// =========================================================================
+// Formal TLA+ Model Check for `carnage impact` (mirrors `docs/specs/CiImpact.tla`)
+// =========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ImpactEditKind {
+    DocsOnly,
+    AddTest,
+    DelTest,
+    NoChange,
+    TestOnly,
+    BodyOnly,
+    Interface,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ImpactBoundary {
+    None,
+    B1Macro,
+    B2Trait,
+    B3Entry,
+    B4Harness,
+    B4Doctest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ImpactBrokenKind {
+    None,
+    RdepClippy,
+    EditedClippy,
+    DirectTest,
+    BoundaryTest,
+    Doctest,
+    HarnessTest,
+    RefFile,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct CiImpactMutants {
+    skip_b1_macro_guard: bool,
+    skip_b2_trait_guard: bool,
+    skip_b3_entry_guard: bool,
+    skip_b4_doctest_guard: bool,
+    skip_b4_harness_guard: bool,
+    skip_line_shift_guard: bool,
+    skip_test_calling_test: bool,
+    skip_ref_file_guard: bool,
+    skip_rdep_clippy_on_interface: bool,
+    allow_scoped_on_main: bool,
+}
+
+fn check_ci_impact_model(mutants: CiImpactMutants) -> Result<usize, String> {
+    let edits = [
+        ImpactEditKind::DocsOnly,
+        ImpactEditKind::AddTest,
+        ImpactEditKind::DelTest,
+        ImpactEditKind::NoChange,
+        ImpactEditKind::TestOnly,
+        ImpactEditKind::BodyOnly,
+        ImpactEditKind::Interface,
+    ];
+    let boundaries = [
+        ImpactBoundary::None,
+        ImpactBoundary::B1Macro,
+        ImpactBoundary::B2Trait,
+        ImpactBoundary::B3Entry,
+        ImpactBoundary::B4Harness,
+        ImpactBoundary::B4Doctest,
+    ];
+    let brokens = [
+        ImpactBrokenKind::None,
+        ImpactBrokenKind::RdepClippy,
+        ImpactBrokenKind::EditedClippy,
+        ImpactBrokenKind::DirectTest,
+        ImpactBrokenKind::BoundaryTest,
+        ImpactBrokenKind::Doctest,
+        ImpactBrokenKind::HarnessTest,
+        ImpactBrokenKind::RefFile,
+    ];
+
+    let mut checked = 0usize;
+    for &event in &[CiEventKind::Pr, CiEventKind::PushMain] {
+        for &edit in &edits {
+            for mask in 0u8..32 {
+                let ref_by_other = (mask & 1) != 0;
+                let feat_uni = (mask & 2) != 0;
+                let line_shift = (mask & 4) != 0;
+                let test_called_by_other = (mask & 8) != 0;
+                let direct_reach = (mask & 16) != 0;
+
+                for &boundary in &boundaries {
+                    for &broken in &brokens {
+                        checked += 1;
+                        let is_b123_raw = matches!(
+                            boundary,
+                            ImpactBoundary::B1Macro
+                                | ImpactBoundary::B2Trait
+                                | ImpactBoundary::B3Entry
+                        );
+                        let is_b123_checked = match boundary {
+                            ImpactBoundary::B1Macro => !mutants.skip_b1_macro_guard,
+                            ImpactBoundary::B2Trait => !mutants.skip_b2_trait_guard,
+                            ImpactBoundary::B3Entry => !mutants.skip_b3_entry_guard,
+                            _ => false,
+                        };
+                        let line_checked = line_shift && !mutants.skip_line_shift_guard;
+                        let ref_checked = ref_by_other && !mutants.skip_ref_file_guard;
+
+                        let (
+                            is_full,
+                            run_edited_clippy,
+                            run_rdep_clippy,
+                            run_direct_test,
+                            run_all_closure,
+                            run_doctest,
+                            run_harness,
+                        ) = if (event == CiEventKind::PushMain && !mutants.allow_scoped_on_main)
+                            || ref_checked
+                            || feat_uni
+                        {
+                            (true, true, true, true, true, true, true)
+                        } else if edit == ImpactEditKind::DocsOnly || edit == ImpactEditKind::DelTest {
+                            (false, false, false, false, false, false, false)
+                        } else if edit == ImpactEditKind::AddTest {
+                            (false, true, false, true, false, false, false)
+                        } else if edit == ImpactEditKind::NoChange && !line_checked {
+                            (false, true, false, false, false, false, false)
+                        } else if edit == ImpactEditKind::TestOnly
+                            && !line_checked
+                            && !is_b123_checked
+                        {
+                            (
+                                false,
+                                true,
+                                false,
+                                true,
+                                test_called_by_other && !mutants.skip_test_calling_test,
+                                false,
+                                false,
+                            )
+                        } else if edit == ImpactEditKind::BodyOnly
+                            && !line_checked
+                            && !is_b123_checked
+                        {
+                            (
+                                false,
+                                true,
+                                false,
+                                direct_reach,
+                                false,
+                                !mutants.skip_b4_doctest_guard,
+                                !mutants.skip_b4_harness_guard,
+                            )
+                        } else {
+                            (
+                                false,
+                                true,
+                                !mutants.skip_rdep_clippy_on_interface,
+                                true,
+                                true,
+                                true,
+                                true,
+                            )
+                        };
+
+                        if event == CiEventKind::PushMain && !is_full {
+                            return Err("Invariant violated: MainAlwaysFull".into());
+                        }
+
+                        let reachable_failure = match broken {
+                            ImpactBrokenKind::None => false,
+                            ImpactBrokenKind::RefFile => ref_by_other,
+                            ImpactBrokenKind::RdepClippy => edit == ImpactEditKind::Interface,
+                            ImpactBrokenKind::EditedClippy => {
+                                edit != ImpactEditKind::DocsOnly && edit != ImpactEditKind::DelTest
+                            }
+                            ImpactBrokenKind::DirectTest => {
+                                matches!(
+                                    edit,
+                                    ImpactEditKind::AddTest
+                                        | ImpactEditKind::TestOnly
+                                        | ImpactEditKind::Interface
+                                ) || (edit == ImpactEditKind::BodyOnly && direct_reach)
+                            }
+                            ImpactBrokenKind::BoundaryTest => {
+                                (edit == ImpactEditKind::NoChange && line_shift)
+                                    || (edit == ImpactEditKind::TestOnly && test_called_by_other)
+                                    || (edit == ImpactEditKind::BodyOnly
+                                        && (is_b123_raw || line_shift))
+                                    || edit == ImpactEditKind::Interface
+                            }
+                            ImpactBrokenKind::Doctest => {
+                                matches!(edit, ImpactEditKind::BodyOnly | ImpactEditKind::Interface)
+                                    && boundary == ImpactBoundary::B4Doctest
+                            }
+                            ImpactBrokenKind::HarnessTest => {
+                                matches!(edit, ImpactEditKind::BodyOnly | ImpactEditKind::Interface)
+                                    && boundary == ImpactBoundary::B4Harness
+                            }
+                        };
+
+                        let caught = match broken {
+                            ImpactBrokenKind::None => false,
+                            ImpactBrokenKind::RefFile => is_full,
+                            ImpactBrokenKind::RdepClippy => run_rdep_clippy,
+                            ImpactBrokenKind::EditedClippy => run_edited_clippy,
+                            ImpactBrokenKind::DirectTest => run_direct_test || run_all_closure,
+                            ImpactBrokenKind::BoundaryTest => run_all_closure,
+                            ImpactBrokenKind::Doctest => run_doctest || run_all_closure,
+                            ImpactBrokenKind::HarnessTest => run_harness || run_all_closure,
+                        };
+
+                        if reachable_failure && !caught {
+                            return Err("Invariant violated: NoFalseGreenImpact".into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(checked)
+}
+
+#[test]
+fn model_check_ci_impact_invariants_and_baits() {
+    let states = check_ci_impact_model(CiImpactMutants::default())
+        .expect("CiImpact TLA+ invariants must hold across all reachable states");
+    println!("CiImpact exhaustive check verified {states} states with 0 violations");
+    assert!(states >= 20_000, "unexpectedly small state space: {states}");
+
+    for (name, m, expected) in [
+        ("B1 macro", CiImpactMutants { skip_b1_macro_guard: true, ..Default::default() }, "Invariant violated: NoFalseGreenImpact"),
+        ("B2 trait", CiImpactMutants { skip_b2_trait_guard: true, ..Default::default() }, "Invariant violated: NoFalseGreenImpact"),
+        ("B3 entry", CiImpactMutants { skip_b3_entry_guard: true, ..Default::default() }, "Invariant violated: NoFalseGreenImpact"),
+        ("B4 doctest", CiImpactMutants { skip_b4_doctest_guard: true, ..Default::default() }, "Invariant violated: NoFalseGreenImpact"),
+        ("B4 harness", CiImpactMutants { skip_b4_harness_guard: true, ..Default::default() }, "Invariant violated: NoFalseGreenImpact"),
+        ("line shift", CiImpactMutants { skip_line_shift_guard: true, ..Default::default() }, "Invariant violated: NoFalseGreenImpact"),
+        ("test calling test", CiImpactMutants { skip_test_calling_test: true, ..Default::default() }, "Invariant violated: NoFalseGreenImpact"),
+        ("ref file", CiImpactMutants { skip_ref_file_guard: true, ..Default::default() }, "Invariant violated: NoFalseGreenImpact"),
+        ("rdep clippy", CiImpactMutants { skip_rdep_clippy_on_interface: true, ..Default::default() }, "Invariant violated: NoFalseGreenImpact"),
+        ("main full", CiImpactMutants { allow_scoped_on_main: true, ..Default::default() }, "Invariant violated: MainAlwaysFull"),
+    ] {
+        assert_eq!(
+            check_ci_impact_model(m).unwrap_err(),
+            expected,
+            "mutant bait `{name}` must be caught"
+        );
+    }
+}
