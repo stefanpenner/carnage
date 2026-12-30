@@ -48,6 +48,7 @@ It does not stub:
 - Never creates hardlinks (`clonefile` on APFS, `FICLONE` on Linux Btrfs/XFS, or isolated file copy).
 - [DepSeed.tla](specs/DepSeed.tla) and `model_check_dep_seed_invariants_and_baits` in [nemesis_tests.rs](../crates/carnage/src/nemesis_tests.rs) check 49,600 reachable states and 6 mutant baits with 0 violations.
 - [CiPlan.tla](specs/CiPlan.tla) and `model_check_ci_plan_invariants_and_baits` in [nemesis_tests.rs](../crates/carnage/src/nemesis_tests.rs) check 21,504 reachable CI states and 8 mutant baits (bootstrap SHA-256 verification, `main` always full, `include_str!` doc fail-closed, feature-unification fail-closed, doctest preservation, exit-code propagation, and seed env-key matching) with 0 violations.
+- [Cgr1.tla](specs/Cgr1.tla) and [cgr1_soundness.rs](../crates/carnage/tests/cgr1_soundness.rs) check 148,608 distinct states under `tlc` across 8 safety invariants and 8/8 killed mutants for lazy-sharded call-graph selection, GHCR `tree_sha` distribution, partial PR splicing, custom sections, and exported C roots. See [CGR1 Lazy-Sharded Call Graph Index](techniques/cgr1-call-graph-index.md) and [cgr1_nemesis_categorical.rs](../crates/carnage/tests/cgr1_nemesis_categorical.rs).
 
 ## 4. Verified Fault-Injection Matrix
 
