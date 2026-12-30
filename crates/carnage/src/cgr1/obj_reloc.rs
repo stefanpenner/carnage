@@ -309,6 +309,27 @@ fn elf_section_tag(prefix: &str, name: &str) -> String {
     s
 }
 
+fn is_elf_non_function_marker(name: &str, st_info: u8, is_exec: bool) -> bool {
+    let bind = st_info >> 4;
+    let st_type = st_info & 0x0f;
+    if bind != 0 || st_type != 0 {
+        return false;
+    }
+    // ARM/AArch64 ELF ABI mapping symbols (`$x`, `$d`, `$a`, `$t`, `$x.0`, `$d.1`, ...) mark
+    // instruction vs data spans inside every section and are never callable functions.
+    if matches!(name, "$x" | "$d" | "$a" | "$t")
+        || name.starts_with("$x.")
+        || name.starts_with("$d.")
+        || name.starts_with("$a.")
+        || name.starts_with("$t.")
+    {
+        return true;
+    }
+    // Local assembler basic-block labels (`.LBB0_1`, `.Ltmp0`, ...) inside executable sections
+    // belong to their enclosing function and must not trigger shared-section collapse.
+    is_exec && name.starts_with(".L")
+}
+
 fn decode_elf_symbols(
     bytes: &[u8],
     sym_sec: &ElfSec,
@@ -337,8 +358,10 @@ fn decode_elf_symbols(
             read_cstr(strtab, st_name)
         };
         if st_shndx > 0 && st_shndx < secs.len() && !name.is_empty() && st_type != 3 && st_type != 4 {
-            let sname = &secs[st_shndx].name;
-            if !is_ignorable_debug_section(sname) {
+            let sec = &secs[st_shndx];
+            let sname = &sec.name;
+            let is_exec = (sec.sh_flags & 0x4) != 0;
+            if !is_ignorable_debug_section(sname) && !is_elf_non_function_marker(&name, st_info, is_exec) {
                 let mut flags = 0u32;
                 if is_data_section(sname) {
                     flags |= NODE_FLAG_VTABLE_DATA;

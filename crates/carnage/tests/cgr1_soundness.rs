@@ -170,7 +170,7 @@ fn build_synthetic_elf64_rel(
     out.extend_from_slice(&shstr);
 
     // Align shoff to 8 bytes.
-    while out.len() % 8 != 0 {
+    while !out.len().is_multiple_of(8) {
         out.push(0);
     }
     let shoff = out.len() as u64;
