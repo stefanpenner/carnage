@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ci::scope::{
     WorkspaceGraph, any_crate_includes_doc_files, any_cross_crate_source_consumer,
-    any_file_references_rs, collect_crate_rs_files, is_doc_path, load_workspace_graph,
-    read_pr_diff_entries,
+    any_file_includes_or_paths_rs, any_file_references_rs, collect_crate_rs_files, is_doc_path,
+    load_workspace_graph, read_pr_diff_entries,
 };
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
 use format::{
@@ -261,27 +261,51 @@ fn ingest_crate_rs_file(
     }
 }
 
-fn ingest_crate_dir(root: &Path, graph: &WorkspaceGraph, crate_name: &str, tg: &mut TokenGraph) {
-    let Some(mdir) = graph.manifest_dirs.get(crate_name) else {
-        return;
-    };
-    let rs_files = match collect_crate_rs_files(mdir) {
-        Ok(f) => f,
+fn collect_subdir_rs(
+    mdir: &Path,
+    sub: &str,
+    crate_name: &str,
+    out: &mut Vec<PathBuf>,
+    tg: &mut TokenGraph,
+) -> bool {
+    let dir = mdir.join(sub);
+    if !dir.is_dir() {
+        return true;
+    }
+    match collect_crate_rs_files(&dir) {
+        Ok(mut f) => {
+            out.append(&mut f);
+            true
+        }
         Err(e) => {
             tg.record_crate_boundary(
                 crate_name,
                 BoundaryWitness {
                     boundary: BoundaryKind::HiddenSyntax,
                     symbol: crate_name.to_string(),
-                    file: mdir.display().to_string(),
+                    file: dir.display().to_string(),
                     line: 1,
                     chain: vec![crate_name.to_string()],
                     detail: format!("failed walking crate files: {e}"),
                 },
             );
-            return;
+            false
         }
+    }
+}
+
+fn ingest_crate_dir(root: &Path, graph: &WorkspaceGraph, crate_name: &str, tg: &mut TokenGraph) {
+    let Some(mdir) = graph.manifest_dirs.get(crate_name) else {
+        return;
     };
+    let mut rs_files = Vec::new();
+    if !collect_subdir_rs(mdir, "src", crate_name, &mut rs_files, tg)
+        || !collect_subdir_rs(mdir, "tests", crate_name, &mut rs_files, tg)
+    {
+        return;
+    }
+    rs_files.sort();
+    rs_files.dedup();
     for rs in &rs_files {
         ingest_crate_rs_file(root, graph, crate_name, rs, tg);
     }
@@ -320,7 +344,6 @@ fn build_scoped_crates_report(
 ) -> ImpactReport {
     let packages: Vec<String> = closure.iter().cloned().collect();
     let skipped_packages: Vec<String> = graph.members.difference(closure).cloned().collect();
-    let targets = scoped_crate_targets(graph, &packages);
     let mut witnesses: Vec<WitnessEntry> = packages
         .iter()
         .map(|p| WitnessEntry {
@@ -338,6 +361,23 @@ fn build_scoped_crates_report(
         target: format!("pkg:{sp}"),
         reason: "not in reverse-dependency closure".into(),
     }));
+    // When every workspace member is in closure, emit `full` (`--workspace`) so Cargo keeps
+    // workspace feature unification and hits the Registry-Only CoW Seed without recompiling deps.
+    if closure.len() >= graph.members.len() {
+        return ImpactReport {
+            mode: ImpactMode::Full,
+            fast_lane: false,
+            targets: vec!["full".into()],
+            affected: packages,
+            packages: Vec::new(),
+            skipped_packages: Vec::new(),
+            files,
+            boundary_hit,
+            witnesses,
+            reason,
+        };
+    }
+    let targets = scoped_crate_targets(graph, &packages);
     ImpactReport {
         mode: ImpactMode::ScopedCrates,
         fast_lane: false,
@@ -809,6 +849,23 @@ fn evaluate_entries_against_graph(
     };
 
     let classified = classify_modified_rs_files(root, graph, base_sha, Some(head_rev), entries);
+    // Sound guard: if another file (e.g. a bin target with `#[path = "../foo.rs"]`) directly
+    // includes or `#[path]`-imports an edited `.rs` file, fail closed to crate closure / full.
+    if let Some(ref_rel) = entries
+        .iter()
+        .map(|(_, rel)| rel)
+        .find(|rel| !is_doc_path(rel) && any_file_includes_or_paths_rs(root, graph, &root.join(rel)))
+    {
+        let witness = BoundaryWitness {
+            boundary: BoundaryKind::HiddenSyntax,
+            symbol: ref_rel.clone(),
+            file: ref_rel.clone(),
+            line: 1,
+            chain: vec![ref_rel.clone()],
+            detail: "edited file is referenced via #[path] or include! by another target".into(),
+        };
+        return build_scoped_crates_report(graph, &closure, classified.summaries, Some(witness), None);
+    }
     if let Some(existing) = precomputed_tg {
         if let Some(w) = check_head_overlay_boundaries(
             root, graph, head_rev, entries, &closure, &classified.line_count_changed_files,

@@ -273,27 +273,37 @@ fn build_no_run_invocations(plan: &TargetPlan, is_release: bool) -> Vec<Vec<Stri
     crates.extend(plan.test_integ_exact.keys().map(|(c, _)| c));
 
     let mut invs = Vec::new();
+    // Combine all whole-crate (`test:<pkg>:all`) packages into 1 Cargo invocation to preserve feature unification.
+    if !plan.test_all.is_empty() {
+        let mut extra = Vec::with_capacity(plan.test_all.len() * 2);
+        for c in &plan.test_all {
+            extra.push("-p".into());
+            extra.push(c.clone());
+        }
+        invs.push(base(&extra));
+    }
     for c in crates {
+        if plan.test_all.contains(c) {
+            continue;
+        }
         let mut extra = vec!["-p".into(), c.clone()];
-        if !plan.test_all.contains(c) {
-            if plan.test_lib_all.contains(c) || plan.test_lib_exact.contains_key(c) {
-                extra.push("--lib".into());
+        if plan.test_lib_all.contains(c) || plan.test_lib_exact.contains_key(c) {
+            extra.push("--lib".into());
+        }
+        let mut integs = BTreeSet::new();
+        for (pkg, t) in &plan.test_integ_all {
+            if pkg == c {
+                integs.insert(t.clone());
             }
-            let mut integs = BTreeSet::new();
-            for (pkg, t) in &plan.test_integ_all {
-                if pkg == c {
-                    integs.insert(t.clone());
-                }
+        }
+        for (pkg, t) in plan.test_integ_exact.keys() {
+            if pkg == c {
+                integs.insert(t.clone());
             }
-            for (pkg, t) in plan.test_integ_exact.keys() {
-                if pkg == c {
-                    integs.insert(t.clone());
-                }
-            }
-            for t in integs {
-                extra.push("--test".into());
-                extra.push(t);
-            }
+        }
+        for t in integs {
+            extra.push("--test".into());
+            extra.push(t);
         }
         invs.push(base(&extra));
     }
@@ -487,35 +497,52 @@ fn compile_test_binaries(
     (stage, state.compiled, state.crate_bins)
 }
 
-fn build_clippy_invocations(plan: &TargetPlan, is_release: bool) -> Vec<(String, Vec<String>)> {
-    let make = |extra: &[&str]| {
+fn build_clippy_invocations(plan: &TargetPlan, is_release: bool) -> Vec<(Vec<String>, Vec<String>)> {
+    let make = |extra: &[String]| {
         let mut args = vec!["clippy".to_string()];
         if is_release {
             args.push("--release".into());
         }
-        args.extend(extra.iter().map(|s| (*s).to_string()));
+        args.extend(extra.iter().cloned());
         args.extend(["--".into(), "-D".into(), "warnings".into()]);
         args
     };
     if plan.full {
-        return vec![("full".into(), make(&["--workspace", "--all-targets"]))];
+        return vec![(vec!["full".into()], make(&["--workspace".into(), "--all-targets".into()]))];
     }
-    let mut invs: Vec<(String, Vec<String>)> = plan
-        .clippy_all
-        .iter()
-        .map(|pkg| (format!("clippy:{pkg}"), make(&["-p", pkg, "--all-targets"])))
-        .collect();
+    let mut invs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    // Combine all whole-crate (`clippy:<pkg>`) packages into 1 Cargo invocation.
+    if !plan.clippy_all.is_empty() {
+        let labels: Vec<String> = plan.clippy_all.iter().map(|pkg| format!("clippy:{pkg}")).collect();
+        let mut extra = Vec::with_capacity(plan.clippy_all.len() * 2 + 1);
+        for pkg in &plan.clippy_all {
+            extra.push("-p".into());
+            extra.push(pkg.clone());
+        }
+        extra.push("--all-targets".into());
+        invs.push((labels, make(&extra)));
+    }
     invs.extend(
         plan.clippy_lib
             .iter()
             .filter(|pkg| !plan.clippy_all.contains(*pkg))
-            .map(|pkg| (format!("clippy:{pkg}:lib"), make(&["-p", pkg, "--lib"]))),
+            .map(|pkg| {
+                (
+                    vec![format!("clippy:{pkg}:lib")],
+                    make(&["-p".into(), pkg.clone(), "--lib".into()]),
+                )
+            }),
     );
     invs.extend(
         plan.clippy_test
             .iter()
             .filter(|(pkg, _)| !plan.clippy_all.contains(pkg))
-            .map(|(pkg, t)| (format!("clippy:{pkg}:test:{t}"), make(&["-p", pkg, "--test", t]))),
+            .map(|(pkg, t)| {
+                (
+                    vec![format!("clippy:{pkg}:test:{t}")],
+                    make(&["-p".into(), pkg.clone(), "--test".into(), t.clone()]),
+                )
+            }),
     );
     invs
 }
@@ -620,7 +647,7 @@ fn run_one_clippy(
 
 fn run_clippy_batch(
     root: &Path,
-    invs: &[(String, Vec<String>)],
+    invs: &[(Vec<String>, Vec<String>)],
     rustflags: &str,
     disable_incr: bool,
 ) -> ClippyOutcome {
@@ -628,13 +655,14 @@ fn run_clippy_batch(
     let (mut ok, mut code) = (true, 0);
     let (mut passed, mut failed) = (Vec::new(), Vec::new());
     let mut logs = String::new();
-    for (lbl, args) in invs {
-        match run_one_clippy(root, lbl, args, rustflags, disable_incr, &mut logs) {
-            Ok(()) => passed.push(lbl.clone()),
+    for (lbls, args) in invs {
+        let first_lbl = lbls.first().map_or("clippy", String::as_str);
+        match run_one_clippy(root, first_lbl, args, rustflags, disable_incr, &mut logs) {
+            Ok(()) => passed.extend(lbls.iter().cloned()),
             Err(c) => {
                 ok = false;
                 code = c;
-                failed.push(lbl.clone());
+                failed.extend(lbls.iter().cloned());
             }
         }
     }
@@ -950,5 +978,25 @@ mod tests {
             pkg_name_from_id("carnage 0.3.2 (path+file:///tmp/ws/crates/carnage)"),
             "carnage"
         );
+    }
+
+    #[test]
+    fn combines_multi_crate_test_all_and_clippy_all_into_single_cargo_call() {
+        let labels = vec![
+            "test:a:all".into(),
+            "test:b:all".into(),
+            "clippy:a".into(),
+            "clippy:b".into(),
+        ];
+        let p = TargetPlan::parse(&labels);
+        let test_invs = build_no_run_invocations(&p, false);
+        assert_eq!(test_invs.len(), 1, "must combine test_all crates into 1 cargo call: {test_invs:?}");
+        assert!(test_invs[0].windows(2).any(|w| w == ["-p", "a"]));
+        assert!(test_invs[0].windows(2).any(|w| w == ["-p", "b"]));
+
+        let clippy_invs = build_clippy_invocations(&p, false);
+        assert_eq!(clippy_invs.len(), 1, "must combine clippy_all crates into 1 cargo call: {clippy_invs:?}");
+        assert!(clippy_invs[0].1.windows(2).any(|w| w == ["-p", "a"]));
+        assert!(clippy_invs[0].1.windows(2).any(|w| w == ["-p", "b"]));
     }
 }

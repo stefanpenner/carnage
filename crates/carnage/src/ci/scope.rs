@@ -469,6 +469,24 @@ pub(crate) fn any_cross_crate_source_consumer(
     })
 }
 
+/// Checks whether any other workspace `.rs` file references `target_path` via explicit
+/// `#[path = "..."]` or `include!("...")` (without flagging normal `mod <stem>;` declarations).
+pub(crate) fn any_file_includes_or_paths_rs(
+    root: &Path,
+    graph: &WorkspaceGraph,
+    target_path: &Path,
+) -> bool {
+    let canon_target = resolve_asset_path(root, &target_path.to_string_lossy());
+    scan_workspace_assets(root, graph, true, &mut |rs, scan| {
+        let rs_canon = fs::canonicalize(rs).unwrap_or_else(|_| rs.to_path_buf());
+        if rs_canon == canon_target {
+            return false;
+        }
+        scan.unresolved_path_attr
+            || scan.includes.iter().chain(&scan.path_attrs).any(|p| *p == canon_target)
+    })
+}
+
 /// Fail-closed check: returns `true` if ANY workspace `.rs` file references `target_path`
 /// via `include!`/`#[path]`, or declares `mod <stem>;` in the same directory.
 pub(crate) fn any_file_references_rs(
