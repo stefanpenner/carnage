@@ -18,7 +18,7 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v7
-      - uses: stefanpenner/carnage@v0.4.0
+      - uses: stefanpenner/carnage@v0.4.1
         id: carnage
         with:
           rustflags: -D warnings
