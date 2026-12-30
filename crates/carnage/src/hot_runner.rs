@@ -93,12 +93,14 @@ enum ShadowRustflags {
 
 fn flag_conflicts_with_shadow(flag: &str) -> bool {
     let f = flag.trim();
-    f == "embed-bitcode=yes"
-        || f == "-Cembed-bitcode=yes"
-        || f == "lto"
-        || f == "-Clto"
-        || f.starts_with("lto=")
-        || f.starts_with("-Clto=")
+    let cg = f
+        .strip_prefix("--codegen=")
+        .or_else(|| f.strip_prefix("-C"))
+        .unwrap_or(f);
+    cg == "embed-bitcode=yes"
+        || cg == "panic=abort"
+        || cg == "lto"
+        || cg.starts_with("lto=")
         || f.starts_with("codegen-backend=")
         || f.starts_with("-Zcodegen-backend=")
 }
@@ -479,24 +481,66 @@ fn ensure_no_cargo_config_rustflags(workspace_root: &Path) -> Result<(), String>
     Ok(())
 }
 
+/// Locate the `rustc` target libdir (for the exact toolchain used by the shadow build)
+/// and verify it contains a dynamic `libstd-*.{dylib,so}` so shadow `cdylib`s link the
+/// SAME shared `libstd` runtime and unwind panics across patch boundaries cleanly.
+fn rustc_target_libdir(use_nightly: bool) -> Option<PathBuf> {
+    let mut cmd = Command::new("rustc");
+    if use_nightly {
+        cmd.arg("+nightly");
+    }
+    let out = cmd.args(["--print", "target-libdir"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    if !dir.is_dir() {
+        return None;
+    }
+    let ext = if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
+    let has_shared_std = fs::read_dir(&dir).ok()?.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("libstd-") && name.ends_with(&format!(".{ext}"))
+    });
+    has_shared_std.then_some(dir)
+}
+
 fn apply_shadow_rustflags(
     cmd: &mut Command,
     workspace_root: &Path,
     use_cranelift: bool,
+    use_nightly: bool,
 ) -> Result<(), String> {
     ensure_no_cargo_config_rustflags(workspace_root)?;
     let existing_rf = std::env::var("RUSTFLAGS").ok();
     let existing_enc = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
+    let target_libdir = rustc_target_libdir(use_nightly).ok_or_else(|| {
+        "cannot locate shared dynamic libstd in rustc target-libdir; failing closed to cargo test"
+            .to_string()
+    })?;
     match build_shadow_rustflags(
         use_cranelift,
         existing_rf.as_deref(),
         existing_enc.as_deref(),
     )? {
-        ShadowRustflags::Rustflags(flags) => {
+        ShadowRustflags::Rustflags(mut flags) => {
+            flags.push_str(&format!(
+                " -C prefer-dynamic -C link-arg=-Wl,-rpath,{}",
+                target_libdir.display()
+            ));
             cmd.env_remove("CARGO_ENCODED_RUSTFLAGS")
                 .env("RUSTFLAGS", flags);
         }
-        ShadowRustflags::EncodedRustflags(flags) => {
+        ShadowRustflags::EncodedRustflags(mut flags) => {
+            flags.push_str(&format!(
+                "\x1f-C\x1fprefer-dynamic\x1f-C\x1flink-arg=-Wl,-rpath,{}",
+                target_libdir.display()
+            ));
             cmd.env_remove("RUSTFLAGS")
                 .env("CARGO_ENCODED_RUSTFLAGS", flags);
         }
@@ -610,6 +654,19 @@ fn resolve_in_items(
                         "function {qual_fn} has non-Rust ABI and is not patch-eligible"
                     ));
                 }
+                if !f.sig.generics.params.is_empty() || f.sig.generics.where_clause.is_some() {
+                    return Err(format!(
+                        "function {qual_fn} has generic or lifetime parameters and is not patch-eligible"
+                    ));
+                }
+                if f.attrs
+                    .iter()
+                    .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+                {
+                    return Err(format!(
+                        "function {qual_fn} has #[cfg] attribute and is not patch-eligible"
+                    ));
+                }
                 check_fn_isolation_eligibility(f)
                     .map_err(|r| format!("function {qual_fn} is not patch-eligible: {r}"))?;
                 return Ok(f.clone());
@@ -682,6 +739,12 @@ fn copy_src_assets(src_dir: &Path, dst_src_dir: &Path) {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
+        if matches!(
+            name.to_string_lossy().as_ref(),
+            "Cargo.toml" | "Cargo.lock" | "target" | ".git" | ".carnage"
+        ) {
+            continue;
+        }
         let dst = dst_src_dir.join(&name);
         if path.is_dir() {
             let _ = fs::create_dir_all(&dst);
@@ -701,15 +764,92 @@ fn sanitize_member_manifest(raw: &str) -> String {
     sanitize_member_manifest_with_dev_deps(raw, &BTreeSet::new())
 }
 
+fn toml_bracket_delta(line: &str) -> isize {
+    let mut delta = 0isize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in strip_toml_comment(line).chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '{' | '[' => delta += 1,
+            '}' | ']' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+fn manifest_is_proc_macro_or_non_rust_lib(raw: &str) -> bool {
+    let mut in_lib = false;
+    for raw_line in raw.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_lib = line == "[lib]";
+            continue;
+        }
+        if in_lib && let Some((k, v)) = split_unquoted_eq(line) {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "proc-macro" && val == "true" {
+                return true;
+            }
+            if key == "crate-type"
+                && !val.contains("\"lib\"")
+                && !val.contains("\"rlib\"")
+                && !val.contains("'lib'")
+                && !val.contains("'rlib'")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<String>) -> String {
     let mut existing_deps = BTreeSet::new();
-    let mut dev_dep_lines = Vec::new();
+    let mut dev_dep_entries: Vec<(String, String)> = Vec::new();
     let mut in_deps = false;
     let mut in_dev_deps = false;
     let mut has_deps_section = false;
+    let mut pending_dev: Option<(String, String, isize)> = None;
 
     for line in raw.lines() {
-        let trimmed = line.trim();
+        let trimmed = strip_toml_comment(line).trim();
+        if let Some((key, mut buf, mut depth)) = pending_dev.take() {
+            buf.push('\n');
+            buf.push_str(line);
+            depth += toml_bracket_delta(line);
+            if depth > 0 {
+                pending_dev = Some((key, buf, depth));
+            } else if !cyclic_deps.contains(&key) {
+                dev_dep_entries.push((key, buf));
+            }
+            continue;
+        }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             in_deps = trimmed == "[dependencies]";
             in_dev_deps = trimmed == "[dev-dependencies]";
@@ -724,23 +864,33 @@ fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<Stri
             }
             continue;
         }
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() {
             continue;
         }
-        if let Some((k, _)) = trimmed.split_once('=') {
-            let key = k.trim();
+        if let Some((k, _)) = split_unquoted_eq(trimmed) {
+            let key = k.trim().trim_matches('"').trim_matches('\'');
             if in_deps {
                 existing_deps.insert(key.to_string());
-            } else if in_dev_deps && !cyclic_deps.contains(key) {
-                dev_dep_lines.push((key.to_string(), line.to_string()));
+            } else if in_dev_deps {
+                let depth = toml_bracket_delta(line);
+                if depth > 0 {
+                    pending_dev = Some((key.to_string(), line.to_string(), depth));
+                } else if !cyclic_deps.contains(key) {
+                    dev_dep_entries.push((key.to_string(), line.to_string()));
+                }
             }
         }
     }
+    if let Some((key, buf, _)) = pending_dev.take()
+        && !cyclic_deps.contains(&key)
+    {
+        dev_dep_entries.push((key, buf));
+    }
 
-    let extra_deps: Vec<String> = dev_dep_lines
+    let extra_deps: Vec<String> = dev_dep_entries
         .into_iter()
         .filter(|(k, _)| !existing_deps.contains(k))
-        .map(|(_, line)| line)
+        .map(|(_, entry)| entry)
         .collect();
 
     let mut out = String::with_capacity(raw.len() + 256);
@@ -773,6 +923,8 @@ fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<Stri
                 }
                 continue;
             }
+            let is_target_dev_deps =
+                trimmed.starts_with("[target.") && trimmed.contains(".dev-dependencies");
             skip_section = matches!(
                 trimmed,
                 "[[example]]"
@@ -781,7 +933,8 @@ fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<Stri
                     | "[[test]]"
                     | "[dev-dependencies]"
                     | "[workspace]"
-            ) || trimmed.starts_with("[workspace.")
+            ) || is_target_dev_deps
+                || trimmed.starts_with("[workspace.")
                 || trimmed.starts_with("[patch.")
                 || trimmed.starts_with("[profile.");
             if !skip_section {
@@ -863,8 +1016,8 @@ fn rewrite_member_dep_paths(raw: &str, manifest_dir: &Path, state: &WorkspaceSta
     out
 }
 
-/// Extract `[workspace.package]`, `[workspace.dependencies]`, and `[patch.*]` sections
-/// from the real root `Cargo.toml`, rewriting relative `path = "..."` entries to absolute paths.
+/// Extract `[workspace.package]`, `[workspace.dependencies]`, `[workspace.lints*]`, and `[patch.*]`
+/// sections from the real root `Cargo.toml`, rewriting relative `path = "..."` entries to absolute paths.
 fn extract_root_workspace_sections(root: &Path) -> String {
     let Ok(raw) = fs::read_to_string(root.join("Cargo.toml")) else {
         return String::new();
@@ -876,6 +1029,8 @@ fn extract_root_workspace_sections(root: &Path) -> String {
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             keep = trimmed == "[workspace.package]"
                 || trimmed == "[workspace.dependencies]"
+                || trimmed == "[workspace.lints]"
+                || trimmed.starts_with("[workspace.lints.")
                 || trimmed.starts_with("[patch.");
         }
         if keep {
@@ -917,10 +1072,87 @@ impl Drop for HotRunner {
     }
 }
 
+fn toml_sets_dev_panic_abort(raw: &str) -> bool {
+    let mut section: Vec<String> = Vec::new();
+    for raw_line in raw.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = line.trim_matches(|c| c == '[' || c == ']').trim();
+            section = parse_toml_key_segments(header).unwrap_or_default();
+            continue;
+        }
+        if let Some((lhs, rhs)) = split_unquoted_eq(line)
+            && let Some(key_segs) = parse_toml_key_segments(lhs)
+        {
+            let mut full = section.clone();
+            full.extend(key_segs);
+            let is_dev_panic = full.len() == 3
+                && full[0] == "profile"
+                && (full[1] == "dev" || full[1] == "test")
+                && full[2] == "panic";
+            if is_dev_panic && rhs.trim().trim_matches('"').trim_matches('\'') == "abort" {
+                return true;
+            }
+            let is_dev_table =
+                full.len() == 2 && full[0] == "profile" && (full[1] == "dev" || full[1] == "test");
+            if is_dev_table
+                && let Some(inner) = rhs.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+            {
+                for entry in inner.split(',') {
+                    if let Some((k, v)) = split_unquoted_eq(entry)
+                        && k.trim().trim_matches('"').trim_matches('\'') == "panic"
+                        && v.trim().trim_matches('"').trim_matches('\'') == "abort"
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn workspace_dev_panic_is_abort(root: &Path) -> bool {
+    for var in ["CARGO_PROFILE_DEV_PANIC", "CARGO_PROFILE_TEST_PANIC"] {
+        if std::env::var(var).is_ok_and(|v| v.trim().eq_ignore_ascii_case("abort")) {
+            return true;
+        }
+    }
+    let mut candidates = vec![
+        root.join("Cargo.toml"),
+        root.join(".cargo").join("config.toml"),
+        root.join(".cargo").join("config"),
+    ];
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+    {
+        candidates.push(cargo_home.join("config.toml"));
+        candidates.push(cargo_home.join("config"));
+    }
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(&path)
+            && toml_sets_dev_panic_abort(&raw)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl HotRunner {
     /// Build (once per interface hash) and dlopen the shadow hot-runner dylib inside `<cache_dir>/hot_runner/`.
     pub fn build_and_load(state: &WorkspaceState) -> Result<Self, String> {
         ensure_no_cargo_config_rustflags(&state.root)?;
+        if workspace_dev_panic_is_abort(&state.root) {
+            return Err(
+                "workspace uses panic = \"abort\" in dev/test profile; HotRunner fails closed to cargo test"
+                    .into(),
+            );
+        }
         let shadow_root = crate::workspace::ensure_cache_dir(&state.root)?.join("hot_runner");
         let crates_dir = shadow_root.join("crates");
         fs::create_dir_all(&crates_dir).map_err(|e| format!("create hot_runner dir: {e}"))?;
@@ -961,47 +1193,81 @@ impl HotRunner {
             fs::write(&dst_toml, rewritten)
                 .map_err(|e| format!("write {}: {e}", dst_toml.display()))?;
 
-            // Copy build.rs if the crate uses a build script.
+            // Copy build script(s) if the crate uses a build script (default or custom `build = "..."`).
             let src_build_rs = cinfo.manifest_dir.join("build.rs");
             if src_build_rs.is_file() {
                 let _ = fs::copy(&src_build_rs, dst_crate_dir.join("build.rs"));
             }
+            for bs in &cinfo.build_script_paths {
+                if let Ok(rel) = bs.strip_prefix(&cinfo.manifest_dir) {
+                    let dst_bs = dst_crate_dir.join(rel);
+                    if let Some(parent) = dst_bs.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::copy(bs, dst_bs);
+                }
+            }
 
-            // Copy & instrument src/lib.rs (and any sibling .rs files)
+            let is_non_linkable_lib = manifest_is_proc_macro_or_non_rust_lib(&raw_toml);
+
+            // Copy & instrument crate lib root (preserving custom `[lib] path = "..."` when set).
+            let lib_rel = cinfo
+                .src_root
+                .strip_prefix(&cinfo.manifest_dir)
+                .unwrap_or_else(|_| Path::new("src/lib.rs"));
+            let dst_lib_path = dst_crate_dir.join(lib_rel);
+            if let Some(parent) = dst_lib_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
             let lib_src = fs::read_to_string(&cinfo.src_root)
                 .map_err(|e| format!("read {}: {e}", cinfo.src_root.display()))?;
-            let transformed = transform_crate_lib(
-                crate_name,
-                &cinfo.lib_name,
-                &lib_src,
-                &mut patch_arms,
-                &mut test_arms,
-                &mut patchable_fns,
-                &mut registered_tests,
-            )?;
-            fs::write(dst_src_dir.join("lib.rs"), transformed)
-                .map_err(|e| format!("write shadow lib.rs: {e}"))?;
+            let sibling_impure = cinfo.rs_files.iter().any(|rs| {
+                rs != &cinfo.src_root
+                    && fs::read_to_string(rs)
+                        .ok()
+                        .and_then(|s| syn::parse_file(&s).ok())
+                        .is_some_and(|f| crate::test_purity::file_root_impurity(&f).is_some())
+            });
+            let transformed = if is_non_linkable_lib {
+                lib_src
+            } else {
+                transform_crate_lib(
+                    crate_name,
+                    &cinfo.lib_name,
+                    &lib_src,
+                    &mut patch_arms,
+                    &mut test_arms,
+                    &mut patchable_fns,
+                    &mut registered_tests,
+                    !sibling_impure,
+                )?
+            };
+            fs::write(&dst_lib_path, transformed)
+                .map_err(|e| format!("write shadow {}: {e}", dst_lib_path.display()))?;
 
             // Copy any other .rs files verbatim, preserving nested module subdirectory layout.
             let src_dir = cinfo.src_root.parent().unwrap_or(&cinfo.manifest_dir);
+            let dst_lib_dir = dst_lib_path.parent().unwrap_or(&dst_src_dir);
             for rs in &cinfo.rs_files {
                 if rs != &cinfo.src_root {
                     if let Ok(rel) = rs.strip_prefix(src_dir) {
-                        let dst_file = dst_src_dir.join(rel);
+                        let dst_file = dst_lib_dir.join(rel);
                         if let Some(parent) = dst_file.parent() {
                             let _ = fs::create_dir_all(parent);
                         }
                         let _ = fs::copy(rs, dst_file);
                     } else if let Some(fname) = rs.file_name() {
-                        let _ = fs::copy(rs, dst_src_dir.join(fname));
+                        let _ = fs::copy(rs, dst_lib_dir.join(fname));
                     }
                 }
             }
             // Copy non-.rs assets (e.g. JSON/TOML/data files used by `include_str!` / `include_bytes!`).
-            copy_src_assets(src_dir, &dst_src_dir);
+            copy_src_assets(src_dir, dst_lib_dir);
 
             member_paths.push(format!("    \"{rel_crate_dir}\","));
-            harness_deps.push(format!("{crate_name} = {{ path = \"../{crate_name}\" }}"));
+            if !is_non_linkable_lib {
+                harness_deps.push(format!("{crate_name} = {{ path = \"../{crate_name}\" }}"));
+            }
         }
 
         // Remove stale legacy `__brs_*` shadow crates if present from older runs.
@@ -1015,7 +1281,7 @@ impl HotRunner {
         member_paths.push("    \"crates/__carnage_harness\",".to_string());
 
         let harness_toml = format!(
-            "[package]\nname = \"__carnage_harness\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n{}\n",
+            "[package]\nname = \"__carnage_harness\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[lints]\n\n[dependencies]\n{}\n",
             harness_deps.join("\n")
         );
         fs::write(harness_dir.join("Cargo.toml"), harness_toml)
@@ -1104,6 +1370,7 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 &mut build_cmd,
                 &state.root,
                 backend != CraneliftBackend::None,
+                backend == CraneliftBackend::NightlyToolchain,
             )?;
             let shadow_target = shadow_root.join("target");
             let _ = crate::seed::try_seed_if_empty(&state.root, &shadow_target, "debug");
@@ -1215,6 +1482,16 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         let lib_src = fs::read_to_string(&cinfo.src_root)
             .map_err(|e| format!("read {}: {e}", cinfo.src_root.display()))?;
         let (fn_path, item_fn) = resolve_patch_fn_item(crate_name, &lib_src, src_dir, qual_fn)?;
+        let parsed_lib = syn::parse_file(&lib_src)
+            .map_err(|e| format!("parse {}: {e}", cinfo.src_root.display()))?;
+        if let Some(imp) = crate::test_purity::patch_fn_impurity(&parsed_lib, &item_fn) {
+            return Err(format!(
+                "patched fn {qual_fn} has host effect ({}); failing closed to cargo test",
+                imp.as_str()
+            ));
+        }
+        let shadows_scalar = crate::test_purity::file_shadows_scalar_primitives(&parsed_lib)
+            || crate::test_purity::block_shadows_scalar_primitives(&item_fn.block);
 
         let shadow_root = crate::workspace::ensure_cache_dir(&state.root)?.join("hot_runner");
         let dst_crate_dir = shadow_root.join("crates").join(crate_name);
@@ -1228,7 +1505,15 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         // Match the exact ABI expected by `transform_crate_lib`:
         // - Scalar functions use `extern "C" fn` slots -> emit an `extern "C"` forwarding shim.
         // - Non-scalar functions use native `extern "Rust" fn` slots -> export fn pointer directly.
-        let getter_block = if let Some((param_names, param_types, ret_ty)) = scalar_fn_sig(&item_fn) {
+        // Rust Edition 2024+ requires `#[unsafe(no_mangle)]` instead of `#[no_mangle]`.
+        let no_mangle_attr = if cinfo.edition.parse::<u32>().unwrap_or(2021) >= 2024 {
+            "#[unsafe(no_mangle)]"
+        } else {
+            "#[no_mangle]"
+        };
+        let getter_block = if !shadows_scalar
+            && let Some((param_names, param_types, ret_ty)) = scalar_fn_sig(&item_fn)
+        {
             let shim_name = format!("__carnage_patch_c_shim_{seq}");
             let params_decl: Vec<String> = param_names
                 .iter()
@@ -1237,26 +1522,67 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 .collect();
             let call_args = param_names.join(", ");
             format!(
-                "extern \"C\" fn {shim_name}({}) -> {ret_ty} {{\n    {fn_path}({call_args})\n}}\n\n#[no_mangle]\npub extern \"C\" fn {sym_name}() -> usize {{\n    {shim_name} as *const () as usize\n}}",
+                "#[doc(hidden)]\n#[allow(missing_docs, non_snake_case, dead_code, unused)]\nextern \"C-unwind\" fn {shim_name}({}) -> {ret_ty} {{\n    {fn_path}({call_args})\n}}\n\n#[doc(hidden)]\n#[allow(missing_docs, non_snake_case, dead_code, unused)]\n{no_mangle_attr}\npub extern \"C\" fn {sym_name}() -> usize {{\n    {shim_name} as *const () as usize\n}}",
                 params_decl.join(", ")
             )
         } else {
             format!(
-                "#[no_mangle]\npub extern \"C\" fn {sym_name}() -> usize {{\n    {fn_path} as *const () as usize\n}}"
+                "#[doc(hidden)]\n#[allow(missing_docs, non_snake_case, dead_code, unused)]\n{no_mangle_attr}\npub extern \"C\" fn {sym_name}() -> usize {{\n    {fn_path} as *const () as usize\n}}"
             )
         };
 
-        // Write the un-instrumented edited lib.rs plus the ABI-matched getter returning the fn ptr.
-        let patched_lib = format!("{lib_src}\n\n{getter_block}\n");
-        fs::write(dst_src_dir.join("lib.rs"), patched_lib)
-            .map_err(|e| format!("write patch lib.rs: {e}"))?;
+        // Write the un-instrumented edited crate root plus the ABI-matched getter returning the fn ptr.
+        let lib_rel = cinfo
+            .src_root
+            .strip_prefix(&cinfo.manifest_dir)
+            .unwrap_or_else(|_| Path::new("src/lib.rs"));
+        let dst_lib_path = dst_crate_dir.join(lib_rel);
+        if let Some(parent) = dst_lib_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        // Strip `#![forbid(unsafe_code)]` / `#![deny(unsafe_code)]` in the shadow patch copy
+        // ONLY so Edition 2024 `#[unsafe(no_mangle)]` compiles cleanly without mutating real code,
+        // and silence unused lints on `#[cfg(test)]` items (compiled with `--cfg test` without
+        // `--test`, so `#[test]` fns are not test roots in the patch dylib).
+        let mut sanitized_lib_src = String::new();
+        for attr in &parsed_lib.attrs {
+            let attr_str = attr.to_token_stream().to_string();
+            if attr_str.contains("unsafe_code")
+                && (attr_str.contains("forbid") || attr_str.contains("deny"))
+            {
+                continue;
+            }
+            sanitized_lib_src.push_str(&attr_str);
+            sanitized_lib_src.push('\n');
+        }
+        for item in &parsed_lib.items {
+            let is_test_item = match item {
+                Item::Mod(m) => m.attrs.iter().any(crate::test_purity::is_cfg_test_attr),
+                Item::Fn(f) => f
+                    .attrs
+                    .iter()
+                    .any(|a| a.path().is_ident("test") || crate::test_purity::is_cfg_test_attr(a)),
+                _ => false,
+            };
+            if is_test_item {
+                sanitized_lib_src.push_str(
+                    "#[allow(dead_code, unused_imports, unused_macros, unused_variables, missing_docs)]\n",
+                );
+            }
+            sanitized_lib_src.push_str(&item.to_token_stream().to_string());
+            sanitized_lib_src.push('\n');
+        }
+        let patched_lib = format!("{sanitized_lib_src}\n\n{getter_block}\n");
+        fs::write(&dst_lib_path, patched_lib)
+            .map_err(|e| format!("write patch {}: {e}", dst_lib_path.display()))?;
 
         // Copy any sibling .rs files so multi-file crates stay in sync.
+        let dst_lib_dir = dst_lib_path.parent().unwrap_or(&dst_src_dir);
         for rs in &cinfo.rs_files {
             if rs != &cinfo.src_root
                 && let Ok(rel) = rs.strip_prefix(src_dir)
             {
-                let dst_file = dst_src_dir.join(rel);
+                let dst_file = dst_lib_dir.join(rel);
                 if let Some(parent) = dst_file.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
@@ -1269,7 +1595,7 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         let patch_src_dir = patch_crate_dir.join("src");
         fs::create_dir_all(&patch_src_dir).map_err(|e| format!("create __carnage_patch: {e}"))?;
         let patch_toml = format!(
-            "[package]\nname = \"__carnage_patch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\n{crate_name} = {{ path = \"../{crate_name}\" }}\n"
+            "[package]\nname = \"__carnage_patch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[lints]\n\n[dependencies]\n{crate_name} = {{ path = \"../{crate_name}\" }}\n"
         );
         fs::write(patch_crate_dir.join("Cargo.toml"), patch_toml)
             .map_err(|e| format!("write __carnage_patch Cargo.toml: {e}"))?;
@@ -1319,6 +1645,7 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 &mut cmd,
                 &state.root,
                 use_cranelift && self.cranelift_backend != CraneliftBackend::None,
+                self.cranelift_backend == CraneliftBackend::NightlyToolchain,
             )?;
             cmd.env("CARGO_TARGET_DIR", shadow_root.join("target"))
                 .env("RUSTC_WRAPPER", "")
@@ -1334,11 +1661,10 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 .map_err(|e| format!("build __carnage_patch: {e}"))
         };
 
-        let mut out = run_patch_build(self.cranelift_backend != CraneliftBackend::None)?;
-        if !out.status.success() && self.cranelift_backend != CraneliftBackend::None {
-            // Fall back cleanly to default LLVM codegen on the same toolchain if Cranelift rejects the crate.
-            out = run_patch_build(false)?;
-        }
+        // Always build the patch dylib with the EXACT same codegen backend as the harness.
+        // Mixing a Cranelift harness with an LLVM patch dylib across `extern "Rust" fn` pointers
+        // is ABI-unsound; fail closed to `cargo test` instead.
+        let out = run_patch_build(self.cranelift_backend != CraneliftBackend::None)?;
         if !out.status.success() {
             return Err(format!(
                 "__carnage_patch build failed:\n{}",
@@ -1400,7 +1726,9 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
 }
 
 fn scalar_type_name(ty: &Type) -> Option<&'static str> {
-    if let Type::Path(tp) = ty {
+    if let Type::Path(tp) = ty
+        && tp.qself.is_none()
+    {
         if tp.path.is_ident("i64") {
             return Some("i64");
         }
@@ -1417,9 +1745,21 @@ fn scalar_type_name(ty: &Type) -> Option<&'static str> {
     None
 }
 
+fn fn_has_cfg_or_generics(item_fn: &ItemFn) -> bool {
+    !item_fn.sig.generics.params.is_empty()
+        || item_fn.sig.generics.where_clause.is_some()
+        || item_fn
+            .attrs
+            .iter()
+            .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+}
+
 /// Extract `(param_names, param_types, ret_type)` for any concrete scalar function
 /// supported by `cranelift_cache.rs` (`i64`, `i32`, `u64`, `bool`).
 fn scalar_fn_sig(item_fn: &ItemFn) -> Option<(Vec<String>, Vec<&'static str>, &'static str)> {
+    if fn_has_cfg_or_generics(item_fn) {
+        return None;
+    }
     let ret_ty = match &item_fn.sig.output {
         ReturnType::Type(_, ty) => scalar_type_name(ty)?,
         ReturnType::Default => return None,
@@ -1429,8 +1769,15 @@ fn scalar_fn_sig(item_fn: &ItemFn) -> Option<(Vec<String>, Vec<&'static str>, &'
     for input in &item_fn.sig.inputs {
         match input {
             FnArg::Typed(pat_ty) => {
+                if !pat_ty.attrs.is_empty() {
+                    return None;
+                }
                 let ty_name = scalar_type_name(&pat_ty.ty)?;
-                if let Pat::Ident(pi) = pat_ty.pat.as_ref() {
+                if let Pat::Ident(pi) = pat_ty.pat.as_ref()
+                    && pi.attrs.is_empty()
+                    && pi.by_ref.is_none()
+                    && pi.subpat.is_none()
+                {
                     names.push(pi.ident.to_string());
                     types.push(ty_name);
                 } else {
@@ -1447,6 +1794,9 @@ fn scalar_fn_sig(item_fn: &ItemFn) -> Option<(Vec<String>, Vec<&'static str>, &'
 /// top-level function (e.g. `&str`, `Result`, structs) so `HotRunner` can hot-patch it via
 /// Path B (real `rustc` / `rustc_codegen_cranelift` dylib) using native Rust `fn(...) -> ...` ABI.
 fn arbitrary_fn_sig(item_fn: &ItemFn) -> Option<(Vec<String>, Vec<String>, String)> {
+    if fn_has_cfg_or_generics(item_fn) {
+        return None;
+    }
     let ret_ty = match &item_fn.sig.output {
         ReturnType::Type(_, ty) => ty.to_token_stream().to_string(),
         ReturnType::Default => "()".to_string(),
@@ -1456,7 +1806,14 @@ fn arbitrary_fn_sig(item_fn: &ItemFn) -> Option<(Vec<String>, Vec<String>, Strin
     for input in &item_fn.sig.inputs {
         match input {
             FnArg::Typed(pat_ty) => {
-                if let Pat::Ident(pi) = pat_ty.pat.as_ref() {
+                if !pat_ty.attrs.is_empty() {
+                    return None;
+                }
+                if let Pat::Ident(pi) = pat_ty.pat.as_ref()
+                    && pi.attrs.is_empty()
+                    && pi.by_ref.is_none()
+                    && pi.subpat.is_none()
+                {
                     names.push(pi.ident.to_string());
                     types.push(pat_ty.ty.to_token_stream().to_string());
                 } else {
@@ -1469,6 +1826,7 @@ fn arbitrary_fn_sig(item_fn: &ItemFn) -> Option<(Vec<String>, Vec<String>, Strin
     Some((names, types, ret_ty))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transform_crate_lib(
     crate_name: &str,
     lib_name: &str,
@@ -1477,9 +1835,21 @@ fn transform_crate_lib(
     test_arms: &mut Vec<String>,
     patchable_fns: &mut BTreeSet<String>,
     registered_tests: &mut BTreeSet<String>,
+    register_tests: bool,
 ) -> Result<String, String> {
     let file = syn::parse_file(source).map_err(|e| format!("parse {crate_name}: {e}"))?;
+    let shadows_scalar = crate::test_purity::file_shadows_scalar_primitives(&file);
     let mut out = String::new();
+
+    // Count top-level function occurrences by bare name so duplicate `#[cfg]`-gated names
+    // never emit colliding `CARNAGE_SLOT_*` statics or match arms.
+    let mut fn_name_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for item in &file.items {
+        if let Item::Fn(f) = item {
+            *fn_name_counts.entry(f.sig.ident.to_string()).or_insert(0) += 1;
+        }
+    }
 
     for attr in &file.attrs {
         // Strip `#![forbid(unsafe_code)]` / `#![deny(unsafe_code)]` in the shadow AST ONLY
@@ -1501,14 +1871,17 @@ fn transform_crate_lib(
             Item::Fn(item_fn)
                 if item_fn.sig.unsafety.is_none()
                     && item_fn.sig.abi.is_none()
+                    && fn_name_counts.get(&item_fn.sig.ident.to_string()).copied() == Some(1)
                     && check_fn_isolation_eligibility(item_fn).is_ok() =>
             {
-                let fn_slot_spec = if let Some((params, param_types, ret_ty)) = scalar_fn_sig(item_fn) {
+                let fn_slot_spec = if !shadows_scalar
+                    && let Some((params, param_types, ret_ty)) = scalar_fn_sig(item_fn)
+                {
                     Some((
                         params,
                         param_types.into_iter().map(str::to_string).collect::<Vec<_>>(),
                         ret_ty.to_string(),
-                        "extern \"C\" fn",
+                        "extern \"C-unwind\" fn",
                     ))
                 } else if let Some((params, param_types, ret_ty)) = arbitrary_fn_sig(item_fn) {
                     Some((params, param_types, ret_ty, "fn"))
@@ -1525,7 +1898,7 @@ fn transform_crate_lib(
                     let arg_names = params.join(", ");
 
                     out.push_str(&format!(
-                        "#[allow(non_upper_case_globals)]\npub static {slot_ident}: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n"
+                        "#[doc(hidden)]\n#[allow(non_upper_case_globals, missing_docs, dead_code)]\npub static {slot_ident}: ::core::sync::atomic::AtomicUsize = ::core::sync::atomic::AtomicUsize::new(0);\n"
                     ));
                     let has_inline_attr = item_fn.attrs.iter().any(|a| a.path().is_ident("inline"));
                     if !has_inline_attr {
@@ -1546,7 +1919,7 @@ fn transform_crate_lib(
                         .join("\n");
 
                     out.push_str(&format!(
-                        "{vis_str} {sig_str} {{\n    let __carnage_p = {slot_ident}.load(std::sync::atomic::Ordering::Relaxed);\n    if __carnage_p != 0 {{\n        let __carnage_f: {fn_abi}({arg_types}) -> {ret_ty} = unsafe {{ std::mem::transmute(__carnage_p) }};\n        return __carnage_f({arg_names});\n    }}\n    {body_stmts}\n}}\n"
+                        "{vis_str} {sig_str} {{\n    let __carnage_p = {slot_ident}.load(::core::sync::atomic::Ordering::Relaxed);\n    if __carnage_p != 0 {{\n        #[allow(unsafe_code)]\n        let __carnage_f: {fn_abi}({arg_types}) -> {ret_ty} = unsafe {{ ::core::mem::transmute(__carnage_p) }};\n        return __carnage_f({arg_names});\n    }}\n    {body_stmts}\n}}\n"
                     ));
 
                     patch_arms.push(format!(
@@ -1557,16 +1930,25 @@ fn transform_crate_lib(
                 out.push_str(&item.to_token_stream().to_string());
                 out.push('\n');
             }
-            Item::Mod(item_mod) if is_cfg_test_mod(item_mod) => {
-                // Expose each #[cfg(test)] mod as a uniquely named pub mod __carnage_tests_<idx>
+            Item::Mod(item_mod)
+                if register_tests && crate::test_purity::mod_impurity(&file, item_mod).is_none() =>
+            {
+                // Expose each pure inline #[cfg(test)] mod as a uniquely named pub mod __carnage_tests_<idx>.
                 let mod_name = item_mod.ident.to_string();
                 let carnage_mod = format!("__carnage_tests_{test_mod_idx}");
                 test_mod_idx += 1;
                 if let Some((_, sub_items)) = &item_mod.content {
+                    out.push_str("#[doc(hidden)]\n#[allow(missing_docs, dead_code, unused_imports, unused_macros, unused_variables)]\n");
+                    for attr in &item_mod.attrs {
+                        if !crate::test_purity::is_cfg_test_attr(attr) {
+                            out.push_str(&attr.to_token_stream().to_string());
+                            out.push('\n');
+                        }
+                    }
                     out.push_str(&format!("pub mod {carnage_mod} {{\n"));
                     for sub in sub_items {
                         if let Item::Fn(tf) = sub
-                            && is_hot_runnable_test_fn(tf)
+                            && crate::test_purity::test_fn_body_impurity(tf).is_none()
                         {
                             let tname = tf.sig.ident.to_string();
                             let qual_test = format!("{crate_name}::{mod_name}::{tname}");
@@ -1574,6 +1956,14 @@ fn transform_crate_lib(
                             test_arms.push(format!(
                                 "            \"{qual_test}\" => {{ {lib_name}::{carnage_mod}::{tname}(); }}"
                             ));
+                            out.push_str("    #[doc(hidden)]\n    #[allow(missing_docs, dead_code)]\n");
+                            for attr in &tf.attrs {
+                                if !attr.path().is_ident("test") {
+                                    out.push_str("    ");
+                                    out.push_str(&attr.to_token_stream().to_string());
+                                    out.push('\n');
+                                }
+                            }
                             let sig_str = tf.sig.to_token_stream().to_string();
                             let blk_str = tf.block.to_token_stream().to_string();
                             out.push_str(&format!("    pub {sig_str} {blk_str}\n"));
@@ -1586,6 +1976,20 @@ fn transform_crate_lib(
                     out.push_str("}\n");
                 }
             }
+            Item::Mod(item_mod) if item_mod.attrs.iter().any(crate::test_purity::is_cfg_test_attr) => {
+                out.push_str("#[allow(dead_code, unused_imports, unused_macros, unused_variables, missing_docs)]\n");
+                out.push_str(&item_mod.to_token_stream().to_string());
+                out.push('\n');
+            }
+            Item::Fn(item_fn)
+                if item_fn.attrs.iter().any(|a| {
+                    a.path().is_ident("test") || crate::test_purity::is_cfg_test_attr(a)
+                }) =>
+            {
+                out.push_str("#[allow(dead_code, unused_variables, missing_docs)]\n");
+                out.push_str(&item_fn.to_token_stream().to_string());
+                out.push('\n');
+            }
             other => {
                 out.push_str(&other.to_token_stream().to_string());
                 out.push('\n');
@@ -1596,53 +2000,71 @@ fn transform_crate_lib(
     Ok(out)
 }
 
-/// Only plain synchronous unit-returning `#[test]` functions without `#[should_panic]`,
-/// `#[ignore]`, `#[cfg]`, or custom test attributes may run inside `HotRunner`; all others
-/// must delegate to `libtest` (`cargo test`) so Rust test semantics stay exact.
-fn is_hot_runnable_test_fn(tf: &ItemFn) -> bool {
-    let has_plain_test = tf.attrs.iter().any(|a| a.path().is_ident("test"));
-    if !has_plain_test {
-        return false;
-    }
-    let has_unsupported_attr = tf.attrs.iter().any(|a| {
-        let Some(id) = a.path().get_ident() else {
-            return true;
-        };
-        !matches!(
-            id.to_string().as_str(),
-            "test" | "allow" | "warn" | "deny" | "forbid" | "expect" | "doc"
-        )
-    });
-    if has_unsupported_attr {
-        return false;
-    }
-    matches!(tf.sig.output, ReturnType::Default)
-        && tf.sig.asyncness.is_none()
-        && tf.sig.unsafety.is_none()
-        && tf.sig.constness.is_none()
-        && tf.sig.abi.is_none()
-        && tf.sig.inputs.is_empty()
-        && tf.sig.generics.params.is_empty()
+fn has_cfg_attr_guard(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
 }
 
-fn is_cfg_test_mod(item_mod: &syn::ItemMod) -> bool {
-    item_mod.attrs.iter().any(|a| {
-        a.path().is_ident("cfg")
-            && matches!(&a.meta, syn::Meta::List(list) if list.tokens.to_string().trim() == "test")
-    })
+fn search_fn_in_items(items: &[Item], mod_segs: &[&str], bare: &str) -> Result<ItemFn, String> {
+    if mod_segs.is_empty() {
+        let mut found: Option<ItemFn> = None;
+        for item in items {
+            if let Item::Fn(f) = item
+                && f.sig.ident == bare
+            {
+                if has_cfg_attr_guard(&f.attrs) {
+                    return Err(format!("fn {bare} is #[cfg]-gated"));
+                }
+                if found.is_some() {
+                    return Err(format!("ambiguous duplicate fn {bare}"));
+                }
+                found = Some(f.clone());
+            }
+        }
+        return found.ok_or_else(|| format!("fn {bare} not found"));
+    }
+    let mut matched_mod: Option<&[Item]> = None;
+    for item in items {
+        if let Item::Mod(m) = item
+            && m.ident == mod_segs[0]
+        {
+            if has_cfg_attr_guard(&m.attrs) {
+                return Err(format!("mod {} is #[cfg]-gated", mod_segs[0]));
+            }
+            let Some((_, sub)) = &m.content else {
+                return Err(format!("mod {} is out-of-line", mod_segs[0]));
+            };
+            if matched_mod.is_some() {
+                return Err(format!("ambiguous duplicate mod {}", mod_segs[0]));
+            }
+            matched_mod = Some(sub.as_slice());
+        }
+    }
+    let sub = matched_mod.ok_or_else(|| format!("mod {} not found", mod_segs[0]))?;
+    search_fn_in_items(sub, &mod_segs[1..], bare)
 }
 
 pub fn find_item_fn_in_file(path: &Path, target_fn_name: &str) -> Result<ItemFn, String> {
     let src = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let file = syn::parse_file(&src).map_err(|e| format!("parse {}: {e}", path.display()))?;
-    let bare = target_fn_name.rsplit("::").next().unwrap_or(target_fn_name);
-    for item in file.items {
-        if let Item::Fn(f) = item
-            && f.sig.ident == bare {
-                return Ok(f);
-            }
+    if crate::test_purity::file_shadows_scalar_primitives(&file) {
+        return Err("file shadows primitive scalar type name".into());
     }
-    Err(format!("fn {target_fn_name} not found in {}", path.display()))
+    let segs: Vec<&str> = target_fn_name.split("::").collect();
+    let Some((&bare, prefix)) = segs.split_last() else {
+        return Err(format!("empty target fn name: {target_fn_name}"));
+    };
+    if prefix.len() <= 1 {
+        return search_fn_in_items(&file.items, &[], bare);
+    }
+    let after_crate = &prefix[1..];
+    let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let is_submod_file = !matches!(file_stem, "lib" | "main" | "mod" | "");
+    if is_submod_file && after_crate.last().copied() == Some(file_stem) {
+        return search_fn_in_items(&file.items, &[], bare);
+    }
+    search_fn_in_items(&file.items, after_crate, bare)
 }
 
 /// Symlink non-member top-level workspace directories (e.g. `third_party/`) into the shadow
@@ -1783,11 +2205,12 @@ block = { path = "third_party/block" }
             &mut test_arms,
             &mut patchable,
             &mut tests,
+            true,
         )
         .unwrap();
         assert!(patchable.contains("demo::is_valid"));
         assert!(out.contains("pub fn is_valid"));
-        assert!(out.contains("extern \"C\" fn(u64, i32) -> bool"));
+        assert!(out.contains("extern \"C-unwind\" fn(u64, i32) -> bool"));
         assert!(out.contains("Ordering::Relaxed"));
         assert!(patch_arms[0].contains("Ordering::Release"));
     }
@@ -1853,6 +2276,7 @@ mod tests {
             &mut test_arms,
             &mut patchable,
             &mut tests,
+            true,
         )
         .unwrap();
         assert!(out.contains("lane_locks"));
@@ -1932,6 +2356,7 @@ cyclic_parent = { path = "../cyclic_parent" }
             &mut test_arms,
             &mut patchable,
             &mut tests,
+            true,
         )
         .unwrap();
         assert!(patchable.contains("label::check_target_name"));
@@ -1956,6 +2381,7 @@ cyclic_parent = { path = "../cyclic_parent" }
             &mut test_arms,
             &mut patchable,
             &mut tests,
+            true,
         )
         .unwrap();
         assert_eq!(out.matches("inline").count(), 1);
@@ -1989,6 +2415,7 @@ mod tests_b {
             &mut test_arms,
             &mut patchable,
             &mut tests,
+            true,
         )
         .unwrap();
         assert!(!out.contains("forbid"));
@@ -2228,6 +2655,7 @@ mod tests {
             &mut test_arms,
             &mut patchable,
             &mut tests,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -2266,6 +2694,15 @@ mod tests {
             build_shadow_rustflags(false, None, Some("-Z\x1fcodegen-backend=llvm")).is_err()
         );
         assert!(build_shadow_rustflags(false, Some("-C lto=fat"), None).is_err());
+        assert!(build_shadow_rustflags(false, Some("-C panic=abort"), None).is_err());
+        assert!(build_shadow_rustflags(false, Some("-Cpanic=abort"), None).is_err());
+        assert!(
+            build_shadow_rustflags(false, None, Some("-C\x1fpanic=abort")).is_err()
+        );
+        assert!(toml_sets_dev_panic_abort("[profile.dev]\npanic = \"abort\"\n"));
+        assert!(toml_sets_dev_panic_abort("profile.dev.panic = \"abort\"\n"));
+        assert!(toml_sets_dev_panic_abort("profile.test.panic = 'abort'\n"));
+        assert!(!toml_sets_dev_panic_abort("[profile.release]\npanic = \"abort\"\n"));
     }
 
     #[test]
@@ -2338,5 +2775,167 @@ mod tests {
         assert!(find_cargo_config_rustflags(&ws).is_none());
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn transform_handles_no_std_missing_docs_cfg_dups_by_ref_lifetimes_and_manifest_dir() {
+        let src = r#"
+#![no_std]
+#![deny(missing_docs)]
+#![deny(non_upper_case_globals)]
+
+/// Plain concrete fn must use `::core::` (never `std::`) and carry `#[allow(missing_docs)]`.
+pub fn ok_fn(x: i64) -> i64 { x.wrapping_add(1) }
+
+/// Duplicate `#[cfg]`-gated names must NOT emit duplicate `CARNAGE_SLOT_*` statics.
+#[cfg(unix)]
+pub fn plat() -> i64 { 1 }
+#[cfg(not(unix))]
+pub fn plat() -> i64 { 2 }
+
+/// Early-bound lifetime generics must NOT emit invalid fn-pointer transmutation.
+pub fn lifetime_bound<'a, 'b: 'a>(x: &'a str, _y: &'b str) -> &'a str { x }
+
+/// By-ref parameter must NOT emit mismatched trampoline call.
+pub fn by_ref_param(ref x: i64) -> i64 { *x }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pure_test() {
+        assert_eq!(ok_fn(1), 2);
+    }
+
+    #[test]
+    fn manifest_dir_test() {
+        let _d = env!("CARGO_MANIFEST_DIR");
+    }
+}
+"#;
+        let mut patch_arms = Vec::new();
+        let mut test_arms = Vec::new();
+        let mut patchable = BTreeSet::new();
+        let mut tests = BTreeSet::new();
+        let out = transform_crate_lib(
+            "nostd_demo",
+            "nostd_demo",
+            src,
+            &mut patch_arms,
+            &mut test_arms,
+            &mut patchable,
+            &mut tests,
+            true,
+        )
+        .unwrap();
+
+        assert!(patchable.contains("nostd_demo::ok_fn"));
+        assert!(!patchable.contains("nostd_demo::plat"));
+        assert!(!patchable.contains("nostd_demo::lifetime_bound"));
+        assert!(!patchable.contains("nostd_demo::by_ref_param"));
+        assert!(out.contains("::core::sync::atomic::AtomicUsize"));
+        assert!(out.contains("::core::mem::transmute"));
+        assert!(!out.contains("std::sync::atomic"));
+        assert!(!out.contains("std::mem::transmute"));
+        assert!(out.contains("#[allow(non_upper_case_globals, missing_docs, dead_code)]"));
+        // Pure test registers; CARGO_MANIFEST_DIR test fails closed to `cargo test`.
+        assert!(tests.contains("nostd_demo::tests::pure_test"));
+        assert!(
+            !tests.contains("nostd_demo::tests::manifest_dir_test"),
+            "CARGO_MANIFEST_DIR test must skip hot test registration: {tests:?}"
+        );
+        syn::parse_file(&out).expect("transformed shadow source must parse as valid Rust");
+    }
+
+    #[test]
+    fn sanitize_manifest_preserves_multiline_dev_deps_and_detects_proc_macro() {
+        let raw = r#"[package]
+name = "multi"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = "1"
+
+[dev-dependencies]
+proptest = {
+    version = "1",
+    default-features = false,
+}
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+"#;
+        let out = sanitize_member_manifest(raw);
+        assert!(out.contains("proptest = {"), "{out}");
+        assert!(out.contains("default-features = false,"), "{out}");
+        assert!(!out.contains("[dev-dependencies]"), "{out}");
+        assert!(!out.contains("[target.'cfg(unix)'.dev-dependencies]"), "{out}");
+
+        assert!(manifest_is_proc_macro_or_non_rust_lib(
+            "[package]\nname = \"pm\"\n[lib]\nproc-macro = true\n"
+        ));
+        assert!(manifest_is_proc_macro_or_non_rust_lib(
+            "[package]\nname = \"c\"\n[lib]\ncrate-type = [\"cdylib\"]\n"
+        ));
+        assert!(!manifest_is_proc_macro_or_non_rust_lib(
+            "[package]\nname = \"r\"\n[lib]\ncrate-type = [\"rlib\", \"cdylib\"]\n"
+        ));
+    }
+
+    #[test]
+    fn compile_rustc_patch_supports_edition_2024_with_forbid_unsafe_and_deny_missing_docs() {
+        let base = std::env::temp_dir().join(format!(
+            "carnage_ed2024_patch_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let crate_src = base.join("crates/ed24/src");
+        fs::create_dir_all(&crate_src).unwrap();
+
+        fs::write(
+            base.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/ed24\"]\n\n[workspace.lints.rust]\nmissing_docs = \"deny\"\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("crates/ed24/Cargo.toml"),
+            "[package]\nname = \"ed24\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n",
+        )
+        .unwrap();
+        let initial_lib = r#"//! Edition 2024 crate.
+#![forbid(unsafe_code)]
+
+/// Double a string length.
+pub fn doubled_len(s: &str) -> usize {
+    s.len() * 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn check_doubled() {
+        assert_eq!(doubled_len("abc"), 6);
+    }
+}
+"#;
+        fs::write(crate_src.join("lib.rs"), initial_lib).unwrap();
+
+        let state = WorkspaceState::discover(&base).unwrap();
+        let mut hr = HotRunner::build_and_load(&state).unwrap();
+        assert!(hr.patchable_fns.contains("ed24::doubled_len"));
+        assert!(hr.run_test("ed24::tests::check_doubled").unwrap());
+
+        let edited_lib = initial_lib.replace("s.len() * 2", "s.len() * 3");
+        fs::write(crate_src.join("lib.rs"), edited_lib).unwrap();
+        let ptr = hr
+            .compile_rustc_patch(&state, "ed24", "ed24::doubled_len")
+            .expect("Edition 2024 + forbid(unsafe_code) + deny(missing_docs) must patch cleanly");
+        hr.patch("ed24::doubled_len", ptr).unwrap();
+        assert!(!hr.run_test("ed24::tests::check_doubled").unwrap());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
