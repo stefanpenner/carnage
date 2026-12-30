@@ -573,7 +573,7 @@ fn resolve_shadow_wrapper_exe() -> Option<PathBuf> {
             return Some(exe);
         }
         if let Some(profile_dir) = exe.parent().and_then(|p| p.parent()) {
-            let candidate = profile_dir.join("carnage");
+            let candidate = profile_dir.join(platform::exe_filename("carnage"));
             if candidate.is_file() {
                 return Some(candidate);
             }

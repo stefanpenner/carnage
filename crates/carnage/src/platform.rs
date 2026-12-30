@@ -52,7 +52,8 @@ pub fn home_dir() -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// Link directory `src` at `dst` on Unix, or create a directory symlink on Windows with a
-/// recursive directory copy fallback (works without Windows Developer Mode / admin rights).
+/// recursive directory copy fallback when symlink privileges are absent (works without
+/// Windows Developer Mode / admin rights). Returns `AlreadyExists` if `dst` already exists.
 pub fn link_or_copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -60,8 +61,24 @@ pub fn link_or_copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        std::os::windows::fs::symlink_dir(src, dst).or_else(|_| copy_dir_recursive(src, dst))
+        match std::os::windows::fs::symlink_dir(src, dst) {
+            Ok(()) => Ok(()),
+            Err(err) if should_fallback_to_copy(&err) => copy_dir_recursive(src, dst),
+            Err(err) => Err(err),
+        }
     }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn should_fallback_to_copy(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::AlreadyExists {
+        return false;
+    }
+    // Windows ERROR_PRIVILEGE_NOT_HELD (1314) or permission/unsupported FS error.
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+    ) || err.raw_os_error() == Some(1314)
 }
 
 #[cfg(any(windows, test))]
@@ -331,13 +348,13 @@ pub(crate) mod tcp_ipc {
     use std::fs;
     use std::hash::{BuildHasher, Hasher};
     use std::io::{self, Read, Write};
-    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     const AUTH_PREFIX: &str = "CARNAGE_AUTH ";
-    const MAX_AUTH_LINE: usize = 128;
+    pub(crate) const MAX_AUTH_LINE: usize = 128;
     const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
     static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -378,20 +395,55 @@ pub(crate) mod tcp_ipc {
         let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
         let tmp_path = path.parent().unwrap_or_else(|| Path::new(".")).join(tmp_name);
         fs::write(&tmp_path, payload)?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        if let Err(err) = fs::rename(&tmp_path, path) {
+        #[cfg(unix)]
+        let rename_res = fs::rename(&tmp_path, path);
+        #[cfg(windows)]
+        let rename_res = match fs::rename(&tmp_path, path) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                let _ = fs::remove_file(path);
+                fs::rename(&tmp_path, path)
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = rename_res {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
         Ok(())
     }
 
-    fn read_auth_line(stream: &mut TcpStream, buf: &mut [u8; MAX_AUTH_LINE]) -> io::Result<usize> {
+    pub(crate) fn read_auth_line_with_timeout(
+        stream: &mut TcpStream,
+        buf: &mut [u8; MAX_AUTH_LINE],
+        timeout: Duration,
+    ) -> io::Result<usize> {
+        let deadline = Instant::now() + timeout;
         let mut len = 0usize;
         while len < buf.len() {
-            let n = stream.read(&mut buf[len..len + 1])?;
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC auth line timed out",
+                ));
+            };
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "IPC auth line timed out",
+                ));
+            }
+            stream.set_read_timeout(Some(remaining))?;
+            let n = match stream.read(&mut buf[len..len + 1]) {
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -408,6 +460,10 @@ pub(crate) mod tcp_ipc {
             io::ErrorKind::InvalidData,
             "IPC auth line exceeded limit",
         ))
+    }
+
+    fn read_auth_line(stream: &mut TcpStream, buf: &mut [u8; MAX_AUTH_LINE]) -> io::Result<usize> {
+        read_auth_line_with_timeout(stream, buf, AUTH_TIMEOUT)
     }
 
     fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -443,7 +499,6 @@ pub(crate) mod tcp_ipc {
             loop {
                 let (mut stream, _) = self.listener.accept()?;
                 let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(AUTH_TIMEOUT));
                 let auth_ok = match read_auth_line(&mut stream, &mut buf) {
                     Ok(n) => constant_time_eq(&buf[..n], &self.expected_auth),
                     Err(_) => false,
@@ -484,8 +539,8 @@ pub(crate) mod tcp_ipc {
         pub fn connect(path: &Path) -> io::Result<Self> {
             let raw = fs::read_to_string(path)?;
             let (port, token) = parse_endpoint(&raw)?;
-            let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-            let mut stream = TcpStream::connect(addr)?;
+            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+            let mut stream = TcpStream::connect_timeout(&addr, AUTH_TIMEOUT)?;
             let _ = stream.set_nodelay(true);
             let auth = format!("{AUTH_PREFIX}{token}\n");
             stream.write_all(auth.as_bytes())?;
@@ -758,5 +813,97 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_or_copy_dir_returns_already_exists_and_gates_copy_fallback() {
+        let dir = temp_test_dir("dir_exists");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("new.txt"), "new").unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("existing.txt"), "keep").unwrap();
+
+        let err = link_or_copy_dir(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(dst.join("existing.txt").exists());
+        assert!(!dst.join("new.txt").exists());
+
+        assert!(!should_fallback_to_copy(&io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exists"
+        )));
+        assert!(!should_fallback_to_copy(&io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing"
+        )));
+        assert!(should_fallback_to_copy(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
+        assert!(should_fallback_to_copy(&io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported"
+        )));
+        assert!(should_fallback_to_copy(&io::Error::from_raw_os_error(1314)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tcp_ipc_read_auth_line_enforces_total_deadline_against_slow_drip() {
+        use std::net::TcpListener;
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+        // Drip 1 byte every 40ms across 10 iterations (400ms total) with no newline.
+        // Without a total deadline, a per-read timeout of 120ms would never trip.
+        let dripper = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let _ = client.set_nodelay(true);
+            for _ in 0..10 {
+                if client.write_all(b"A").is_err() {
+                    break;
+                }
+                let _ = client.flush();
+                if !matches!(
+                    stop_rx.recv_timeout(Duration::from_millis(40)),
+                    Err(RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
+            }
+        });
+
+        let (mut server_stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; tcp_ipc::MAX_AUTH_LINE];
+        let start = Instant::now();
+        let err = tcp_ipc::read_auth_line_with_timeout(
+            &mut server_stream,
+            &mut buf,
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            "expected timeout error, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(320),
+            "total deadline did not bound slow-drip peer (elapsed {elapsed:?})"
+        );
+        let _ = stop_tx.send(());
+        drop(server_stream);
+        let _ = dripper.join();
     }
 }
