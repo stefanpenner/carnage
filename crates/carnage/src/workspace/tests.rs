@@ -70,6 +70,7 @@ fn captured_rustc_for_matches_bin_crate_via_cargo_pkg_name() {
         stamps: BTreeMap::new(),
         build_inputs: crate::build_inputs::BuildInputSnapshot::default(),
         rustc_invocations,
+        captured_interface_hashes: BTreeMap::new(),
     };
 
     let cinfo = CrateInfo {
@@ -137,6 +138,7 @@ fn captured_rustc_for_edited_files_scopes_lib_edits_and_fails_closed() {
         stamps: BTreeMap::new(),
         build_inputs: crate::build_inputs::BuildInputSnapshot::default(),
         rustc_invocations,
+        captured_interface_hashes: BTreeMap::new(),
     };
 
     let mut cinfo = CrateInfo {
@@ -281,6 +283,7 @@ fn workspace_state_save_is_atomic_and_leaves_no_tmp_files() {
         stamps: BTreeMap::new(),
         build_inputs: crate::build_inputs::BuildInputSnapshot::default(),
         rustc_invocations: BTreeMap::new(),
+        captured_interface_hashes: BTreeMap::new(),
     };
     state.save().unwrap();
     let dir = cache_dir(&ws);

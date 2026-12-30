@@ -10,6 +10,11 @@ use syn::visit::Visit;
 use crate::build_inputs::BuildInputSnapshot;
 use crate::gate::{FileFingerprint, fingerprint_source};
 
+mod capture;
+pub use capture::CapturedRustc;
+pub(crate) use capture::find_all_captured_rustc_for_pkg;
+#[cfg(test)]
+use capture::find_captured_rustc_for_pkg;
 mod dep_info;
 pub use dep_info::{
     collect_build_inputs, merge_dep_info_into_build_inputs,
@@ -17,7 +22,6 @@ pub use dep_info::{
     read_file_blake3, snapshot_cargo_configs,
 };
 use dep_info::read_sorted_dir_entries;
-
 mod out_dir;
 pub use out_dir::{
     BuildScriptRerunEntries, parse_build_script_rerun_entries, parse_build_script_rerun_files,
@@ -40,69 +44,6 @@ pub fn read_file_stamp(p: &Path) -> Option<FileStamp> {
         mtime_nanos: dur.subsec_nanos(),
         len: m.len(),
     })
-}
-
-fn cap_matches_pkg(key: &str, cap: &CapturedRustc, pkg_name: &str, lib_name: &str) -> bool {
-    match cap.env.get("CARGO_PKG_NAME").map(String::as_str) {
-        Some(cap_pkg) => cap_pkg == pkg_name,
-        None => key == lib_name || key == pkg_name,
-    }
-}
-
-pub(crate) fn find_captured_rustc_for_pkg<'a>(
-    rustc_invocations: &'a BTreeMap<String, CapturedRustc>,
-    pkg_name: &str,
-    lib_name: &str,
-) -> Option<&'a CapturedRustc> {
-    if let Some(cap) = rustc_invocations.get(lib_name)
-        && cap_matches_pkg(lib_name, cap, pkg_name, lib_name)
-    {
-        return Some(cap);
-    }
-    if let Some(cap) = rustc_invocations.get(pkg_name)
-        && cap_matches_pkg(pkg_name, cap, pkg_name, lib_name)
-    {
-        return Some(cap);
-    }
-    rustc_invocations
-        .iter()
-        .find(|(k, cap)| {
-            cap_matches_pkg(k, cap, pkg_name, lib_name)
-                && !cap.env.contains_key("CARGO_BIN_NAME")
-        })
-        .or_else(|| {
-            rustc_invocations
-                .iter()
-                .find(|(k, cap)| cap_matches_pkg(k, cap, pkg_name, lib_name))
-        })
-        .map(|(_, cap)| cap)
-}
-
-pub(crate) fn find_all_captured_rustc_for_pkg<'a>(
-    rustc_invocations: &'a BTreeMap<String, CapturedRustc>,
-    pkg_name: &str,
-    lib_name: &str,
-) -> Vec<&'a CapturedRustc> {
-    let mut out = Vec::new();
-    if let Some(cap) = rustc_invocations.get(lib_name)
-        && cap_matches_pkg(lib_name, cap, pkg_name, lib_name)
-    {
-        out.push(cap);
-    }
-    for (k, cap) in rustc_invocations {
-        if k != lib_name && cap_matches_pkg(k, cap, pkg_name, lib_name) {
-            out.push(cap);
-        }
-    }
-    out
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CapturedRustc {
-    pub rustc: String,
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
-    pub cwd: PathBuf,
 }
 
 fn default_true() -> bool {
@@ -386,6 +327,11 @@ pub struct WorkspaceState {
     pub build_inputs: BuildInputSnapshot,
     #[serde(default)]
     pub rustc_invocations: BTreeMap<String, CapturedRustc>,
+    /// Interface SVH hashes of workspace crates at the last real `<cache_dir>/capture-target`
+    /// build. Replay of crate `C` is legal iff every transitive workspace dependency `D` of `C`
+    /// satisfies `captured_interface_hashes.get(D) == Some(&crate_interface_hash(D))`.
+    #[serde(default)]
+    pub captured_interface_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -502,79 +448,9 @@ pub fn ensure_cache_dir(ws_root: &Path) -> Result<PathBuf, String> {
     ensure_cache_dir_in_base(&cache_base_dir(), ws_root)
 }
 
-fn rustc_flag_takes_value(flag: &str) -> bool {
-    matches!(
-        flag,
-        "-o"
-            | "--out-dir"
-            | "--extern"
-            | "-L"
-            | "-C"
-            | "--cfg"
-            | "--check-cfg"
-            | "--edition"
-            | "--crate-name"
-            | "--crate-type"
-            | "--emit"
-            | "--error-format"
-            | "--json"
-            | "--color"
-            | "--cap-lints"
-            | "--sysroot"
-            | "--target"
-            | "-l"
-            | "--remap-path-prefix"
-            | "--diagnostic-width"
-            | "-A"
-            | "-W"
-            | "-D"
-            | "-F"
-            | "--allow"
-            | "--warn"
-            | "--deny"
-            | "--forbid"
-            | "--force-warn"
-            | "-Z"
-            | "--explain"
-            | "--print"
-    )
-}
-
-fn captured_rustc_root_dir(cap: &CapturedRustc) -> Option<PathBuf> {
-    let mut found: Option<&str> = None;
-    let mut i = 0;
-    while i < cap.args.len() {
-        let arg = cap.args[i].as_str();
-        if rustc_flag_takes_value(arg) {
-            i += 2;
-            continue;
-        }
-        if !arg.starts_with('-') && arg.ends_with(".rs") {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(arg);
-        }
-        i += 1;
-    }
-    let src = found?;
-    let path = Path::new(src);
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cap.cwd.join(path)
-    };
-    let canon = fs::canonicalize(&abs).unwrap_or(abs);
-    canon.parent().map(Path::to_path_buf)
-}
-
 impl WorkspaceState {
     pub fn state_path(root: &Path) -> PathBuf {
         cache_dir(root).join("state.json")
-    }
-
-    pub fn capture_dir(root: &Path) -> PathBuf {
-        cache_dir(root).join("rustc_args")
     }
 
     pub fn load_cached(root: &Path) -> Option<Self> {
@@ -875,6 +751,7 @@ impl WorkspaceState {
             stamps,
             build_inputs,
             rustc_invocations,
+            captured_interface_hashes: BTreeMap::new(),
         })
     }
 
@@ -936,52 +813,6 @@ impl WorkspaceState {
         visited.into_iter().collect()
     }
 
-    pub fn captured_rustc_for(&self, cinfo: &CrateInfo) -> Option<&CapturedRustc> {
-        find_captured_rustc_for_pkg(&self.rustc_invocations, &cinfo.name, &cinfo.lib_name)
-    }
-
-    pub fn captured_rustc_all_for(&self, cinfo: &CrateInfo) -> Vec<&CapturedRustc> {
-        find_all_captured_rustc_for_pkg(&self.rustc_invocations, &cinfo.name, &cinfo.lib_name)
-    }
-
-    pub fn captured_rustc_for_edited_files(&self, cinfo: &CrateInfo, edited_files: &[PathBuf]) -> Vec<&CapturedRustc> {
-        let all = self.captured_rustc_all_for(cinfo);
-        if all.len() <= 1 || edited_files.is_empty() || cinfo.has_unresolved_refs { return all; }
-        let canon_edited: Vec<PathBuf> = edited_files.iter().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
-        if canon_edited.iter().any(|p| cinfo.shared_target_files.contains(p) || cinfo.is_integration_test_file(p)) {
-            return all;
-        }
-        let mut selected = Vec::new();
-        for cap in &all {
-            let Some(root_dir) = captured_rustc_root_dir(cap) else { selected.push(*cap); continue; };
-            if canon_edited.iter().any(|p| p.starts_with(&root_dir)) { selected.push(*cap); }
-        }
-        if selected.is_empty() { all } else { selected }
-    }
-
-    pub(crate) fn load_captured_invocations(root: &Path) -> BTreeMap<String, CapturedRustc> {
-        let mut rustc_invocations = BTreeMap::new();
-        let cap_dir = Self::capture_dir(root);
-        if let Ok(entries) = fs::read_dir(&cap_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("json")
-                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                    && let Ok(data) = fs::read(&p)
-                    && let Ok(cap) = serde_json::from_slice::<CapturedRustc>(&data)
-                {
-                    rustc_invocations.insert(stem.to_string(), cap);
-                }
-            }
-        }
-        rustc_invocations
-    }
-
-    pub(crate) fn captured_build_script_stdout(&self, cinfo: &CrateInfo) -> Option<String> {
-        let cap = self.captured_rustc_for(cinfo)?;
-        OutDirContext::read_captured_stdout(cap, &cinfo.name)
-    }
-
     /// Pure AST check for genuinely dynamic/unresolvable `include!(...)` or `#[path = ...]`.
     /// Valid `include!(concat!(env!("OUT_DIR"), "/..."))` syntax is accepted even on a cold
     /// workspace without a capture yet, so cold `carnage ratchet` never false-positives on it.
@@ -1013,12 +844,6 @@ impl WorkspaceState {
             }
         }
         disc.has_dynamic_include || disc.has_unresolved_path
-    }
-
-    pub(crate) fn resolved_out_dir_for_crate(&self, cinfo: &CrateInfo) -> Option<PathBuf> {
-        self.captured_rustc_for(cinfo)
-            .and_then(|cap| OutDirContext::from_capture(cap, &cinfo.name, &cinfo.manifest_dir))
-            .map(|ctx| ctx.out_dir)
     }
 
     pub(crate) fn collect_extras(&self) -> WorkspaceExtras {

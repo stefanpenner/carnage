@@ -277,6 +277,7 @@ pub(super) fn try_load_meta_cache(
         stamps: BTreeMap::new(),
         build_inputs: crate::build_inputs::BuildInputSnapshot::default(),
         rustc_invocations,
+        captured_interface_hashes: BTreeMap::new(),
     };
     let dep_audit = DependencyAudit {
         transitive_deps: meta.dep_audit.transitive_deps,
