@@ -418,6 +418,46 @@ fn resolve_seed_full(
     })
 }
 
+pub fn resolve_seed_keys_with_rustflags(
+    root: &Path,
+    profile: &str,
+    rustflags: &str,
+) -> (String, String) {
+    let env_map = env_with_rustflags(rustflags);
+    let client_env = Some(&env_map);
+    let (pkgs, deps_hash) = match fs::read(root.join("Cargo.lock")) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let fp = immutable_lock_fingerprint(&text);
+            (
+                parse_lock_packages(&text),
+                blake3::hash(&fp).to_hex()[..16].to_string(),
+            )
+        }
+        Err(_) => (LockPackageSets::default(), "nolock".to_string()),
+    };
+    let mut flags = format!(
+        "{}|{}",
+        env_override(client_env, "RUSTFLAGS").unwrap_or_default(),
+        env_override(client_env, "CARGO_ENCODED_RUSTFLAGS").unwrap_or_default()
+    );
+    let debug_var = if profile == "release" {
+        "CARGO_PROFILE_RELEASE_DEBUG"
+    } else {
+        "CARGO_PROFILE_DEV_DEBUG"
+    };
+    if let Some(val) = env_override(client_env, debug_var).filter(|v| !v.is_empty()) {
+        flags.push('|');
+        flags.push_str(debug_var);
+        flags.push('=');
+        flags.push_str(&val);
+    }
+    let rustc_vv = active_rustc_vv_with_env(root, client_env);
+    let target = env_override(client_env, "CARGO_BUILD_TARGET").unwrap_or_default();
+    let env_key = compute_seed_env_key(&rustc_vv, profile, &flags, &target, &pkgs.mutable);
+    (env_key, deps_hash)
+}
+
 pub fn resolve_seed_location_with_env(
     root: &Path,
     profile: &str,
@@ -890,12 +930,41 @@ pub fn run_seed(
     })
 }
 
+fn env_with_rustflags(rustflags: &str) -> BTreeMap<String, String> {
+    let mut map: BTreeMap<String, String> = env::vars().collect();
+    if rustflags.trim().is_empty() {
+        map.remove("RUSTFLAGS");
+    } else {
+        map.insert("RUSTFLAGS".to_string(), rustflags.to_string());
+    }
+    map
+}
+
 /// Restore an existing Registry-Only CoW Seed into `into_target` (or `<root>/target`).
 /// Returns a clean miss (`seed_hit=false, ok=true`) when no cached seed exists for this key.
 pub fn restore_seed(
     workspace_dir: &Path,
     into_target: Option<&Path>,
     profile: &str,
+) -> Result<SeedReport, String> {
+    restore_seed_with_env(workspace_dir, into_target, profile, None)
+}
+
+pub fn restore_seed_with_rustflags(
+    workspace_dir: &Path,
+    into_target: Option<&Path>,
+    profile: &str,
+    rustflags: &str,
+) -> Result<SeedReport, String> {
+    let env_map = env_with_rustflags(rustflags);
+    restore_seed_with_env(workspace_dir, into_target, profile, Some(&env_map))
+}
+
+fn restore_seed_with_env(
+    workspace_dir: &Path,
+    into_target: Option<&Path>,
+    profile: &str,
+    client_env: Option<&BTreeMap<String, String>>,
 ) -> Result<SeedReport, String> {
     let total_t0 = Instant::now();
     let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
@@ -911,7 +980,7 @@ pub fn restore_seed(
         return Err(format!("missing Cargo.lock in {}", root.display()));
     }
 
-    let resolved = resolve_seed_full(&root, profile, None)?;
+    let resolved = resolve_seed_full(&root, profile, client_env)?;
     let (key, env_key, pkgs) = (resolved.key, resolved.env_key, resolved.pkgs);
     let (seed_dir, is_partial) = if resolved.seed_dir.is_dir() {
         (resolved.seed_dir, false)
@@ -1011,6 +1080,25 @@ pub fn save_seed(
     from_target: Option<&Path>,
     profile: &str,
 ) -> Result<SeedReport, String> {
+    save_seed_with_env(workspace_dir, from_target, profile, None)
+}
+
+pub fn save_seed_with_rustflags(
+    workspace_dir: &Path,
+    from_target: Option<&Path>,
+    profile: &str,
+    rustflags: &str,
+) -> Result<SeedReport, String> {
+    let env_map = env_with_rustflags(rustflags);
+    save_seed_with_env(workspace_dir, from_target, profile, Some(&env_map))
+}
+
+fn save_seed_with_env(
+    workspace_dir: &Path,
+    from_target: Option<&Path>,
+    profile: &str,
+    client_env: Option<&BTreeMap<String, String>>,
+) -> Result<SeedReport, String> {
     let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
     let repo = detect_repo_profile(&root);
     if !repo.has_cargo {
@@ -1022,7 +1110,8 @@ pub fn save_seed(
     let source_target = from_target
         .map(Path::to_path_buf)
         .unwrap_or_else(|| root.join("target"));
-    populate_seed_from_target(&root, &source_target, profile)
+    let resolved = resolve_seed_full(&root, profile, client_env)?;
+    populate_seed_from_resolved(repo, resolved, &source_target, profile)
 }
 
 /// Format a compact Google SRE Golden 4 Metrics card for `carnage seed`.

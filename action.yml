@@ -1,0 +1,54 @@
+name: Carnage CI
+description: Fail-closed diff-scoped Rust verification with Registry-Only CoW Seed caching
+
+inputs:
+  workspace: { description: "Workspace path", default: "." }
+  profile:   { description: "Cargo profile (debug or release)", default: debug }
+  rustflags: { description: "Extra RUSTFLAGS (e.g. -D warnings)", default: "" }
+
+outputs:
+  skip:      { description: "Docs-only PR skipped Rust stages", value: "${{ steps.plan.outputs.skip }}" }
+  cache-hit: { description: "Exact CoW Seed cache hit", value: "${{ steps.cache.outputs.cache-hit }}" }
+  packages:  { description: "Scoped packages (empty on full/docs-only)", value: "${{ steps.plan.outputs.packages }}" }
+
+runs:
+  using: composite
+  steps:
+    - name: Bootstrap carnage
+      id: boot
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: >-
+        "${{ github.action_path }}/scripts/bootstrap-carnage.sh"
+        --action-ref "${{ github.action_ref }}" --version v0.3.0
+
+    - name: Plan CI scope & cache keys
+      id: plan
+      shell: bash
+      env:
+        CARNAGE_CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        CARNAGE_CI_RUSTFLAGS: ${{ inputs.rustflags }}
+      run: '"${{ steps.boot.outputs.bin }}" ci plan -w "${{ inputs.workspace }}" --profile "${{ inputs.profile }}"'
+
+    - name: Restore CoW Seed cache
+      id: cache
+      if: steps.plan.outputs.skip != 'true'
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cache/carnage/dep-seed
+          ~/.cargo/registry/index
+          ~/.cargo/registry/src
+        key: ${{ steps.plan.outputs.cache_key }}
+        restore-keys: ${{ steps.plan.outputs.restore_key }}
+
+    - name: Verify workspace
+      if: steps.plan.outputs.skip != 'true'
+      shell: bash
+      env:
+        CARNAGE_CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        CARNAGE_CI_RUSTFLAGS: ${{ inputs.rustflags }}
+        CARNAGE_CI_SAVE_SEED: "true"
+        CARNAGE_SEED_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+      run: '"${{ steps.boot.outputs.bin }}" ci run -w "${{ inputs.workspace }}" --profile "${{ inputs.profile }}"'
