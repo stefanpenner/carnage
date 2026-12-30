@@ -754,98 +754,137 @@ fn spawns_mybin() {
 #[derive(Default, Clone, Copy)]
 struct Cgr1Mutants {
     skip_identity_check: bool,
+    skip_cache_miss_check: bool,
     skip_structural_drift: bool,
     skip_corrupt_shard: bool,
     skip_data_role: bool,
     skip_bin_exe: bool,
     skip_unlisted_filter: bool,
+    skip_splice_owner_check: bool,
 }
 
 fn check_cgr1_tla_model(m: Cgr1Mutants) -> Result<usize, &'static str> {
     let mut states = 0usize;
-    for identity_ok in [false, true] {
-        for drift in [0u8, 1, 2] {
-            // 0=None, 1=ModifyOnly, 2=Structural
-            for edit in [0u8, 1, 2, 3] {
-                // 0=BodyOnly, 1=TestOnly, 2=Interface, 3=OpaqueMacro
-                for data_role in [false, true] {
-                    for bin_exe in [false, true] {
-                        for incomplete in [false, true] {
-                            for shard_corrupt in [false, true] {
-                                for filter_listed in [false, true] {
-                                    for broken in [0u8, 1, 2, 3, 4, 5] {
-                                        states += 1;
-                                        let is_structural_drift = drift == 2;
-                                        let is_modify_drift = drift == 1;
-                                        let is_interface_or_macro = edit >= 2;
+    for cache_src in [0u8, 1, 2, 3] {
+        // 0=GhcrTreeHit, 1=LocalTreeHit, 2=LatestFallback, 3=Miss
+        let exact_tree_hit = cache_src <= 1;
+        let is_miss = cache_src == 3;
+        for identity_ok in [false, true] {
+            for shallow_old_missing in [false, true] {
+                for drift in [0u8, 1, 2] {
+                    // 0=None, 1=ModifyOnly, 2=Structural
+                    let eff_drift = if is_miss {
+                        if m.skip_cache_miss_check { 0 } else { 2 }
+                    } else if exact_tree_hit {
+                        0
+                    } else if shallow_old_missing {
+                        2
+                    } else {
+                        drift
+                    };
+                    for edit in [0u8, 1, 2, 3] {
+                        // 0=BodyOnly, 1=TestOnly, 2=Interface, 3=OpaqueMacro
+                        for data_role in [false, true] {
+                            for bin_exe in [false, true] {
+                                for incomplete in [false, true] {
+                                    for shard_corrupt in [false, true] {
+                                        for filter_listed in [false, true] {
+                                            for splice_owners in [false, true] {
+                                                for broken in [0u8, 1, 2, 3, 4, 5] {
+                                                    states += 1;
+                                                    let is_structural_drift = eff_drift == 2;
+                                                    let is_modify_drift = eff_drift == 1;
+                                                    let is_interface_or_macro = edit >= 2;
 
-                                        // Decision transition mirroring `docs/specs/Cgr1.tla`:
-                                        let (dec, runs_dir, runs_data, runs_bin, runs_inc, runs_drift) =
-                                            if (!identity_ok && !m.skip_identity_check)
-                                                || (is_structural_drift && !m.skip_structural_drift)
-                                            {
-                                                ("Full", true, true, true, true, true)
-                                            } else if is_modify_drift
-                                                || (data_role && !m.skip_data_role)
-                                                || is_interface_or_macro
-                                            {
-                                                ("ScopedUnits", true, true, true, true, true)
-                                            } else if shard_corrupt && !m.skip_corrupt_shard {
-                                                ("Full", true, true, true, true, true)
-                                            } else {
-                                                (
-                                                    "Narrow",
-                                                    true,
-                                                    !data_role,
-                                                    bin_exe && !m.skip_bin_exe,
-                                                    incomplete || (!filter_listed && !m.skip_unlisted_filter),
-                                                    false,
-                                                )
-                                            };
+                                                    // Decision transition mirroring `docs/specs/Cgr1.tla`:
+                                                    let (dec, runs_dir, runs_data, runs_bin, runs_inc, runs_drift) =
+                                                        if (is_miss && !m.skip_cache_miss_check)
+                                                            || (!identity_ok && !m.skip_identity_check)
+                                                            || (is_structural_drift && !m.skip_structural_drift)
+                                                        {
+                                                            ("Full", true, true, true, true, true)
+                                                        } else if is_modify_drift
+                                                            || (data_role && !m.skip_data_role)
+                                                            || is_interface_or_macro
+                                                        {
+                                                            ("ScopedUnits", true, true, true, true, true)
+                                                        } else if shard_corrupt && !m.skip_corrupt_shard {
+                                                            ("Full", true, true, true, true, true)
+                                                        } else {
+                                                            (
+                                                                "Narrow",
+                                                                true,
+                                                                !data_role,
+                                                                bin_exe && !m.skip_bin_exe,
+                                                                incomplete || (!filter_listed && !m.skip_unlisted_filter),
+                                                                false,
+                                                            )
+                                                        };
 
-                                        // 6 Safety Invariants:
-                                        if !identity_ok && dec != "Full" {
-                                            return Err("InvIdentityFailClosed");
-                                        }
-                                        if is_structural_drift && dec != "Full" {
-                                            return Err("InvStructuralDriftFailClosed");
-                                        }
-                                        if identity_ok
-                                            && drift == 0
-                                            && !data_role
-                                            && !is_interface_or_macro
-                                            && shard_corrupt
-                                            && dec != "Full"
-                                        {
-                                            return Err("InvCorruptShardFailClosed");
-                                        }
-                                        if (data_role && !runs_data) || (bin_exe && !runs_bin) {
-                                            return Err("InvDataAndBinExePreserved");
-                                        }
-                                        if dec == "Narrow" && !filter_listed && !runs_inc {
-                                            return Err("InvUnlistedFilterFailClosed");
-                                        }
+                                                    // 8 Safety Invariants:
+                                                    if !identity_ok && dec != "Full" {
+                                                        return Err("InvIdentityFailClosed");
+                                                    }
+                                                    if (is_miss || (cache_src == 2 && shallow_old_missing))
+                                                        && dec != "Full"
+                                                    {
+                                                        return Err("InvCacheMissFailClosed");
+                                                    }
+                                                    if is_structural_drift && dec != "Full" {
+                                                        return Err("InvStructuralDriftFailClosed");
+                                                    }
+                                                    if !is_miss
+                                                        && identity_ok
+                                                        && eff_drift == 0
+                                                        && !data_role
+                                                        && !is_interface_or_macro
+                                                        && shard_corrupt
+                                                        && dec != "Full"
+                                                    {
+                                                        return Err("InvCorruptShardFailClosed");
+                                                    }
+                                                    if (data_role && !runs_data) || (bin_exe && !runs_bin) {
+                                                        return Err("InvDataAndBinExePreserved");
+                                                    }
+                                                    if dec == "Narrow" && !filter_listed && !runs_inc {
+                                                        return Err("InvUnlistedFilterFailClosed");
+                                                    }
 
-                                        let reachable = match broken {
-                                            0 => false,
-                                            1 => true,
-                                            2 => data_role,
-                                            3 => bin_exe,
-                                            4 => incomplete || is_interface_or_macro,
-                                            5 => drift != 0,
-                                            _ => false,
-                                        };
-                                        let caught = match broken {
-                                            0 => true,
-                                            1 => dec == "Full" || runs_dir,
-                                            2 => dec == "Full" || runs_data,
-                                            3 => dec == "Full" || runs_bin,
-                                            4 => dec == "Full" || runs_inc,
-                                            5 => dec == "Full" || runs_drift,
-                                            _ => false,
-                                        };
-                                        if reachable && !caught {
-                                            return Err("InvNoFalseGreen");
+                                                    let reachable = match broken {
+                                                        0 => false,
+                                                        1 => true,
+                                                        2 => data_role,
+                                                        3 => bin_exe,
+                                                        4 => incomplete || is_interface_or_macro,
+                                                        5 => eff_drift != 0,
+                                                        _ => false,
+                                                    };
+                                                    let caught = match broken {
+                                                        0 => true,
+                                                        1 => dec == "Full" || runs_dir,
+                                                        2 => dec == "Full" || runs_data,
+                                                        3 => dec == "Full" || runs_bin,
+                                                        4 => dec == "Full" || runs_inc,
+                                                        5 => dec == "Full" || runs_drift,
+                                                        _ => false,
+                                                    };
+                                                    let verdict_green = !(reachable && caught);
+                                                    if verdict_green && reachable {
+                                                        return Err("InvNoFalseGreen");
+                                                    }
+
+                                                    let splice_published = verdict_green
+                                                        && exact_tree_hit
+                                                        && identity_ok
+                                                        && !shard_corrupt
+                                                        && edit <= 1
+                                                        && !data_role
+                                                        && (splice_owners || m.skip_splice_owner_check);
+                                                    if splice_published && !splice_owners {
+                                                        return Err("InvSplicePreservesCompleteness");
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -862,17 +901,19 @@ fn check_cgr1_tla_model(m: Cgr1Mutants) -> Result<usize, &'static str> {
 #[test]
 fn cgr1_04_tla_exhaustive_model_check_and_mutation_killers() {
     let checked = check_cgr1_tla_model(Cgr1Mutants::default())
-        .expect("Cgr1.tla clean model must satisfy all 6 invariants");
-    assert_eq!(checked, 2 * 3 * 4 * 2 * 2 * 2 * 2 * 2 * 6); // 4,608 states exhaustively verified
+        .expect("Cgr1.tla clean model must satisfy all 8 invariants");
+    assert_eq!(checked, 4 * 2 * 2 * 3 * 4 * 2 * 2 * 2 * 2 * 2 * 2 * 6); // 73,728 initial scenarios (148,608 TLC states)
 
     // Every fail-closed guard mutant MUST be killed by the invariants (0% survival)!
     let mutants = [
         ("skip_identity_check", Cgr1Mutants { skip_identity_check: true, ..Default::default() }),
+        ("skip_cache_miss_check", Cgr1Mutants { skip_cache_miss_check: true, ..Default::default() }),
         ("skip_structural_drift", Cgr1Mutants { skip_structural_drift: true, ..Default::default() }),
         ("skip_corrupt_shard", Cgr1Mutants { skip_corrupt_shard: true, ..Default::default() }),
         ("skip_data_role", Cgr1Mutants { skip_data_role: true, ..Default::default() }),
         ("skip_bin_exe", Cgr1Mutants { skip_bin_exe: true, ..Default::default() }),
         ("skip_unlisted_filter", Cgr1Mutants { skip_unlisted_filter: true, ..Default::default() }),
+        ("skip_splice_owner_check", Cgr1Mutants { skip_splice_owner_check: true, ..Default::default() }),
     ];
     for (name, mut_cfg) in mutants {
         assert!(
@@ -1468,4 +1509,227 @@ fn cgr1_07_single_fd_atomic_rename_and_batch_session_reuse() {
             other => panic!("expected Narrow for f1 batch query, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn cgr1_08_tree_sha_shallow_sha256_by_tree_pruning_and_splice_soundness() {
+    // 1. Pure FIPS 180-4 SHA-256 NIST test vectors + OCI empty config digest.
+    assert_eq!(
+        carnage::cgr1::oci::sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        carnage::cgr1::oci::sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        carnage::cgr1::oci::sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    assert_eq!(
+        carnage::cgr1::oci::sha256_hex(b"{}"),
+        "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    );
+
+    // 2. Shallow `--depth=1` clone: `ensure_tree_sha` auto-fetches missing `<base_sha>` at depth 1
+    //    and resolves `<base_sha>^{tree}` cleanly!
+    let origin = TempRepo::new("n8_origin_tree_sha");
+    origin.write(".gitignore", "target/\n");
+    origin.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\nresolver = \"2\"\n",
+    );
+    origin.write(
+        "crates/a/Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    origin.write(
+        "crates/a/src/lib.rs",
+        "#[inline(never)]\npub fn f1() -> i32 { 1 }\n#[test]\nfn t_a() { assert_eq!(f1(), 1); }\n",
+    );
+    origin.write(
+        "crates/b/Cargo.toml",
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    origin.write(
+        "crates/b/src/lib.rs",
+        "#[inline(never)]\npub fn g1() -> i32 { 2 }\n#[test]\nfn t_b() { assert_eq!(g1(), 2); }\n",
+    );
+    let gen_lock = Command::new("cargo")
+        .arg("generate-lockfile")
+        .current_dir(origin.path())
+        .status()
+        .expect("generate lockfile");
+    assert!(gen_lock.success());
+    let base_commit = origin.commit("base");
+    let base_tree = carnage::cgr1::producer::ensure_tree_sha(origin.path(), &base_commit)
+        .expect("resolve origin base tree");
+
+    // Build baseline CGR1 and verify `by-tree/<base_tree>/cgr1/index.cgr1` + `header.baseline_sha == base_tree`!
+    let base_arch = origin.path().join("target/base.cgr1");
+    let rep = build_cgr1_archive(
+        origin.path(),
+        &Cgr1BuildOptions {
+            profile: "debug".into(),
+            rustflags: String::new(),
+            out_path: Some(base_arch.clone()),
+            carnage_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_carnage"))),
+            publish_mq: true,
+            quiet: true,
+        },
+    )
+    .expect("build base tree CGR1");
+    assert_eq!(rep.baseline_sha, base_tree);
+    let discovered = carnage::cgr1::producer::discover_cgr1_archive_for_tree(
+        origin.path(),
+        Some(&base_tree),
+        None,
+        "",
+        "",
+    )
+    .expect("discover by-tree archive");
+    assert!(
+        discovered.to_string_lossy().contains(&format!("by-tree/{base_tree}")),
+        "must prefer exact by-tree/<tree_sha> path, got {}",
+        discovered.display()
+    );
+
+    // Commit a BodyOnly edit in `crates/a/src/lib.rs` on origin, then shallow-clone (`--depth=1`)!
+    origin.write(
+        "crates/a/src/lib.rs",
+        "#[inline(never)]\npub fn f1() -> i32 { 99 }\n#[test]\nfn t_a() { assert_eq!(f1(), 1); }\n",
+    );
+    let head_commit = origin.commit("edit a::f1");
+    let head_tree = carnage::cgr1::producer::ensure_tree_sha(origin.path(), &head_commit)
+        .expect("resolve origin head tree");
+
+    let shallow_dir = origin.path().parent().unwrap().join("n8_shallow_clone");
+    let _ = fs::remove_dir_all(&shallow_dir);
+    let clone_st = Command::new("git")
+        .args([
+            "clone",
+            "--depth=1",
+            &format!("file://{}", origin.path().display()),
+            shallow_dir.to_str().unwrap(),
+        ])
+        .status()
+        .expect("shallow clone");
+    assert!(clone_st.success());
+    // In shallow clone, `base_commit` is NOT present until `ensure_tree_sha` fetches it at depth=1!
+    let resolved_in_shallow =
+        carnage::cgr1::producer::ensure_tree_sha(&shallow_dir, &base_commit)
+            .expect("ensure_tree_sha must depth-1 fetch base_commit in shallow clone");
+    assert_eq!(resolved_in_shallow, base_tree);
+    let q = query_cgr1_for_diff(&base_arch, &shallow_dir, &base_commit, "HEAD", "debug", "")
+        .expect("query CGR1 in shallow clone");
+    match q.decision {
+        Cgr1Decision::Narrow { targets, .. } => {
+            assert!(targets.contains(&"test:a:lib::t_a".to_string()));
+            assert!(!targets.contains(&"test:b:lib::t_b".to_string()));
+        }
+        other => panic!("expected Narrow in shallow clone, got {other:?}"),
+    }
+
+    // 3. Splice soundness: missing owning unit MUST fail closed (Err), complete capture succeeds!
+    let empty_sess = carnage::cgr1::producer::prepare_live_capture(
+        &shallow_dir,
+        Some(Path::new(env!("CARGO_BIN_EXE_carnage"))),
+    )
+    .expect("prepare empty splice session");
+    let splice_fail = carnage::cgr1::producer::splice_cgr1_archive(
+        empty_sess,
+        &base_arch,
+        &shallow_dir,
+        &base_tree,
+        &head_tree,
+        &["crates/a/src/lib.rs".into()],
+        &Cgr1BuildOptions::default(),
+        b"",
+        std::time::Instant::now(),
+    );
+    assert!(
+        splice_fail.is_err(),
+        "splice MUST fail closed when owning unit was not freshly compiled!"
+    );
+    let _ = fs::remove_dir_all(&shallow_dir);
+
+    // 4. Astra S1 regressions:
+    //    (a) swapped `#[path = "a.rs"] mod b; #[path = "b.rs"] mod a;`
+    //    (b) custom `[lib] path = "src/root.rs"` colliding with `mod root { pub fn f() {} }`
+    // Neither may falsely match the wrong symbol and skip the failing test!
+    let ws_swap = TempRepo::new("n8_path_swap");
+    ws_swap.write(".gitignore", "target/\n");
+    ws_swap.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/swp\", \"crates/cust\"]\nresolver = \"2\"\n",
+    );
+    ws_swap.write(
+        "crates/swp/Cargo.toml",
+        "[package]\nname = \"swp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    ws_swap.write(
+        "crates/swp/src/lib.rs",
+        "#[path = \"a.rs\"]\npub mod b;\n#[path = \"b.rs\"]\npub mod a;\n#[test]\nfn t_a() { assert_eq!(a::f(), 10); }\n#[test]\nfn t_b() { assert_eq!(b::f(), 20); }\n",
+    );
+    ws_swap.write(
+        "crates/swp/src/a.rs",
+        "#[inline(never)]\npub fn f() -> i32 { 20 }\n",
+    );
+    ws_swap.write(
+        "crates/swp/src/b.rs",
+        "#[inline(never)]\npub fn f() -> i32 { 10 }\n",
+    );
+    ws_swap.write(
+        "crates/cust/Cargo.toml",
+        "[package]\nname = \"cust\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"src/root.rs\"\n",
+    );
+    ws_swap.write(
+        "crates/cust/src/root.rs",
+        "#[inline(never)]\npub fn f() -> i32 { 1 }\npub mod root { #[inline(never)] pub fn f() -> i32 { 2 } }\n#[test]\nfn t_top() { assert_eq!(f(), 1); }\n#[test]\nfn t_mod() { assert_eq!(root::f(), 2); }\n",
+    );
+    assert!(
+        Command::new("cargo")
+            .arg("generate-lockfile")
+            .current_dir(ws_swap.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let swp_base = ws_swap.commit("swp base");
+    let swp_arch = ws_swap.path().join("target/swp.cgr1");
+    build_cgr1_archive(
+        ws_swap.path(),
+        &Cgr1BuildOptions {
+            out_path: Some(swp_arch.clone()),
+            publish_mq: false,
+            carnage_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_carnage"))),
+            ..Cgr1BuildOptions::default()
+        },
+    )
+    .expect("build swp CGR1");
+    ws_swap.write(
+        "crates/swp/src/a.rs",
+        "#[inline(never)]\npub fn f() -> i32 { 999 }\n",
+    );
+    let swp_head = ws_swap.commit("break a.rs (mod b)");
+    let swp_res = query_cgr1_for_diff(&swp_arch, ws_swap.path(), &swp_base, &swp_head, "debug", "")
+        .expect("query swp CGR1");
+    assert!(
+        compare_shadow_prediction(&swp_res.decision, &["test:swp:lib::t_b".to_string()]).ok,
+        "swapped #[path] edit in a.rs MUST cover t_b (got {:?})",
+        swp_res.decision
+    );
+    ws_swap.write(
+        "crates/cust/src/root.rs",
+        "#[inline(never)]\npub fn f() -> i32 { 777 }\npub mod root { #[inline(never)] pub fn f() -> i32 { 2 } }\n#[test]\nfn t_top() { assert_eq!(f(), 1); }\n#[test]\nfn t_mod() { assert_eq!(root::f(), 2); }\n",
+    );
+    let cust_head = ws_swap.commit("break cust root::f");
+    let cust_res =
+        query_cgr1_for_diff(&swp_arch, ws_swap.path(), &swp_head, &cust_head, "debug", "")
+            .expect("query cust CGR1");
+    assert!(
+        compare_shadow_prediction(&cust_res.decision, &["test:cust:lib::t_top".to_string()]).ok,
+        "custom [lib] path = src/root.rs MUST cover t_top (got {:?})",
+        cust_res.decision
+    );
 }

@@ -12,11 +12,14 @@ use crate::cgr1::eval::{
     Cgr1Decision, Cgr1DiffEntry, Cgr1EditSummary, Cgr1EvalRequest, Cgr1EvalResult, evaluate_cgr1,
 };
 use crate::cgr1::linker::{run_link_capture, run_rustc_wrapper};
+use crate::cgr1::oci::{
+    ghcr_pull_cgr1, ghcr_push_cgr1, local_tree_cache_path, resolve_ghcr_repo, resolve_ghcr_token,
+};
 use crate::cgr1::producer::{
     Cgr1BuildOptions, build_cgr1_archive, compute_cgr1_build_digest,
+    discover_cgr1_archive_for_tree, ensure_tree_sha,
 };
 use crate::cgr1::wire::{Cgr1Archive, Cgr1ByteSource};
-use crate::ci::scope::read_pr_diff_entries;
 use crate::gate::{FileFingerprint, GateDecision, evaluate_gate, fingerprint_source};
 use crate::impact::format::{GitMqImpactRequest, GitMqImpactResponse, GitMqItemImpact};
 
@@ -281,31 +284,52 @@ impl Cgr1QuerySession {
     }
 
     /// Evaluates one `(base_sha, head_sha, pr_entries)` diff using the cached archive, digest,
-    /// drift diff, and blob fingerprints.
+    /// tree_sha identity, drift diff, and blob fingerprints.
     pub fn evaluate_entries(
         &mut self,
         base_sha: &str,
         head_sha: &str,
         pr_entries: &[(String, String)],
     ) -> Cgr1EvalResult {
-        let drift_changes = if self.archive.header.baseline_sha != base_sha {
-            if let Some(cached) = self.drift_cache.get(base_sha) {
+        let base_tree = match ensure_tree_sha(&self.root, base_sha) {
+            Ok(t) => t,
+            Err(e) => {
+                return Cgr1EvalResult {
+                    decision: Cgr1Decision::Full { reason: e },
+                    shards_loaded: 0,
+                };
+            }
+        };
+        let head_tree = match ensure_tree_sha(&self.root, head_sha) {
+            Ok(t) => t,
+            Err(e) => {
+                return Cgr1EvalResult {
+                    decision: Cgr1Decision::Full { reason: e },
+                    shards_loaded: 0,
+                };
+            }
+        };
+
+        let drift_changes = if self.archive.header.baseline_sha != base_tree {
+            if let Some(cached) = self.drift_cache.get(&base_tree) {
                 cached.clone()
             } else {
+                // On shallow clones missing an older `latest` baseline tree, `read_tree_diff_entries`
+                // returns Err and we inject a synthetic structural drift to fail closed to Full.
                 let d: Vec<Cgr1DiffEntry> =
-                    read_pr_diff_entries(&self.root, &self.archive.header.baseline_sha, base_sha)
+                    read_tree_diff_entries(&self.root, &self.archive.header.baseline_sha, &base_tree)
                         .unwrap_or_else(|_| vec![("A".into(), "Cargo.toml".into())])
                         .into_iter()
                         .map(|(status, path)| Cgr1DiffEntry { status, path })
                         .collect();
-                self.drift_cache.insert(base_sha.to_string(), d.clone());
+                self.drift_cache.insert(base_tree.clone(), d.clone());
                 d
             }
         } else {
             Vec::new()
         };
 
-        let edit_summary = self.classify_diff(base_sha, head_sha, pr_entries);
+        let edit_summary = self.classify_diff(&base_tree, &head_tree, pr_entries);
         let pr_changes = pr_entries
             .iter()
             .map(|(status, path)| Cgr1DiffEntry {
@@ -314,7 +338,7 @@ impl Cgr1QuerySession {
             })
             .collect();
         let req = Cgr1EvalRequest {
-            expected_baseline_sha: base_sha.to_string(),
+            expected_baseline_sha: base_tree,
             expected_build_digest: self.build_digest,
             drift_changes,
             pr_changes,
@@ -322,6 +346,48 @@ impl Cgr1QuerySession {
         };
         evaluate_cgr1(&mut self.archive, &req)
     }
+}
+
+/// Computes `(status, path)` diff entries directly between two Git tree/commit SHAs.
+pub fn read_tree_diff_entries(
+    root: &Path,
+    base_rev: &str,
+    head_rev: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let out = Command::new("git")
+        .args([
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            base_rev,
+            head_rev,
+        ])
+        .current_dir(root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("git diff {base_rev}..{head_rev}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git diff {base_rev}..{head_rev} failed"));
+    }
+    let parts: Vec<&[u8]> = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if !parts.len().is_multiple_of(2) {
+        return Err("malformed git diff output".into());
+    }
+    let mut res = Vec::with_capacity(parts.len() / 2);
+    let mut it = parts.into_iter();
+    while let (Some(st), Some(p)) = (it.next(), it.next()) {
+        res.push((
+            String::from_utf8_lossy(st).into_owned(),
+            String::from_utf8_lossy(p).into_owned(),
+        ));
+    }
+    Ok(res)
 }
 
 fn qualified_symbol_for_file(rel: &str, crate_name: &str, fn_name: &str) -> String {
@@ -364,11 +430,14 @@ pub(crate) fn try_git_mq_batch_via_cgr1(
     if req.changes.iter().any(|c| c.head_sha.is_none()) {
         return None;
     }
-    let archive_path = crate::cgr1::producer::discover_cgr1_archive(root, "", "")?;
     let rustflags = env::var("CARNAGE_CI_RUSTFLAGS")
         .or_else(|_| env::var("RUSTFLAGS"))
         .unwrap_or_default();
     let profile = env::var("CARNAGE_CGR1_PROFILE").unwrap_or_else(|_| "debug".into());
+    let base_tree = ensure_tree_sha(root, &req.base_sha).ok();
+    let digest = compute_cgr1_build_digest(root, &profile, &rustflags);
+    let archive_path =
+        discover_cgr1_archive_for_tree(root, base_tree.as_deref(), Some(&digest), "", "")?;
     let mut session = Cgr1QuerySession::open(&archive_path, root, &profile, &rustflags).ok()?;
     let has_ratchet_file = root.join(".carnage/ratchet.txt").is_file();
 
@@ -547,8 +616,10 @@ pub fn query_cgr1_for_diff(
     rustflags: &str,
 ) -> Result<Cgr1EvalResult, String> {
     let mut session = Cgr1QuerySession::open(archive_path, ws_root, profile, rustflags)?;
-    let pr_raw = read_pr_diff_entries(&session.root, base_sha, head_sha)?;
-    Ok(session.evaluate_entries(base_sha, head_sha, &pr_raw))
+    let base_tree = ensure_tree_sha(&session.root, base_sha)?;
+    let head_tree = ensure_tree_sha(&session.root, head_sha)?;
+    let pr_raw = read_tree_diff_entries(&session.root, &base_tree, &head_tree)?;
+    Ok(session.evaluate_entries(&base_tree, &head_tree, &pr_raw))
 }
 
 /// Dispatches `carnage _link ...`, `carnage _rustc ...`, and `carnage cgr1 ...`.
@@ -571,11 +642,147 @@ fn run_cgr1_subcommand(args: &[String]) -> ExitCode {
         "build" => run_cgr1_build_cli(&args[1..]),
         "inspect" => run_cgr1_inspect_cli(&args[1..]),
         "query" => run_cgr1_query_cli(&args[1..]),
+        "pull" => run_cgr1_pull_cli(&args[1..]),
+        "push" => run_cgr1_push_cli(&args[1..]),
         _ => {
             eprintln!(
-                "Usage:\n  carnage cgr1 build -w <ws> [--out <path>] [--profile debug|release] [--publish-mq]\n  carnage cgr1 inspect <archive> [--units] [--explain-file <rel>]\n  carnage cgr1 query <archive> -w <ws> --base <sha> --head <sha>"
+                "Usage:\n  carnage cgr1 build -w <ws> [--out <path>] [--profile debug|release] [--publish-mq]\n  carnage cgr1 inspect <archive> [--units] [--explain-file <rel>]\n  carnage cgr1 query <archive> -w <ws> --base <sha> --head <sha>\n  carnage cgr1 pull -w <ws> --base <rev> [--repo <owner/repo>] [--profile debug|release]\n  carnage cgr1 push <archive> -w <ws> [--repo <owner/repo>] [--profile debug|release]"
             );
             ExitCode::from(2)
+        }
+    }
+}
+
+fn run_cgr1_pull_cli(args: &[String]) -> ExitCode {
+    let mut ws = PathBuf::from(".");
+    let mut base = String::from("HEAD");
+    let mut profile = String::from("debug");
+    let mut rustflags = String::new();
+    let mut repo_opt = resolve_ghcr_repo();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-w" | "--workspace" if i + 1 < args.len() => {
+                ws = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--base" if i + 1 < args.len() => {
+                base = args[i + 1].clone();
+                i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                profile = args[i + 1].clone();
+                i += 2;
+            }
+            "--rustflags" if i + 1 < args.len() => {
+                rustflags = args[i + 1].clone();
+                i += 2;
+            }
+            "--repo" if i + 1 < args.len() => {
+                repo_opt = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let Some(repo) = repo_opt else {
+        eprintln!("carnage cgr1 pull: missing --repo or GITHUB_REPOSITORY");
+        return ExitCode::from(2);
+    };
+    let root = fs::canonicalize(&ws).unwrap_or(ws);
+    let tree_sha = match ensure_tree_sha(&root, &base) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("carnage cgr1 pull: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let digest = compute_cgr1_build_digest(&root, &profile, &rustflags);
+    let dest = local_tree_cache_path(&tree_sha, &digest);
+    let token = resolve_ghcr_token();
+    match ghcr_pull_cgr1(&repo, token.as_deref(), &tree_sha, digest, &dest) {
+        Ok(Some(st)) => {
+            println!(
+                "CGR1 pull HIT: {} ({} bytes, {:.1} ms, local={}) -> {}",
+                st.tag,
+                st.bytes,
+                st.elapsed_ms,
+                st.from_local_cache,
+                st.path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            println!("CGR1 pull MISS: tree={tree_sha}");
+            ExitCode::from(3)
+        }
+        Err(e) => {
+            eprintln!("carnage cgr1 pull error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_cgr1_push_cli(args: &[String]) -> ExitCode {
+    let Some(archive_str) = args.first() else {
+        eprintln!("carnage cgr1 push: missing archive path");
+        return ExitCode::from(2);
+    };
+    let mut ws = PathBuf::from(".");
+    let mut profile = String::from("debug");
+    let mut rustflags = String::new();
+    let mut repo_opt = resolve_ghcr_repo();
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-w" | "--workspace" if i + 1 < args.len() => {
+                ws = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                profile = args[i + 1].clone();
+                i += 2;
+            }
+            "--rustflags" if i + 1 < args.len() => {
+                rustflags = args[i + 1].clone();
+                i += 2;
+            }
+            "--repo" if i + 1 < args.len() => {
+                repo_opt = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let Some(repo) = repo_opt else {
+        eprintln!("carnage cgr1 push: missing --repo or GITHUB_REPOSITORY");
+        return ExitCode::from(2);
+    };
+    let Some(token) = resolve_ghcr_token() else {
+        eprintln!("carnage cgr1 push: missing GITHUB_TOKEN / CARNAGE_CGR1_GHCR_TOKEN");
+        return ExitCode::from(2);
+    };
+    let root = fs::canonicalize(&ws).unwrap_or(ws);
+    let archive_path = Path::new(archive_str);
+    let arch = match open_cgr1_file(archive_path) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("carnage cgr1 push: invalid archive: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let digest = compute_cgr1_build_digest(&root, &profile, &rustflags);
+    match ghcr_push_cgr1(&repo, &token, &arch.header.baseline_sha, digest, archive_path) {
+        Ok(st) => {
+            println!(
+                "CGR1 push OK: {} ({} bytes, {:.1} ms, skipped={})",
+                st.tag, st.bytes, st.elapsed_ms, st.skipped_existing
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("carnage cgr1 push error: {e}");
+            ExitCode::from(1)
         }
     }
 }

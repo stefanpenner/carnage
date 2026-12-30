@@ -10,7 +10,9 @@ pub mod contract;
 pub mod eval;
 pub mod linker;
 pub mod obj_reloc;
+pub mod oci;
 pub mod producer;
+pub(crate) mod scan;
 pub mod wire;
 
 pub use cli::{Cgr1QuerySession, open_cgr1_file};

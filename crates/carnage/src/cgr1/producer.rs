@@ -101,7 +101,45 @@ pub fn compute_cgr1_build_digest(root: &Path, profile: &str, rustflags: &str) ->
     *hasher.finalize().as_bytes()
 }
 
-fn git_rev_parse_head(root: &Path) -> Result<String, String> {
+/// Resolves `rev` to its canonical 40-hex Git `tree_sha` (`git rev-parse --verify <rev>^{tree}`).
+/// On shallow clones where `rev` is missing locally, fetches `--no-tags --depth=1 origin <rev>` first.
+pub fn ensure_tree_sha(root: &Path, rev: &str) -> Result<String, String> {
+    let try_tree = |r: &str| -> Option<String> {
+        let out = Command::new("git")
+            .args(["rev-parse", "--verify", &format!("{r}^{{tree}}")])
+            .current_dir(root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
+    };
+    if let Some(tree) = try_tree(rev) {
+        return Ok(tree);
+    }
+    let fetched = Command::new("git")
+        .args(["fetch", "--no-tags", "--depth=1", "origin", rev])
+        .current_dir(root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if fetched {
+        if let Some(tree) = try_tree(rev) {
+            return Ok(tree);
+        }
+        if let Some(tree) = try_tree("FETCH_HEAD") {
+            return Ok(tree);
+        }
+    }
+    Err(format!("unable to resolve tree_sha for `{rev}`"))
+}
+
+fn git_rev_parse_head_tree(root: &Path) -> Result<String, String> {
     let dirty = Command::new("git")
         .args(["status", "--porcelain"])
         .current_dir(root)
@@ -113,15 +151,7 @@ fn git_rev_parse_head(root: &Path) -> Result<String, String> {
     if !String::from_utf8_lossy(&dirty.stdout).trim().is_empty() {
         return Err("refusing to stamp CGR1 archive on a dirty git worktree (commit or stash changes first)".into());
     }
-    let out = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("git rev-parse HEAD: {e}"))?;
-    if !out.status.success() {
-        return Err("git rev-parse HEAD failed".into());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    ensure_tree_sha(root, "HEAD")
 }
 
 #[derive(Deserialize)]
@@ -166,7 +196,50 @@ struct CapturedUnit {
     manifest_dir: PathBuf,
     is_test_exe: bool,
     is_build_script: bool,
+    has_custom_src_path: bool,
     extra_build_inputs: Vec<String>,
+}
+
+/// True when a Cargo target overrides its default root file (`[lib] path = "src/root.rs"`)
+/// or library crate name (`[lib] name = "other"`), which can diverge from filename-inferred
+/// module paths in `qualified_symbol_for_file`. Such units fail closed (`UNIT_FLAG_INCOMPLETE`).
+fn has_nonstandard_target_layout(
+    manifest_dir: &Path,
+    crate_name: &str,
+    src_path: &str,
+    tkind: Cgr1TargetKind,
+    tname: &str,
+) -> bool {
+    if matches!(tkind, Cgr1TargetKind::Lib | Cgr1TargetKind::LibRlib)
+        && tname.replace('-', "_") != crate_name.replace('-', "_")
+    {
+        return true;
+    }
+    if src_path.is_empty() {
+        return false;
+    }
+    let p = Path::new(src_path);
+    let canon_p = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon_m = fs::canonicalize(manifest_dir).unwrap_or_else(|_| manifest_dir.to_path_buf());
+    let matches_any = |candidates: &[PathBuf]| {
+        candidates.iter().any(|c| {
+            c == p || fs::canonicalize(c).map(|cc| cc == canon_p).unwrap_or(false)
+        })
+    };
+    match tkind {
+        Cgr1TargetKind::Lib | Cgr1TargetKind::LibRlib => {
+            !matches_any(&[canon_m.join("src/lib.rs")])
+        }
+        Cgr1TargetKind::Bin | Cgr1TargetKind::BinTest => !matches_any(&[
+            canon_m.join("src/main.rs"),
+            canon_m.join("src/bin").join(format!("{tname}.rs")),
+            canon_m.join("src/bin").join(tname).join("main.rs"),
+        ]),
+        Cgr1TargetKind::Integration | Cgr1TargetKind::CustomHarness => !matches_any(&[
+            canon_m.join("tests").join(format!("{tname}.rs")),
+            canon_m.join("tests").join(tname).join("main.rs"),
+        ]),
+    }
 }
 
 fn pkg_name_from_id(id: &str) -> String {
@@ -180,236 +253,9 @@ fn pkg_name_from_id(id: &str) -> String {
     id.split_whitespace().next().unwrap_or(id).to_string()
 }
 
-fn manifest_declares_custom_harness(manifest_dir: &Path, target_name: &str) -> bool {
-    let Ok(raw) = fs::read_to_string(manifest_dir.join("Cargo.toml")) else {
-        return false;
-    };
-    let mut in_matching_section = false;
-    let mut section_has_harness_false = false;
-    let mut section_name: Option<String> = None;
-    let flush = |in_sec: bool, hfalse: bool, name: &Option<String>| -> bool {
-        if !in_sec || !hfalse {
-            return false;
-        }
-        name.as_deref().is_none_or(|n| n == target_name)
-    };
-    for raw_line in raw.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') {
-            if flush(in_matching_section, section_has_harness_false, &section_name) {
-                return true;
-            }
-            in_matching_section = line == "[[test]]" || line == "[lib]" || line == "[[bin]]";
-            section_has_harness_false = false;
-            section_name = None;
-            continue;
-        }
-        if !in_matching_section {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim();
-            let val = v.trim().trim_matches('"');
-            if key == "name" {
-                section_name = Some(val.to_string());
-            } else if key == "harness" && val == "false" {
-                section_has_harness_false = true;
-            }
-        }
-    }
-    flush(in_matching_section, section_has_harness_false, &section_name)
-}
-
-fn parse_libtest_summary_footer(line: &str) -> Option<usize> {
-    let (left, right) = line.split_once(',')?;
-    let tests: usize = left
-        .trim()
-        .strip_suffix(" tests")
-        .or_else(|| left.trim().strip_suffix(" test"))?
-        .parse()
-        .ok()?;
-    let benches: usize = right
-        .trim()
-        .strip_suffix(" benchmarks")
-        .or_else(|| right.trim().strip_suffix(" benchmark"))?
-        .parse()
-        .ok()?;
-    Some(tests + benches)
-}
-
-fn parse_list_terse(exe: &Path, manifest_dir: &Path, target_name: &str) -> Result<Vec<String>, String> {
-    if manifest_declares_custom_harness(manifest_dir, target_name) {
-        return Err(format!("target `{target_name}` declares harness = false"));
-    }
-    let out = Command::new(exe)
-        .arg("--list")
-        .current_dir(manifest_dir)
-        .output()
-        .map_err(|e| format!("spawn {} --list: {e}", exe.display()))?;
-    if !out.status.success() {
-        return Err(format!("{} --list exited {:?}", exe.display(), out.status.code()));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    let mut footer_total: Option<usize> = None;
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if let Some(name) = trimmed
-            .strip_suffix(": test")
-            .or_else(|| trimmed.strip_suffix(": benchmark"))
-        {
-            names.insert(name.to_string());
-        } else if let Some(total) = parse_libtest_summary_footer(trimmed) {
-            footer_total = Some(total);
-        }
-    }
-    // Fail closed if `--list` did not print libtest's `<N> test(s), <M> benchmark(s)` footer
-    // (catches `harness = false` binaries exiting 0 with empty or custom stdout!).
-    match footer_total {
-        Some(total) if total == names.len() => Ok(names.into_iter().collect()),
-        _ => Err(format!("{} --list missing valid libtest summary footer", exe.display())),
-    }
-}
-
-fn normalize_rel(root: &Path, p: &Path) -> Option<String> {
-    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canon
-        .strip_prefix(root)
-        .ok()
-        .map(|r| r.to_string_lossy().replace('\\', "/"))
-}
-
-fn scan_file_for_data_includes_and_bins(
-    root: &Path,
-    rs_path: &Path,
-    data_out: &mut BTreeSet<String>,
-    bins_out: &mut BTreeSet<String>,
-    unresolved_include: &mut bool,
-    wildcard_bin_consumer: &mut bool,
-) {
-    let Ok(src) = fs::read_to_string(rs_path) else {
-        return;
-    };
-    if !src.contains("include")
-        && !src.contains("BIN_EXE")
-        && !src.contains("CARGO_BIN")
-        && !src.contains("env")
-        && !src.contains("current_exe")
-    {
-        return;
-    }
-    let Ok(ts) = src.parse::<proc_macro2::TokenStream>() else {
-        *unresolved_include = true;
-        *wildcard_bin_consumer = true;
-        return;
-    };
-    let dir = rs_path.parent().unwrap_or(root);
-    scan_stream_roles(
-        root,
-        dir,
-        ts,
-        data_out,
-        bins_out,
-        unresolved_include,
-        wildcard_bin_consumer,
-    );
-}
-
-fn extract_first_env_literal(stream: proc_macro2::TokenStream) -> Option<String> {
-    let tts: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
-    let valid_shape = tts.len() == 1
-        || (tts.len() == 3
-            && matches!(&tts[1], proc_macro2::TokenTree::Punct(p) if p.as_char() == ',')
-            && matches!(&tts[2], proc_macro2::TokenTree::Literal(_)));
-    if !valid_shape {
-        return None;
-    }
-    let proc_macro2::TokenTree::Literal(lit) = &tts[0] else {
-        return None;
-    };
-    syn::parse2::<syn::LitStr>(proc_macro2::TokenTree::Literal(lit.clone()).into())
-        .ok()
-        .map(|s| s.value())
-}
-
-fn scan_stream_roles(
-    root: &Path,
-    dir: &Path,
-    stream: proc_macro2::TokenStream,
-    data_out: &mut BTreeSet<String>,
-    bins_out: &mut BTreeSet<String>,
-    unresolved_include: &mut bool,
-    wildcard_bin_consumer: &mut bool,
-) {
-    let tts: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
-    for (i, tt) in tts.iter().enumerate() {
-        match tt {
-            proc_macro2::TokenTree::Ident(id)
-                if matches!(id.to_string().as_str(), "include_str" | "include_bytes" | "include")
-                    && matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!')
-                    && let Some(proc_macro2::TokenTree::Group(g)) = tts.get(i + 2) =>
-            {
-                if let Ok(lit) = syn::parse2::<syn::LitStr>(g.stream()) {
-                    if let Some(rel) = normalize_rel(root, &dir.join(lit.value())) {
-                        data_out.insert(rel);
-                    } else {
-                        *unresolved_include = true;
-                    }
-                } else {
-                    *unresolved_include = true;
-                }
-            }
-            proc_macro2::TokenTree::Ident(id)
-                if matches!(id.to_string().as_str(), "env" | "option_env")
-                    && matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!')
-                    && let Some(proc_macro2::TokenTree::Group(g)) = tts.get(i + 2) =>
-            {
-                if let Some(val) = extract_first_env_literal(g.stream()) {
-                    if let Some(rest) = val.strip_prefix("CARGO_BIN_EXE_")
-                        && !rest.is_empty()
-                    {
-                        bins_out.insert(rest.to_string());
-                    }
-                } else {
-                    // Non-literal `env!(concat!("CARGO_BIN_", "EXE_app"))` or macro variable:
-                    // fail closed by attaching this unit as a consumer of EVERY workspace binary.
-                    *wildcard_bin_consumer = true;
-                }
-            }
-            proc_macro2::TokenTree::Ident(id) if id == "current_exe" => {
-                // Runtime sibling-binary discovery (`current_exe().parent().join("../app")`).
-                *wildcard_bin_consumer = true;
-            }
-            proc_macro2::TokenTree::Literal(lit) => {
-                if let Ok(s) = syn::parse2::<syn::LitStr>(proc_macro2::TokenTree::Literal(lit.clone()).into()) {
-                    let val = s.value();
-                    if let Some(rest) = val.strip_prefix("CARGO_BIN_EXE_")
-                        && !rest.is_empty()
-                    {
-                        bins_out.insert(rest.to_string());
-                    } else if val.contains("BIN_EXE_") || val.contains("CARGO_BIN_") {
-                        *wildcard_bin_consumer = true;
-                    }
-                }
-            }
-            proc_macro2::TokenTree::Group(g) => {
-                scan_stream_roles(
-                    root,
-                    dir,
-                    g.stream(),
-                    data_out,
-                    bins_out,
-                    unresolved_include,
-                    wildcard_bin_consumer,
-                );
-            }
-            _ => {}
-        }
-    }
-}
+use super::scan::{
+    normalize_rel, parse_list_terse, scan_file_for_data_includes_and_bins,
+};
 
 fn matches_candidate_path(stripped: &str, candidate: &str) -> bool {
     if stripped == candidate {
@@ -571,7 +417,7 @@ pub fn finish_live_capture(
 ) -> Result<Cgr1BuildReport, String> {
     let root = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
     let ws_graph = load_workspace_graph(&root, false)?;
-    let baseline_sha = git_rev_parse_head(&root)?;
+    let baseline_sha = git_rev_parse_head_tree(&root)?;
     let build_digest = compute_cgr1_build_digest(&root, &opts.profile, &opts.rustflags);
 
     let captures = load_captures_map(&session.cap_dir);
@@ -603,7 +449,7 @@ pub fn finish_live_capture(
         .unwrap_or_else(|| root.join("target").join("carnage-cgr1.bin"));
     write_bytes_atomic(&archive_path, &raw_bytes)?;
     if opts.publish_mq {
-        publish_to_mq_cache(&root, &raw_bytes)?;
+        publish_to_mq_cache(&root, &baseline_sha, &raw_bytes)?;
     }
 
     Ok(Cgr1BuildReport {
@@ -620,11 +466,118 @@ pub fn finish_live_capture(
     })
 }
 
+/// Pre-merge PR shard splicing (enforces TLC `InvSplicePreservesCompleteness` literally):
+/// Replaces ONLY the units freshly captured during a selective PR run inside `base_archive_path`,
+/// refusing to splice unless every unit owning an edited file was recompiled cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn splice_cgr1_archive(
+    session: Cgr1LiveCaptureSession,
+    base_archive_path: &Path,
+    ws_root: &Path,
+    base_tree: &str,
+    head_tree: &str,
+    edited_files: &[String],
+    opts: &Cgr1BuildOptions,
+    cargo_json_stdout: &[u8],
+    t0: Instant,
+) -> Result<Cgr1BuildReport, String> {
+    let root = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+    let actual_head = git_rev_parse_head_tree(&root)?;
+    if actual_head != head_tree {
+        return Err("splice head_tree mismatch with checked-out HEAD".into());
+    }
+    let build_digest = compute_cgr1_build_digest(&root, &opts.profile, &opts.rustflags);
+    let mut base_arch = crate::cgr1::open_cgr1_file(base_archive_path)?;
+    if base_arch.header.baseline_sha != base_tree || base_arch.header.build_digest != build_digest {
+        return Err("splice base archive identity mismatch".into());
+    }
+    let mut required_uids: BTreeSet<u32> = BTreeSet::new();
+    for rel in edited_files {
+        let Some(uids) = base_arch.dir.find_input_units(rel) else {
+            return Err(format!("splice edited file `{rel}` not indexed in base archive"));
+        };
+        required_uids.extend(uids.iter().copied());
+    }
+
+    let ws_graph = load_workspace_graph(&root, false)?;
+    let captures = load_captures_map(&session.cap_dir);
+    let (captured_units, has_excluded) = collect_captured_units(&root, &ws_graph, cargo_json_stdout);
+    if has_excluded {
+        return Err("splice refused on excluded local path dependency".into());
+    }
+    let (fresh_dir, fresh_shards) =
+        assemble_cgr1(&root, &ws_graph, captured_units, &captures, false);
+    drop(session);
+
+    let fresh_map: BTreeMap<&str, (&Cgr1UnitDir, &Cgr1Shard)> = fresh_dir
+        .units
+        .iter()
+        .zip(fresh_shards.iter())
+        .map(|(u, s)| (u.unit_key.as_str(), (u, s)))
+        .collect();
+
+    for &uid in &required_uids {
+        let ukey = base_arch.dir.units[uid as usize].unit_key.as_str();
+        let Some((_, fshard)) = fresh_map.get(ukey) else {
+            return Err(format!("splice missing freshly compiled owning unit `{ukey}`"));
+        };
+        if !fshard.unit_complete {
+            return Err(format!("splice owning unit `{ukey}` incomplete"));
+        }
+    }
+
+    let mut merged_dir = base_arch.dir.clone();
+    let mut merged_shards = Vec::with_capacity(merged_dir.units.len());
+    for uid in 0..merged_dir.units.len() {
+        let ukey = merged_dir.units[uid].unit_key.clone();
+        if let Some((fu, fs_shard)) = fresh_map.get(ukey.as_str()) {
+            merged_dir.units[uid].flags = fu.flags;
+            merged_shards.push((*fs_shard).clone());
+        } else {
+            let orig = base_arch.load_shard(uid as u32)?.clone();
+            merged_shards.push(orig);
+        }
+    }
+
+    let total_nodes: usize = merged_shards.iter().map(|s| s.nodes.len()).sum();
+    let total_edges: usize = merged_shards.iter().map(|s| s.rev_edges.edges.len()).sum();
+    let total_listed_tests: usize = merged_shards.iter().map(|s| s.listed_tests.len()).sum();
+    let incomplete_units = merged_dir
+        .units
+        .iter()
+        .filter(|u| (u.flags & UNIT_FLAG_INCOMPLETE) != 0)
+        .count();
+    let unit_count = merged_dir.units.len();
+
+    let raw_bytes = encode_cgr1_archive(head_tree, build_digest, merged_dir, &merged_shards)?;
+    let archive_path = opts
+        .out_path
+        .clone()
+        .unwrap_or_else(|| crate::cgr1::oci::local_tree_cache_path(head_tree, &build_digest));
+    write_bytes_atomic(&archive_path, &raw_bytes)?;
+    if opts.publish_mq {
+        publish_to_mq_cache(&root, head_tree, &raw_bytes)?;
+    }
+
+    Ok(Cgr1BuildReport {
+        baseline_sha: head_tree.to_string(),
+        build_digest_hex: blake3::Hash::from(build_digest).to_hex()[..16].to_string(),
+        archive_path,
+        archive_bytes: raw_bytes.len(),
+        units: unit_count,
+        total_nodes,
+        total_edges,
+        total_listed_tests,
+        incomplete_units,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
 /// Builds a `CGR1` archive for `ws_root` using stable `cargo test --no-run` + linker capture.
 pub fn build_cgr1_archive(ws_root: &Path, opts: &Cgr1BuildOptions) -> Result<Cgr1BuildReport, String> {
     let t0 = Instant::now();
     let root = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
-    let _ = git_rev_parse_head(&root)?;
+    let _ = git_rev_parse_head_tree(&root)?;
     let session = prepare_live_capture(&root, opts.carnage_bin.as_deref())?;
 
     let mut cmd = Command::new("cargo");
@@ -815,6 +768,7 @@ fn collect_captured_units(
                     manifest_dir,
                     is_test_exe: false,
                     is_build_script: true,
+                    has_custom_src_path: false,
                     extra_build_inputs: Vec::new(),
                 },
             );
@@ -836,6 +790,13 @@ fn collect_captured_units(
                 (Cgr1TargetKind::BinTest, make_unit_key(&cname, kind_tag, Some(&target.name)))
             };
             let dep_info = find_dep_info_for_artifact(&exe);
+            let custom_layout = has_nonstandard_target_layout(
+                &manifest_dir,
+                &cname,
+                &target.src_path,
+                tkind,
+                &target.name,
+            );
             map.insert(
                 ukey.clone(),
                 CapturedUnit {
@@ -848,6 +809,7 @@ fn collect_captured_units(
                     manifest_dir,
                     is_test_exe: true,
                     is_build_script: false,
+                    has_custom_src_path: custom_layout,
                     extra_build_inputs: Vec::new(),
                 },
             );
@@ -858,6 +820,13 @@ fn collect_captured_units(
             let exe = PathBuf::from(&exe_str);
             let ukey = make_unit_key(&cname, "bin", Some(&target.name));
             let dep_info = find_dep_info_for_artifact(&exe);
+            let custom_layout = has_nonstandard_target_layout(
+                &manifest_dir,
+                &cname,
+                &target.src_path,
+                Cgr1TargetKind::Bin,
+                &target.name,
+            );
             map.insert(
                 ukey.clone(),
                 CapturedUnit {
@@ -870,6 +839,7 @@ fn collect_captured_units(
                     manifest_dir,
                     is_test_exe: false,
                     is_build_script: false,
+                    has_custom_src_path: custom_layout,
                     extra_build_inputs: Vec::new(),
                 },
             );
@@ -894,6 +864,13 @@ fn collect_captured_units(
                 base_key
             };
             let dep_info = find_dep_info_for_artifact(&art);
+            let custom_layout = has_nonstandard_target_layout(
+                &manifest_dir,
+                &cname,
+                &target.src_path,
+                Cgr1TargetKind::LibRlib,
+                &target.name,
+            );
             map.insert(
                 ukey.clone(),
                 CapturedUnit {
@@ -906,6 +883,7 @@ fn collect_captured_units(
                     manifest_dir,
                     is_test_exe: false,
                     is_build_script: false,
+                    has_custom_src_path: custom_layout,
                     extra_build_inputs: Vec::new(),
                 },
             );
@@ -955,7 +933,7 @@ fn assemble_cgr1(
         let mut inputs_role: BTreeMap<String, Cgr1InputRole> = BTreeMap::new();
         let mut data_includes = BTreeSet::new();
         let mut bin_refs = BTreeSet::new();
-        let mut unresolved_include = false;
+        let mut unresolved_include = cu.has_custom_src_path;
         let mut wildcard_bin_consumer = false;
 
         let canon_art = fs::canonicalize(&cu.exe_or_rlib).unwrap_or_else(|_| cu.exe_or_rlib.clone());
@@ -1202,30 +1180,102 @@ fn assemble_cgr1(
     (dir, shards)
 }
 
-fn publish_to_mq_cache(root: &Path, raw_bytes: &[u8]) -> Result<(), String> {
-    let common_dir = Command::new("git")
+const MAX_LOCAL_BY_TREE_ENTRIES: usize = 16;
+
+fn git_common_dir(root: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
         .args(["rev-parse", "--git-common-dir"])
         .current_dir(root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            let p = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
-            if p.is_absolute() { p } else { root.join(p) }
-        });
-    let Some(git_common) = common_dir else {
-        return Ok(());
-    };
-    let dst = git_common.join("mq/cache/baselines/latest/cgr1/index.cgr1");
-    write_bytes_atomic(&dst, raw_bytes)
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let p = PathBuf::from(raw.trim());
+    Some(if p.is_absolute() { p } else { root.join(p) })
 }
 
-pub fn discover_cgr1_archive(root: &Path, env_key: &str, deps_hash: &str) -> Option<PathBuf> {
+fn prune_by_tree_dir(by_tree_dir: &Path, keep_tree: &str, max_entries: usize) {
+    let Ok(rd) = fs::read_dir(by_tree_dir) else {
+        return;
+    };
+    let mut entries: Vec<(u128, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name == keep_tree {
+            continue;
+        }
+        let mtime_ns = ent
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        entries.push((mtime_ns, p));
+    }
+    entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, p) in entries.into_iter().skip(max_entries.saturating_sub(1)) {
+        let _ = fs::remove_dir_all(p);
+    }
+}
+
+fn publish_to_mq_cache(root: &Path, tree_sha: &str, raw_bytes: &[u8]) -> Result<(), String> {
+    let Some(git_common) = git_common_dir(root) else {
+        return Ok(());
+    };
+    let by_tree_root = git_common.join("mq/cache/baselines/by-tree");
+    let tree_dst = by_tree_root.join(tree_sha).join("cgr1/index.cgr1");
+    write_bytes_atomic(&tree_dst, raw_bytes)?;
+    prune_by_tree_dir(&by_tree_root, tree_sha, MAX_LOCAL_BY_TREE_ENTRIES);
+
+    let latest_dst = git_common.join("mq/cache/baselines/latest/cgr1/index.cgr1");
+    write_bytes_atomic(&latest_dst, raw_bytes)
+}
+
+/// Discovers the best local `CGR1` archive for `base_tree_sha`, preferring exact `by-tree/<tree_sha>`
+/// hits before falling back to `ws-seed` or `latest`.
+pub fn discover_cgr1_archive_for_tree(
+    root: &Path,
+    base_tree_sha: Option<&str>,
+    build_digest: Option<&[u8; 32]>,
+    env_key: &str,
+    deps_hash: &str,
+) -> Option<PathBuf> {
     if let Ok(explicit) = env::var("CARNAGE_CGR1_PATH")
         && !explicit.is_empty()
         && Path::new(&explicit).is_file()
     {
         return Some(PathBuf::from(explicit));
+    }
+    if let Some(tree) = base_tree_sha.filter(|s| s.len() == 40) {
+        if let Some(digest) = build_digest {
+            let local_cache = crate::cgr1::oci::local_tree_cache_path(tree, digest);
+            if local_cache.is_file() {
+                return Some(local_cache);
+            }
+        }
+        if let Ok(mq_dir) = env::var("MQ_BASELINES_DIR") {
+            let cand = Path::new(&mq_dir).join("by-tree").join(tree).join("cgr1/index.cgr1");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        if let Some(common) = git_common_dir(root) {
+            let cand = common
+                .join("mq/cache/baselines/by-tree")
+                .join(tree)
+                .join("cgr1/index.cgr1");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
     }
     if !env_key.is_empty() && !deps_hash.is_empty() {
         let ws_dir = crate::seed::ws::ws_seed_dir_for(env_key, deps_hash);
@@ -1240,25 +1290,16 @@ pub fn discover_cgr1_archive(root: &Path, env_key: &str, deps_hash: &str) -> Opt
             return Some(cand);
         }
     }
-    let local_mq = root.join(".git/mq/cache/baselines/latest/cgr1/index.cgr1");
-    if local_mq.is_file() {
-        return Some(local_mq);
-    }
-    if root.join(".git").is_file()
-        && let Ok(out) = Command::new("git")
-            .args(["rev-parse", "--git-common-dir"])
-            .current_dir(root)
-            .output()
-        && out.status.success()
-    {
-        let raw = String::from_utf8_lossy(&out.stdout);
-        let p = PathBuf::from(raw.trim());
-        let common = if p.is_absolute() { p } else { root.join(p) };
-        let wt_mq = common.join("mq/cache/baselines/latest/cgr1/index.cgr1");
-        if wt_mq.is_file() {
-            return Some(wt_mq);
+    if let Some(common) = git_common_dir(root) {
+        let cand = common.join("mq/cache/baselines/latest/cgr1/index.cgr1");
+        if cand.is_file() {
+            return Some(cand);
         }
     }
     let default_target = root.join("target/carnage-cgr1.bin");
     default_target.is_file().then_some(default_target)
+}
+
+pub fn discover_cgr1_archive(root: &Path, env_key: &str, deps_hash: &str) -> Option<PathBuf> {
+    discover_cgr1_archive_for_tree(root, None, None, env_key, deps_hash)
 }

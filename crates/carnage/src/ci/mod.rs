@@ -261,6 +261,12 @@ pub fn build_ci_plan(opts: &CiOptions) -> Result<CiPlan, String> {
 
 fn build_ci_plan_inner(opts: &CiOptions, pre_cache: bool) -> Result<CiPlan, String> {
     let root = fs::canonicalize(&opts.workspace_dir).unwrap_or_else(|_| opts.workspace_dir.clone());
+    // Ensure `<base>^{tree}` is fetched on shallow (`fetch-depth: 1`) PR clones BEFORE diff classification.
+    if opts.event == "pull_request"
+        && let Some(base) = opts.base_sha.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let _ = crate::cgr1::producer::ensure_tree_sha(&root, base);
+    }
     let mode = if pre_cache {
         classify_ci_diff_for_plan(&root, &opts.event, opts.base_sha.as_deref(), &opts.head_sha, opts.force_full)
     } else {
@@ -302,9 +308,9 @@ fn build_ci_plan_inner(opts: &CiOptions, pre_cache: bool) -> Result<CiPlan, Stri
     let arch_tag = env::var("RUNNER_ARCH").unwrap_or_else(|_| env::consts::ARCH.into());
     let restore_key = format!("carnage-seed-v6-{os_tag}-{arch_tag}-{env_key}-");
     let cache_key = format!("{restore_key}{deps_hash}");
-    let ws_commit = resolve_ws_commit_sha(&root, opts);
-    let ws_restore_key = format!("carnage-ws-v1-{os_tag}-{arch_tag}-{env_key}-{deps_hash}-");
-    let ws_cache_key = format!("{ws_restore_key}{ws_commit}");
+    let ws_tree = resolve_ws_tree_sha(&root, opts);
+    let ws_restore_key = format!("carnage-ws-v2-{os_tag}-{arch_tag}-{env_key}-{deps_hash}-");
+    let ws_cache_key = format!("{ws_restore_key}{ws_tree}");
 
     Ok(CiPlan {
         mode,
@@ -324,13 +330,18 @@ fn build_ci_plan_inner(opts: &CiOptions, pre_cache: bool) -> Result<CiPlan, Stri
     })
 }
 
-fn resolve_ws_commit_sha(root: &Path, opts: &CiOptions) -> String {
-    if opts.event == "pull_request"
+fn resolve_ws_tree_sha(root: &Path, opts: &CiOptions) -> String {
+    let target_rev = if opts.event == "pull_request"
         && let Some(base) = opts.base_sha.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
-        return base.to_string();
+        base
+    } else {
+        opts.head_sha.as_str()
+    };
+    if let Ok(tree) = crate::cgr1::producer::ensure_tree_sha(root, target_rev) {
+        return tree;
     }
-    if let Some(sha) = cmd_stdout(root, "git", &["rev-parse", &opts.head_sha])
+    if let Some(sha) = cmd_stdout(root, "git", &["rev-parse", target_rev])
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
@@ -745,7 +756,7 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
         return Ok(report);
     }
 
-    let (_impact_rep, target_plan) = resolve_target_plan_for_ci(&root, opts, silent, gha);
+    let (_impact_rep, mut target_plan) = resolve_target_plan_for_ci(&root, opts, silent, gha);
     if target_plan.is_empty() {
         executor::write_mq_summary_if_requested(&executor::MqSummaryJson::default());
         let report = CiRunReport { plan, stages: Vec::new(), ok: true, total_ms: total_t0.elapsed().as_secs_f64() * 1000.0 };
@@ -801,9 +812,43 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     let run_ratchet_bin = (!opts.skip_ratchet && root.join(".carnage/ratchet.txt").is_file())
         .then_some(carnage_str.as_str());
 
-    let want_cgr1_save =
-        !ratchet_only && opts.save_ws_seed && env_bool("CARNAGE_CGR1_SAVE") && root.join("Cargo.lock").is_file();
-    let live_cgr1_session = if want_cgr1_save && target_plan.full {
+    let cgr1_ghcr_enabled = env_bool("CARNAGE_CGR1_GHCR") && root.join("Cargo.lock").is_file();
+    let cgr1_build_digest = if cgr1_ghcr_enabled || env_bool("CARNAGE_CGR1_SAVE") {
+        Some(crate::cgr1::producer::compute_cgr1_build_digest(
+            &root,
+            &opts.profile,
+            &plan.resolved_rustflags,
+        ))
+    } else {
+        None
+    };
+
+    let (cgr1_pulled_archive, cgr1_splice_ctx) = if cgr1_ghcr_enabled
+        && !ratchet_only
+        && !opts.force_full
+        && opts.event == "pull_request"
+        && executor::read_mq_verify_targets().is_none()
+        && let Some(digest) = cgr1_build_digest
+    {
+        try_cgr1_ghcr_select(
+            &root,
+            opts,
+            &plan.resolved_rustflags,
+            digest,
+            run_ratchet_bin.is_some(),
+            &mut target_plan,
+            silent,
+            gha,
+        )
+    } else {
+        (None, None)
+    };
+
+    let want_cgr1_capture = !ratchet_only
+        && root.join("Cargo.lock").is_file()
+        && ((opts.save_ws_seed && env_bool("CARNAGE_CGR1_SAVE"))
+            || (cgr1_ghcr_enabled && !env_bool("CARNAGE_IS_FORK_PR")));
+    let live_cgr1_session = if want_cgr1_capture && (target_plan.full || cgr1_splice_ctx.is_some()) {
         crate::cgr1::producer::prepare_live_capture(&root, env::current_exe().ok().as_deref()).ok()
     } else {
         None
@@ -837,8 +882,16 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
 
     if env_bool("CARNAGE_CGR1_SHADOW")
         && let Some(base) = opts.base_sha.as_deref()
-        && let Some(archive_path) =
-            crate::cgr1::producer::discover_cgr1_archive(&root, &plan.env_key, &plan.deps_hash)
+        && let Some(archive_path) = cgr1_pulled_archive.clone().or_else(|| {
+            let bt = crate::cgr1::producer::ensure_tree_sha(&root, base).ok();
+            crate::cgr1::producer::discover_cgr1_archive_for_tree(
+                &root,
+                bt.as_deref(),
+                cgr1_build_digest.as_ref(),
+                &plan.env_key,
+                &plan.deps_hash,
+            )
+        })
     {
         let t_sh = Instant::now();
         let shadow_failures: Vec<String> = mq_summary
@@ -917,35 +970,23 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     if !ratchet_only && all_ok && opts.save_ws_seed && root.join("Cargo.lock").is_file() {
         let st = save_ws_seed_after_run(&root, opts, &plan, silent);
         stages.push(st);
-        if env_bool("CARNAGE_CGR1_SAVE") {
-            let t_cgr = Instant::now();
-            let ws_dir = seed::ws::ws_seed_dir_for(&plan.env_key, &plan.deps_hash);
-            let self_exe = env::current_exe().ok();
-            let cgr_opts = crate::cgr1::producer::Cgr1BuildOptions {
-                profile: opts.profile.clone(),
-                rustflags: plan.resolved_rustflags.clone(),
-                out_path: Some(ws_dir.join("cgr1.bin")),
-                carnage_bin: self_exe,
-                publish_mq: false,
-                quiet: silent,
-            };
-            let res = if used_live_capture
-                && let Some(session) = live_cgr1_session
-            {
-                let captured_json = cgr1_json_buf.into_inner().unwrap_or_default();
-                crate::cgr1::producer::finish_live_capture(session, &root, &cgr_opts, &captured_json, t_cgr)
-            } else {
-                crate::cgr1::producer::build_cgr1_archive(&root, &cgr_opts)
-            };
-            match res {
-                Ok(rep) if !silent => println!(
-                    "✓ CGR1 saved ({} B, {} units, {:.1} ms)",
-                    rep.archive_bytes, rep.units, rep.elapsed_ms
-                ),
-                Err(e) if !silent => eprintln!("⚠ CGR1 save failed: {e}"),
-                _ => {}
-            }
-        }
+    }
+
+    if !ratchet_only && all_ok && want_cgr1_capture {
+        let captured_json = cgr1_json_buf.into_inner().unwrap_or_default();
+        publish_cgr1_after_run(
+            &root,
+            opts,
+            &plan,
+            cgr1_build_digest,
+            cgr1_ghcr_enabled,
+            target_plan.full,
+            used_live_capture,
+            live_cgr1_session,
+            cgr1_splice_ctx,
+            &captured_json,
+            silent,
+        );
     }
 
     if all_ok && opts.dogfood_check {
@@ -963,6 +1004,287 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
         }
     }
     Ok(report)
+}
+
+type Cgr1SpliceCtx = (PathBuf, String, String, Vec<String>);
+
+#[allow(clippy::too_many_arguments)]
+fn try_cgr1_ghcr_select(
+    root: &Path,
+    opts: &CiOptions,
+    resolved_rustflags: &str,
+    digest: [u8; 32],
+    with_ratchet: bool,
+    target_plan: &mut executor::TargetPlan,
+    silent: bool,
+    gha: bool,
+) -> (Option<PathBuf>, Option<Cgr1SpliceCtx>) {
+    let Some(base) = opts.base_sha.as_deref() else {
+        return (None, None);
+    };
+    let (Ok(base_tree), Ok(head_tree)) = (
+        crate::cgr1::producer::ensure_tree_sha(root, base),
+        crate::cgr1::producer::ensure_tree_sha(root, &opts.head_sha),
+    ) else {
+        return (None, None);
+    };
+    let pull_disabled = env_bool("CARNAGE_CGR1_DISABLE_PULL");
+    let pull_res = if pull_disabled {
+        Ok(None)
+    } else if let Some(repo) = crate::cgr1::oci::resolve_ghcr_repo() {
+        let dest = crate::cgr1::oci::local_tree_cache_path(&base_tree, &digest);
+        let token = crate::cgr1::oci::resolve_ghcr_token();
+        crate::cgr1::oci::ghcr_pull_cgr1(&repo, token.as_deref(), &base_tree, digest, &dest)
+    } else {
+        Ok(None)
+    };
+    match pull_res {
+        Ok(Some(st)) => {
+            let t_q = Instant::now();
+            match crate::cgr1::producer::query_cgr1_for_diff(
+                &st.path,
+                root,
+                &base_tree,
+                &head_tree,
+                &opts.profile,
+                resolved_rustflags,
+            ) {
+                Ok(eval_res) => {
+                    let q_ms = t_q.elapsed().as_secs_f64() * 1000.0;
+                    if !silent {
+                        let mark = if gha { "\x1b[1;32m✓\x1b[0m" } else { "✓" };
+                        let kind = match &eval_res.decision {
+                            crate::cgr1::Cgr1Decision::Narrow { targets, .. } => {
+                                format!("narrow({} targets)", targets.len())
+                            }
+                            crate::cgr1::Cgr1Decision::ScopedUnits { targets, .. } => {
+                                format!("scoped-units({} targets)", targets.len())
+                            }
+                            crate::cgr1::Cgr1Decision::NoTargets => "no-targets".into(),
+                            crate::cgr1::Cgr1Decision::Full { reason } => format!("full({reason})"),
+                        };
+                        println!(
+                            "{mark} CGR1 GHCR hit (tree={}, {} KB, pull={:.0} ms, query={:.1} ms, shards={}, {})",
+                            &base_tree[..12],
+                            st.bytes / 1024,
+                            st.elapsed_ms,
+                            q_ms,
+                            eval_res.shards_loaded,
+                            kind
+                        );
+                    }
+                    let mut splice_ctx = None;
+                    if !env_bool("CARNAGE_CGR1_SHADOW")
+                        && let Some(cgr_plan) =
+                            target_plan_from_cgr1(&eval_res.decision, with_ratchet)
+                    {
+                        *target_plan = cgr_plan;
+                        if matches!(eval_res.decision, crate::cgr1::Cgr1Decision::Narrow { .. })
+                            && let Ok(diff_ents) = crate::cgr1::cli::read_tree_diff_entries(
+                                root, &base_tree, &head_tree,
+                            )
+                            && diff_ents.iter().all(|(s, p)| s == "M" && p.ends_with(".rs"))
+                        {
+                            let edited: Vec<String> =
+                                diff_ents.into_iter().map(|(_, p)| p).collect();
+                            splice_ctx = Some((st.path.clone(), base_tree, head_tree, edited));
+                        }
+                    }
+                    (Some(st.path), splice_ctx)
+                }
+                Err(e) => {
+                    if !silent {
+                        println!("ℹ CGR1 query fallback ({e}) — running standard verification");
+                    }
+                    (Some(st.path), None)
+                }
+            }
+        }
+        Ok(None) => {
+            if !silent {
+                let why = if pull_disabled {
+                    "disabled via CARNAGE_CGR1_DISABLE_PULL"
+                } else {
+                    "not cached in GHCR yet"
+                };
+                println!(
+                    "ℹ CGR1 GHCR miss (tree={}, {why}) — fallback to standard verification",
+                    &base_tree[..12]
+                );
+            }
+            (None, None)
+        }
+        Err(e) => {
+            if !silent {
+                println!(
+                    "ℹ CGR1 GHCR pull fallback (tree={}, {e}) — running standard verification",
+                    &base_tree[..12]
+                );
+            }
+            (None, None)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_cgr1_after_run(
+    root: &Path,
+    opts: &CiOptions,
+    plan: &CiPlan,
+    cgr1_build_digest: Option<[u8; 32]>,
+    cgr1_ghcr_enabled: bool,
+    is_full_plan: bool,
+    used_live_capture: bool,
+    live_cgr1_session: Option<crate::cgr1::producer::Cgr1LiveCaptureSession>,
+    cgr1_splice_ctx: Option<Cgr1SpliceCtx>,
+    captured_json: &[u8],
+    silent: bool,
+) {
+    let t_cgr = Instant::now();
+    let head_tree = crate::cgr1::producer::ensure_tree_sha(root, &opts.head_sha).ok();
+    let digest = cgr1_build_digest.unwrap_or_else(|| {
+        crate::cgr1::producer::compute_cgr1_build_digest(
+            root,
+            &opts.profile,
+            &plan.resolved_rustflags,
+        )
+    });
+    let out_path = if opts.save_ws_seed && env_bool("CARNAGE_CGR1_SAVE") {
+        seed::ws::ws_seed_dir_for(&plan.env_key, &plan.deps_hash).join("cgr1.bin")
+    } else if let Some(ht) = &head_tree {
+        crate::cgr1::oci::local_tree_cache_path(ht, &digest)
+    } else {
+        root.join("target/carnage-cgr1.bin")
+    };
+    let cgr_opts = crate::cgr1::producer::Cgr1BuildOptions {
+        profile: opts.profile.clone(),
+        rustflags: plan.resolved_rustflags.clone(),
+        out_path: Some(out_path),
+        carnage_bin: env::current_exe().ok(),
+        publish_mq: false,
+        quiet: silent,
+    };
+    let built_rep = if used_live_capture
+        && let Some(session) = live_cgr1_session
+    {
+        if is_full_plan {
+            Some(crate::cgr1::producer::finish_live_capture(
+                session,
+                root,
+                &cgr_opts,
+                captured_json,
+                t_cgr,
+            ))
+        } else if let Some((base_arch, base_tree, h_tree, edited_files)) = cgr1_splice_ctx {
+            Some(crate::cgr1::producer::splice_cgr1_archive(
+                session,
+                &base_arch,
+                root,
+                &base_tree,
+                &h_tree,
+                &edited_files,
+                &cgr_opts,
+                captured_json,
+                t_cgr,
+            ))
+        } else {
+            None
+        }
+    } else if opts.save_ws_seed && env_bool("CARNAGE_CGR1_SAVE") {
+        Some(crate::cgr1::producer::build_cgr1_archive(root, &cgr_opts))
+    } else {
+        None
+    };
+
+    let Some(res) = built_rep else { return };
+    match res {
+        Ok(rep) => {
+            if !silent {
+                println!(
+                    "✓ CGR1 indexed (tree={}, {} KB, {} units, {:.0} ms)",
+                    &rep.baseline_sha[..rep.baseline_sha.len().min(12)],
+                    rep.archive_bytes / 1024,
+                    rep.units,
+                    rep.elapsed_ms
+                );
+            }
+            if cgr1_ghcr_enabled
+                && !env_bool("CARNAGE_IS_FORK_PR")
+                && let (Some(repo), Some(token)) = (
+                    crate::cgr1::oci::resolve_ghcr_repo(),
+                    crate::cgr1::oci::resolve_ghcr_token(),
+                )
+            {
+                match crate::cgr1::oci::ghcr_push_cgr1(
+                    &repo,
+                    &token,
+                    &rep.baseline_sha,
+                    digest,
+                    &rep.archive_path,
+                ) {
+                    Ok(pst) if !silent => println!(
+                        "✓ CGR1 GHCR push ({}, {} KB, {:.0} ms, skipped={})",
+                        pst.tag,
+                        pst.bytes / 1024,
+                        pst.elapsed_ms,
+                        pst.skipped_existing
+                    ),
+                    Err(e) if !silent => eprintln!("⚠ CGR1 GHCR push skipped: {e}"),
+                    _ => {}
+                }
+            }
+        }
+        Err(e) if !silent => {
+            if is_full_plan {
+                eprintln!("⚠ CGR1 save failed: {e}");
+            } else {
+                println!("ℹ CGR1 PR splice skipped ({e})");
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+fn target_plan_from_cgr1(
+    decision: &crate::cgr1::Cgr1Decision,
+    with_ratchet: bool,
+) -> Option<executor::TargetPlan> {
+    let (targets, affected_units) = match decision {
+        crate::cgr1::Cgr1Decision::NoTargets => return Some(executor::TargetPlan::default()),
+        crate::cgr1::Cgr1Decision::Full { .. } => return None,
+        crate::cgr1::Cgr1Decision::Narrow {
+            targets,
+            affected_units,
+            ..
+        }
+        | crate::cgr1::Cgr1Decision::ScopedUnits {
+            targets,
+            affected_units,
+            ..
+        } => (targets, affected_units),
+    };
+    let mut crates = std::collections::BTreeSet::new();
+    for u in affected_units {
+        if let Some(c) = u.split(':').next()
+            && !c.is_empty()
+        {
+            crates.insert(c.to_string());
+        }
+    }
+    let mut labels: Vec<String> = Vec::new();
+    for c in &crates {
+        let mut clippy_lbl = String::from("clippy:");
+        clippy_lbl.push_str(c);
+        labels.push(clippy_lbl);
+        let mut doc_lbl = String::from("doc:");
+        doc_lbl.push_str(c);
+        labels.push(doc_lbl);
+    }
+    labels.extend(targets.iter().cloned());
+    if with_ratchet {
+        labels.push("ratchet".into());
+    }
+    Some(executor::TargetPlan::parse(&labels))
 }
 
 fn emit_json<T: Serialize>(val: &T) {
