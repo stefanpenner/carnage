@@ -19,6 +19,6 @@ jobs:
       CARNAGE_CI_DOGFOOD_CHECK: "true"
     steps:
       - uses: actions/checkout@v7
-      - uses: stefanpenner/carnage@v0.3.1
+      - uses: stefanpenner/carnage@v0.3.2
         with:
           rustflags: -D warnings
