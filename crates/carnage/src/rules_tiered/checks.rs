@@ -480,6 +480,149 @@ impl<'ast> syn::visit::Visit<'ast> for SpawnFinder {
     }
 }
 
+pub(super) fn is_btree_collection_type(ty: &Type) -> bool {
+    matches!(type_tail_ident(ty).as_deref(), Some("BTreeMap" | "BTreeSet"))
+}
+
+pub(super) fn expr_initializes_btree_collection(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren(p) => expr_initializes_btree_collection(&p.expr),
+        Expr::Group(g) => expr_initializes_btree_collection(&g.expr),
+        Expr::Call(call) => {
+            if let Expr::Path(func) = call.func.as_ref() {
+                let tail = super::path_tail(&func.path);
+                let mut parts = tail.rsplit("::");
+                let _method = parts.next();
+                return matches!(parts.next(), Some("BTreeMap" | "BTreeSet"));
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn expr_is_read_dir(expr: &Expr, read_dir_vars: &[String]) -> bool {
+    match expr {
+        Expr::Paren(p) => expr_is_read_dir(&p.expr, read_dir_vars),
+        Expr::Group(g) => expr_is_read_dir(&g.expr, read_dir_vars),
+        Expr::Try(t) => expr_is_read_dir(&t.expr, read_dir_vars),
+        Expr::Reference(r) => expr_is_read_dir(&r.expr, read_dir_vars),
+        Expr::Path(p) => p
+            .path
+            .get_ident()
+            .is_some_and(|id| read_dir_vars.iter().any(|v| id == v)),
+        Expr::Call(call) => {
+            if let Expr::Path(func) = call.func.as_ref() {
+                let tail = super::path_tail(&func.path);
+                return matches!(
+                    tail.as_str(),
+                    "read_dir" | "fs::read_dir" | "std::fs::read_dir"
+                );
+            }
+            false
+        }
+        Expr::MethodCall(m) => {
+            if matches!(
+                m.method.to_string().as_str(),
+                "flatten"
+                    | "filter"
+                    | "filter_map"
+                    | "map"
+                    | "map_err"
+                    | "unwrap"
+                    | "expect"
+                    | "ok"
+                    | "into_iter"
+            ) {
+                return expr_is_read_dir(&m.receiver, read_dir_vars);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn pat_single_bound_ident(pat: &syn::Pat) -> Option<String> {
+    match pat {
+        syn::Pat::Ident(id) => Some(id.ident.to_string()),
+        syn::Pat::Type(pt) => pat_single_bound_ident(&pt.pat),
+        syn::Pat::TupleStruct(ts) if ts.elems.len() == 1 => {
+            pat_single_bound_ident(ts.elems.first()?)
+        }
+        syn::Pat::Paren(p) => pat_single_bound_ident(&p.pat),
+        _ => None,
+    }
+}
+
+struct ReadDirBodyCheck<'a> {
+    sorted_locals: &'a [String],
+    btree_vars: &'a [String],
+    pushes_to_ordered: bool,
+    has_order_dependent_effect: bool,
+}
+
+impl<'ast> syn::visit::Visit<'ast> for ReadDirBodyCheck<'_> {
+    fn visit_expr_return(&mut self, _: &'ast syn::ExprReturn) {
+        self.has_order_dependent_effect = true;
+    }
+    fn visit_expr_break(&mut self, _: &'ast syn::ExprBreak) {
+        self.has_order_dependent_effect = true;
+    }
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let Expr::Path(p) = node.func.as_ref() {
+            let tail = super::path_tail(&p.path);
+            if tail.contains("write")
+                || tail.contains("copy")
+                || tail.contains("rename")
+                || tail.contains("symlink")
+                || tail.contains("Command::new")
+            {
+                self.has_order_dependent_effect = true;
+            }
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+    fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
+        let m = node.method.to_string();
+        if matches!(m.as_str(), "push" | "extend")
+            && let Expr::Path(p) = node.receiver.as_ref()
+            && let Some(id) = p.path.get_ident()
+            && self.sorted_locals.iter().any(|s| id == s)
+        {
+            self.pushes_to_ordered = true;
+        }
+        if matches!(m.as_str(), "insert" | "entry")
+            && let Expr::Path(p) = node.receiver.as_ref()
+            && let Some(id) = p.path.get_ident()
+            && self.btree_vars.iter().any(|s| id == s)
+        {
+            self.pushes_to_ordered = true;
+        }
+        if matches!(
+            m.as_str(),
+            "write" | "write_all" | "spawn" | "output" | "status"
+        ) {
+            self.has_order_dependent_effect = true;
+        }
+        syn::visit::visit_expr_method_call(self, node);
+    }
+}
+
+pub(super) fn read_dir_loop_collects_order_independently(
+    body: &Block,
+    sorted_locals: &[String],
+    btree_vars: &[String],
+) -> bool {
+    let mut check = ReadDirBodyCheck {
+        sorted_locals,
+        btree_vars,
+        pushes_to_ordered: false,
+        has_order_dependent_effect: false,
+    };
+    syn::visit::visit_block(&mut check, body);
+    check.pushes_to_ordered && !check.has_order_dependent_effect
+}
+
 pub(super) fn block_contains_spawn(block: &Block) -> bool {
     use syn::visit::Visit;
     let mut finder = SpawnFinder(false);

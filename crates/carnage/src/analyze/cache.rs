@@ -11,11 +11,12 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 
 use super::{DependencyAudit, SansIoHotspot, VelocityHotspot};
+use crate::os_seam::NativeLintConfig;
 use crate::rules_tiered::{CrateMeta, HotFinding, WorkspaceTiers};
 use crate::tcb::UnsafeInventory;
 use crate::workspace::{CrateInfo, WorkspaceState, collect_rs_files, ensure_cache_dir};
 
-const CACHE_SCHEMA_VERSION: &str = "carnage_analyze_cache_v2";
+const CACHE_SCHEMA_VERSION: &str = "carnage_analyze_cache_v3";
 const META_CACHE_FILE: &str = "analyze_meta_v1.json";
 const AST_CACHE_FILE: &str = "analyze_ast_v1.json";
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -40,6 +41,8 @@ struct CachedMember {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedDepAudit {
     transitive_deps: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    duplicates: BTreeSet<String>,
     dep_count: usize,
     proc_macro_deps: usize,
     dep_names: BTreeSet<String>,
@@ -134,7 +137,10 @@ pub(super) fn crate_context_hash(
     is_core: bool,
     binary: bool,
     check_proofs: bool,
+    native_forbid_unsafe: bool,
+    inherits_ws_lints: bool,
     ws_tiers: &WorkspaceTiers,
+    ws_lints: &NativeLintConfig,
     meta: &CrateMeta,
     dep_lib_names: &BTreeSet<String>,
 ) -> [u8; 32] {
@@ -142,10 +148,17 @@ pub(super) fn crate_context_hash(
     h.update(crate_name.as_bytes());
     h.update(b"\0");
     h.update(&rdeps.to_le_bytes());
-    let flags =
-        u8::from(is_core) | (u8::from(binary) << 1) | (u8::from(check_proofs) << 2);
+    let flags = u8::from(is_core)
+        | (u8::from(binary) << 1)
+        | (u8::from(check_proofs) << 2)
+        | (u8::from(native_forbid_unsafe) << 3)
+        | (u8::from(inherits_ws_lints) << 4);
     h.update(&[flags]);
     if let Ok(bytes) = serde_json::to_vec(ws_tiers) {
+        h.update(&bytes);
+    }
+    h.update(b"\0");
+    if let Ok(bytes) = serde_json::to_vec(ws_lints) {
         h.update(&bytes);
     }
     h.update(b"\0");
@@ -280,8 +293,7 @@ pub(super) fn try_load_meta_cache(
     };
     let dep_audit = DependencyAudit {
         transitive_deps: meta.dep_audit.transitive_deps,
-        #[cfg(test)]
-        duplicates: BTreeSet::new(),
+        duplicates: meta.dep_audit.duplicates,
         dep_count: meta.dep_audit.dep_count,
         proc_macro_deps: meta.dep_audit.proc_macro_deps,
         dep_names: meta.dep_audit.dep_names,
@@ -308,6 +320,7 @@ pub(super) fn save_meta_cache(
     for p in [
         workspace.join("Cargo.toml"),
         workspace.join("Cargo.lock"),
+        workspace.join("clippy.toml"),
         workspace.join(".cargo/config.toml"),
     ] {
         manifest_hashes.insert(p.clone(), hash_file_opt(&p));
@@ -363,6 +376,7 @@ pub(super) fn save_meta_cache(
         members,
         dep_audit: CachedDepAudit {
             transitive_deps: dep_audit.transitive_deps.clone(),
+            duplicates: dep_audit.duplicates.clone(),
             dep_count: dep_audit.dep_count,
             proc_macro_deps: dep_audit.proc_macro_deps,
             dep_names: dep_audit.dep_names.clone(),

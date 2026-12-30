@@ -12,6 +12,7 @@ pub struct PathOverride {
     pub hot: Option<bool>,
     pub allow_io: Option<bool>,
     pub allow_ffi: Option<bool>,
+    pub allow_os: Option<bool>,
     pub enable: BTreeSet<String>,
     pub disable: BTreeSet<String>,
 }
@@ -159,6 +160,7 @@ impl WorkspaceTiers {
         let mut path_hot: Option<bool> = None;
         let mut path_allow_io: Option<bool> = None;
         let mut path_allow_ffi: Option<bool> = None;
+        let mut path_allow_os: Option<bool> = None;
 
         for ov in &self.paths {
             if !glob_match(&ov.glob, rel_path) {
@@ -175,6 +177,9 @@ impl WorkspaceTiers {
             }
             if let Some(ffi) = ov.allow_ffi {
                 path_allow_ffi = Some(ffi);
+            }
+            if let Some(os) = ov.allow_os {
+                path_allow_os = Some(os);
             }
             for rule in &ov.enable {
                 eff_ws.disable.retain(|d| !toggle_conflicts(d, rule));
@@ -196,6 +201,9 @@ impl WorkspaceTiers {
             }
             if !eff_meta.has_explicit_allow_ffi() && path_allow_ffi == Some(true) {
                 eff_meta.allow_ffi = CapabilityScope::All;
+            }
+            if !eff_meta.has_explicit_allow_os() && path_allow_os == Some(true) {
+                eff_meta.allow_os = CapabilityScope::All;
             }
         }
         (eff_ws, eff_meta)
@@ -286,6 +294,7 @@ impl CapabilityScope {
 const EXPLICIT_HOT: u8 = 1 << 0;
 const EXPLICIT_ALLOW_IO: u8 = 1 << 1;
 const EXPLICIT_ALLOW_FFI: u8 = 1 << 2;
+const EXPLICIT_ALLOW_OS: u8 = 1 << 3;
 
 /// Tracks which crate keys were explicitly written (including `= false`) so workspace
 /// `paths."<glob>"` defaults never clobber an explicit local crate opt-out.
@@ -307,6 +316,7 @@ pub struct CrateMeta {
     pub allowed_deps: Option<Vec<String>>,
     pub allow_io: CapabilityScope,
     pub allow_ffi: CapabilityScope,
+    pub allow_os: CapabilityScope,
     pub invalid_grant: bool,
     pub enable: BTreeSet<String>,
     pub disable: BTreeSet<String>,
@@ -325,8 +335,17 @@ impl CrateMeta {
     fn has_explicit_allow_ffi(&self) -> bool {
         !self.allow_ffi.is_none() || (self.explicit_keys.0 & EXPLICIT_ALLOW_FFI) != 0
     }
+
+    fn has_explicit_allow_os(&self) -> bool {
+        !self.allow_os.is_none() || (self.explicit_keys.0 & EXPLICIT_ALLOW_OS) != 0
+    }
+
     pub fn is_tcb_crate(&self, safe_tier: bool) -> bool {
-        self.tcb || (safe_tier && self.allow_ffi.is_none() && self.allow_io.is_none())
+        self.tcb
+            || (safe_tier
+                && self.allow_ffi.is_none()
+                && self.allow_io.is_none()
+                && self.allow_os.is_none())
     }
 
     pub fn requires_forbid_unsafe(&self, safe_tier: bool) -> bool {
@@ -341,6 +360,10 @@ impl CrateMeta {
         !self.tcb && self.allow_io.matches_file(rel_file)
     }
 
+    pub fn file_allows_os(&self, rel_file: &str) -> bool {
+        !self.tcb && self.allow_os.matches_file(rel_file)
+    }
+
     pub fn file_requires_sans_io(&self, safe_tier: bool, rel_file: &str) -> bool {
         self.tcb || (safe_tier && !self.file_allows_io(rel_file))
     }
@@ -350,7 +373,9 @@ impl CrateMeta {
         if self.invalid_grant {
             keys.insert(format!("tcb {crate_name}::invalid_grant"));
         }
-        if self.tcb && (!self.allow_io.is_none() || !self.allow_ffi.is_none()) {
+        if self.tcb
+            && (!self.allow_io.is_none() || !self.allow_ffi.is_none() || !self.allow_os.is_none())
+        {
             keys.insert(format!("tcb {crate_name}::conflicting_grants"));
         }
         keys
@@ -441,6 +466,9 @@ pub fn parse_workspace_tiers(cargo_toml: &str) -> WorkspaceTiers {
                 "allow_ffi" if value == "true" || value == "false" => {
                     ov.allow_ffi = Some(value == "true");
                 }
+                "allow_os" if value == "true" || value == "false" => {
+                    ov.allow_os = Some(value == "true");
+                }
                 "enable" | "enable_rules" if value.starts_with('[') => {
                     ov.enable.extend(crate::toml_fields::strings(&value));
                 }
@@ -460,15 +488,18 @@ pub fn parse_crate_meta(cargo_toml: &str) -> CrateMeta {
     for (key, value) in crate::toml_fields::fields(cargo_toml, "package.metadata.carnage") {
         match key.as_str() {
             "core" | "tcb" => meta.tcb |= value == "true",
-            "allow_io" | "allow_ffi" => {
+            "allow_io" | "allow_ffi" | "allow_os" => {
                 let scope = CapabilityScope::parse(&value);
                 meta.invalid_grant |= scope.is_none();
                 if key == "allow_io" {
                     meta.explicit_keys.0 |= EXPLICIT_ALLOW_IO;
                     meta.allow_io = scope.unwrap_or_default();
-                } else {
+                } else if key == "allow_ffi" {
                     meta.explicit_keys.0 |= EXPLICIT_ALLOW_FFI;
                     meta.allow_ffi = scope.unwrap_or_default();
+                } else {
+                    meta.explicit_keys.0 |= EXPLICIT_ALLOW_OS;
+                    meta.allow_os = scope.unwrap_or_default();
                 }
             }
             "hot" if value == "true" => {

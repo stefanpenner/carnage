@@ -763,7 +763,9 @@ pub fn format_ratchet_output(res: &analyze::RatchetResult, read_only: bool) -> S
         );
         for r in &res.regressions {
             let _ = write!(out, "\n  + {r}");
-            if let Some(hint) = crate::test_purity::remediation_hint_for_key(r) {
+            if let Some(hint) = crate::test_purity::remediation_hint_for_key(r)
+                .or_else(|| crate::os_seam::remediation_hint_for_key(r))
+            {
                 let _ = write!(out, "\n      hint: {hint}");
             }
         }

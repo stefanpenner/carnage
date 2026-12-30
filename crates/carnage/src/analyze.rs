@@ -864,7 +864,6 @@ type DependencyResult = Result<DependencyAudit, String>;
 
 struct DependencyAudit {
     transitive_deps: BTreeMap<String, BTreeSet<String>>,
-    #[cfg(test)]
     duplicates: BTreeSet<String>,
     dep_count: usize,
     proc_macro_deps: usize,
@@ -1015,9 +1014,7 @@ fn parse_cargo_metadata(stdout: &[u8], has_tcb: bool) -> Option<DependencyAudit>
         .map(serde_json::Value::as_str)
         .collect::<Option<_>>()?;
 
-    #[cfg(test)]
     let mut versions = BTreeMap::new();
-    #[cfg(test)]
     let mut duplicates = BTreeSet::new();
     let mut dep_count = 0usize;
     let mut proc_macro_deps = 0usize;
@@ -1036,7 +1033,6 @@ fn parse_cargo_metadata(stdout: &[u8], has_tcb: bool) -> Option<DependencyAudit>
         }
         dep_count += 1;
         let name = pkg.get("name")?.as_str()?;
-        #[cfg(test)]
         if let Some(version) = pkg.get("version").and_then(|v| v.as_str())
             && versions
                 .insert(name, version)
@@ -1064,7 +1060,6 @@ fn parse_cargo_metadata(stdout: &[u8], has_tcb: bool) -> Option<DependencyAudit>
         } else {
             BTreeMap::new()
         },
-        #[cfg(test)]
         duplicates,
         dep_count,
         proc_macro_deps,
@@ -1185,12 +1180,11 @@ fn parse_dependencies_fallback(workspace: &Path, state: &WorkspaceState) -> Depe
     let member_names: BTreeSet<String> = state.crates.keys().cloned().collect();
     let lock_path = workspace.join("Cargo.lock");
     if let Ok(lock_raw) = fs::read_to_string(&lock_path) {
-        let (dep_count, dep_names, _duplicates) =
+        let (dep_count, dep_names, duplicates) =
             parse_cargo_lock_dep_names(&lock_raw, &member_names);
         if dep_count > 0 {
             return DependencyAudit {
-                #[cfg(test)]
-                duplicates: _duplicates,
+                duplicates,
                 dep_count,
                 proc_macro_deps: 0,
                 dep_names,
@@ -1213,7 +1207,6 @@ fn parse_dependencies_fallback(workspace: &Path, state: &WorkspaceState) -> Depe
     dep_names.retain(|n| !member_names.contains(n));
     let dep_count = dep_names.len();
     DependencyAudit {
-        #[cfg(test)]
         duplicates: BTreeSet::new(),
         dep_count,
         proc_macro_deps: 0,
@@ -1369,6 +1362,8 @@ struct CrateCtx<'a> {
     excluded: bool,
     checks_proofs: bool,
     audit_deps: bool,
+    native_forbid_unsafe: bool,
+    inherits_ws_lints: bool,
     name: &'a str,
     rdeps: usize,
     meta: crate::rules_tiered::CrateMeta,
@@ -1377,6 +1372,22 @@ struct CrateCtx<'a> {
     binary: bool,
     root: &'a Path,
     ctx_hash: [u8; 32],
+}
+
+fn key_covered_by_native_clippy(key: &str, ws_lints: &crate::os_seam::NativeLintConfig) -> bool {
+    if key.ends_with("::long_fn") && ws_lints.denies_clippy("too_many_lines") {
+        return true;
+    }
+    if key.ends_with("::await_under_lock") && ws_lints.denies_clippy("await_holding_lock") {
+        return true;
+    }
+    if key.starts_with("lock_unwrap ")
+        && ws_lints.denies_clippy("unwrap_used")
+        && ws_lints.denies_clippy("expect_used")
+    {
+        return true;
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1388,6 +1399,7 @@ fn analyze_single_file(
     src: &str,
     integration_test: bool,
     ws_tiers: &crate::rules_tiered::WorkspaceTiers,
+    ws_lints: &crate::os_seam::NativeLintConfig,
 ) -> Result<cache::CachedFileResult, String> {
     let mut out = cache::CachedFileResult::default();
     if ws_tiers.is_excluded(rel) {
@@ -1419,9 +1431,22 @@ fn analyze_single_file(
     let run_safe = safe_tier || toggles.activates_safe();
     let run_live = eff_ws.live || toggles.activates_live();
     let run_verify = eff_ws.verify || toggles.activates_verify();
+    let run_unsorted_read_dir = toggles.is_enabled_key("verify x::y::unsorted_read_dir");
+    let run_os_seam = toggles
+        .enable
+        .iter()
+        .any(|t| t == "os_seam" || t.starts_with("os_seam::"));
     let run_test_impure = toggles.is_enabled_key("test_impure");
     let run_hot = is_hot || toggles.activates_hot();
-    if run_safe || run_live || run_verify || run_test_impure || eff_meta.tcb || run_hot {
+    if run_safe
+        || run_live
+        || run_verify
+        || run_unsorted_read_dir
+        || run_os_seam
+        || run_test_impure
+        || eff_meta.tcb
+        || run_hot
+    {
         let (hot, safe) = audit_tiered_file(
             ctx.name,
             rel,
@@ -1430,9 +1455,13 @@ fn analyze_single_file(
                 safe: run_safe,
                 live: run_live,
                 verify: run_verify,
+                unsorted_read_dir: run_unsorted_read_dir,
+                os_seam: run_os_seam,
                 test_impure: run_test_impure,
                 tcb: eff_meta.requires_forbid_unsafe(safe_tier),
+                native_forbid_unsafe: ctx.native_forbid_unsafe,
                 allow_io: eff_meta.file_allows_io(crate_rel),
+                allow_os: eff_meta.file_allows_os(crate_rel),
                 test: is_test_src,
                 root: file_path == ctx.root,
                 hot: run_hot,
@@ -1440,10 +1469,18 @@ fn analyze_single_file(
                 binary: is_bin,
             },
         );
-        out.hot_findings
-            .extend(hot.into_iter().filter(|f| toggles.keep_hot_rule(&f.rule, is_hot)));
+        let dedup_large_enum = ctx.inherits_ws_lints && ws_lints.denies_clippy("large_enum_variant");
+        let dedup_boxed = ctx.inherits_ws_lints
+            && ws_lints.denies_clippy("vec_box")
+            && ws_lints.denies_clippy("linkedlist");
+        out.hot_findings.extend(hot.into_iter().filter(|f| {
+            toggles.keep_hot_rule(&f.rule, is_hot)
+                && !(dedup_large_enum && f.rule == "large_enum_variant")
+                && !(dedup_boxed && f.rule == "boxed_collection")
+        }));
         out.tiered_safe_keys.extend(safe.into_iter().filter(|k| {
             toggles.keep_tiered_key(k, safe_tier, eff_meta.tcb, eff_ws.live, eff_ws.verify)
+                && !(ctx.inherits_ws_lints && key_covered_by_native_clippy(k, ws_lints))
         }));
     }
     if is_test_src {
@@ -1506,10 +1543,31 @@ fn analyze_single_file(
     out.unsafe_blocks = visitor.unsafe_blocks;
     out.panic_sites = visitor.panic_sites;
     out.unsafe_sites = visitor.unsafe_sites;
-    out.todo_locations = visitor.todo_locations;
-    out.panic_locations = visitor.panic_locations;
-    out.correctness_sites = visitor.correctness_sites;
-    out.perf_sites = visitor.perf_sites;
+    if !(ctx.inherits_ws_lints
+        && ws_lints.denies_clippy("todo")
+        && ws_lints.denies_clippy("unimplemented"))
+    {
+        out.todo_locations = visitor.todo_locations;
+    }
+    if !(ctx.inherits_ws_lints
+        && ws_lints.denies_clippy("unwrap_used")
+        && ws_lints.denies_clippy("expect_used")
+        && ws_lints.denies_clippy("panic"))
+    {
+        out.panic_locations = visitor.panic_locations;
+    }
+    if !(ctx.inherits_ws_lints && ws_lints.denies_clippy("dbg_macro")) {
+        out.correctness_sites = visitor.correctness_sites;
+    }
+    if ctx.inherits_ws_lints && ws_lints.denies_clippy("inline_always") {
+        out.perf_sites = visitor
+            .perf_sites
+            .into_iter()
+            .filter(|s| !s.ends_with("::large_inline_always"))
+            .collect();
+    } else {
+        out.perf_sites = visitor.perf_sites;
+    }
     out.velocity_hotspots = visitor.velocity_hotspots;
     for (pat, (count, start_line, end_line, suggestion)) in visitor.io_hits {
         out.sans_io_hotspots.push(SansIoHotspot {
@@ -1536,9 +1594,12 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     let ws_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let manifest = fs::read_to_string(workspace.join("Cargo.toml"))
         .map_err(|e| format!("read workspace manifest: {e}"))?;
+    let clippy_toml = fs::read_to_string(workspace.join("clippy.toml")).ok();
     let ws_tiers = parse_workspace_tiers(&manifest);
+    let ws_lints = crate::os_seam::parse_native_lints(&manifest, clippy_toml.as_deref());
     let mut workspace_keys = BTreeSet::new();
     let mut fast_build_keys = BTreeSet::new();
+    let mut member_lint_audits: Vec<(String, String, bool, bool)> = Vec::new();
     if ws_tiers.promises {
         let specs = promises::parse_workspace_promises(&manifest);
         let names = state.crates.keys().cloned().collect::<Vec<_>>();
@@ -1556,9 +1617,16 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     let mut work_items: Vec<(usize, u64, &Path, bool)> = Vec::new();
     for (crate_name, info) in &state.crates {
         let cidx = crate_ctxs.len();
-        let meta = fs::read_to_string(info.manifest_dir.join("Cargo.toml"))
-            .map(|s| parse_crate_meta(&s))
+        let member_toml = fs::read_to_string(info.manifest_dir.join("Cargo.toml"))
             .map_err(|e| format!("read {crate_name} manifest: {e}"))?;
+        let meta = parse_crate_meta(&member_toml);
+        let is_ws_root = fs::canonicalize(&info.manifest_dir)
+            .map(|p| p == ws_canon)
+            .unwrap_or(info.manifest_dir == workspace);
+        let inherits_ws_lints =
+            is_ws_root || crate::os_seam::crate_inherits_workspace_lints(&member_toml);
+        let native_forbid_unsafe =
+            crate::os_seam::crate_has_native_forbid_unsafe(&member_toml, &ws_lints, is_ws_root);
         let dep_lib_names: BTreeSet<String> = state
             .crates
             .values()
@@ -1629,6 +1697,46 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                 &toggles,
             ));
             workspace_keys.extend(meta.config_conflicts(crate_name));
+            let os_seam_enabled = toggles
+                .enable
+                .iter()
+                .any(|t| t == "os_seam" || t.starts_with("os_seam::"));
+            if os_seam_enabled {
+                let crate_has_allow_os = !crate_meta.allow_os.is_none()
+                    || info.rs_files.iter().any(|p| {
+                        let rf = p
+                            .strip_prefix(&ws_canon)
+                            .or_else(|_| p.strip_prefix(workspace))
+                            .unwrap_or(p)
+                            .display()
+                            .to_string();
+                        let (_, fm) = ws_tiers.resolve_for_file(&rf, &meta);
+                        let cr = p
+                            .strip_prefix(&info.manifest_dir)
+                            .unwrap_or(p)
+                            .to_string_lossy();
+                        fm.file_allows_os(&cr)
+                    });
+                workspace_keys.extend(
+                    crate::os_seam::audit_os_seam_manifest(
+                        crate_name,
+                        &member_toml,
+                        crate_has_allow_os,
+                    )
+                    .into_iter()
+                    .filter(|k| !toggles.is_disabled_key(k)),
+                );
+            }
+            let has_override_grant = info.is_bin_only
+                || !crate_meta.allow_io.is_none()
+                || !crate_meta.allow_ffi.is_none()
+                || !crate_meta.allow_os.is_none();
+            member_lint_audits.push((
+                crate_name.clone(),
+                member_toml,
+                is_ws_root,
+                has_override_grant,
+            ));
         }
         let crate_checks_proofs = !crate_excluded && (crate_ws.verify || crate_ws.proven);
         let integration = info.integration_test_files.iter().filter(|path| {
@@ -1667,7 +1775,10 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             is_core,
             info.is_bin_only,
             check_proofs,
+            native_forbid_unsafe,
+            inherits_ws_lints,
             &ws_tiers,
+            &ws_lints,
             &meta,
             &dep_lib_names,
         );
@@ -1683,6 +1794,8 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                         && !info.is_bin_only
                         && !crate_meta.allow_ffi.is_all()
                         && !crate_meta.allow_io.is_all())),
+            native_forbid_unsafe,
+            inherits_ws_lints,
             name: crate_name.as_str(),
             rdeps: info.rdeps.len(),
             meta,
@@ -1736,6 +1849,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             let ws_canon_ref = &ws_canon;
             let has_proven_test = &has_proven_test;
             let ws_tiers_ref = &ws_tiers;
+            let ws_lints_ref = &ws_lints;
             let ast_cache_ref = &ast_cache;
             handles.push(s.spawn(move || {
                 let mut isolated_fns = 0usize;
@@ -1797,6 +1911,7 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                                 &src,
                                 integration_test,
                                 ws_tiers_ref,
+                                ws_lints_ref,
                             )?;
                             cache_updates.push((
                                 rel.clone(),
@@ -2021,7 +2136,29 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             .then_with(|| a.pattern.cmp(&b.pattern))
     });
 
-    let build_config_gaps: Vec<BuildConfigGap> = audit_build_config(workspace)
+    if ws_tiers.enable.iter().any(|t| t == "dup_dep") {
+        let mut all_dups = dep_audit.duplicates.clone();
+        if let Ok(lock_raw) = fs::read_to_string(workspace.join("Cargo.lock")) {
+            let member_names: BTreeSet<String> = state.crates.keys().cloned().collect();
+            let (_, _, lock_dups) = parse_cargo_lock_dep_names(&lock_raw, &member_names);
+            all_dups.extend(lock_dups);
+        }
+        for dup in &all_dups {
+            let key = ["dup_dep ", dup.as_str()].concat();
+            if !ws_tiers.disable.iter().any(|t| rule_matches_key(t, &key)) {
+                tiered_safe_keys.insert(key);
+            }
+        }
+    }
+    let mut raw_build_gaps = audit_build_config(workspace);
+    if ws_tiers.enable.iter().any(|t| t == "native_lints") {
+        raw_build_gaps.extend(crate::os_seam::audit_native_lint_config(
+            &ws_tiers,
+            &ws_lints,
+            &member_lint_audits,
+        ));
+    }
+    let build_config_gaps: Vec<BuildConfigGap> = raw_build_gaps
         .into_iter()
         .filter(|g| {
             let key = format!("build_config {}::{}", g.build_system, g.check);

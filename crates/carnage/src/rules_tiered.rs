@@ -8,10 +8,12 @@ pub use config::{
     parse_workspace_tiers,
 };
 use checks::{
-    block_contains_spawn, block_exits, bounded_capacity, expr_initializes_hash_collection,
-    expr_is_untrusted_capacity, first_macro_expr, guard_initializer, has_large_enum_variant,
+    block_contains_spawn, block_exits, bounded_capacity, expr_initializes_btree_collection,
+    expr_initializes_hash_collection, expr_is_read_dir, expr_is_untrusted_capacity,
+    first_macro_expr, guard_initializer, has_large_enum_variant, is_btree_collection_type,
     is_hash_collection_type, is_order_independent_consumer, is_small_int_type, is_wire_ident,
-    is_wire_int_type, sorted_locals_in_block, upper_bounded_ident,
+    is_wire_int_type, pat_single_bound_ident, read_dir_loop_collects_order_independently,
+    sorted_locals_in_block, upper_bounded_ident,
 };
 
 use std::collections::BTreeSet;
@@ -78,27 +80,6 @@ fn is_test_attr(attrs: &[Attribute]) -> bool {
     false
 }
 
-fn policy_lint(entry: &syn::Meta) -> bool {
-    let syn::Meta::Path(path) = entry else {
-        return false;
-    };
-    matches!(
-        path_tail(path).as_str(),
-        "unsafe_code"
-            | "warnings"
-            | "clippy::disallowed_types"
-            | "clippy::disallowed_methods"
-            | "clippy::unwrap_used"
-            | "clippy::expect_used"
-            | "clippy::panic"
-            | "clippy::indexing_slicing"
-            | "clippy::await_holding_lock"
-            | "clippy::undocumented_unsafe_blocks"
-            | "clippy::cast_possible_truncation"
-            | "clippy::all"
-    )
-}
-
 fn type_is_boxed_collection(ty: &Type) -> Option<(&'static str, &'static str)> {
     let compact: String = ty
         .to_token_stream()
@@ -133,12 +114,16 @@ pub struct TieredOptions {
     pub safe: bool,
     pub live: bool,
     pub verify: bool,
+    pub unsorted_read_dir: bool,
+    pub os_seam: bool,
     pub test_impure: bool,
     pub tcb: bool,
+    pub native_forbid_unsafe: bool,
     pub test: bool,
     pub root: bool,
     pub binary: bool,
     pub allow_io: bool,
+    pub allow_os: bool,
     pub bytes: usize,
 }
 
@@ -177,6 +162,8 @@ struct TieredVisitor<'a> {
     bounded_vars: Vec<String>,
     small_int_vars: Vec<String>,
     hash_vars: Vec<String>,
+    btree_vars: Vec<String>,
+    read_dir_vars: Vec<String>,
     file_hash_fields: BTreeSet<String>,
     sorted_locals: Vec<String>,
     order_independent: bool,
@@ -225,6 +212,10 @@ impl<'a> TieredVisitor<'a> {
 
     fn verify(&self) -> bool {
         self.options.verify && !self.in_test_scope
+    }
+
+    fn check_unsorted_read_dir(&self) -> bool {
+        self.options.unsorted_read_dir && !self.in_test_scope
     }
 
     fn pure_core(&self) -> bool {
@@ -345,6 +336,8 @@ impl<'a> TieredVisitor<'a> {
         let outer_bounded = std::mem::take(&mut self.bounded_vars);
         let outer_small = std::mem::take(&mut self.small_int_vars);
         let outer_hash = std::mem::take(&mut self.hash_vars);
+        let outer_btree = std::mem::take(&mut self.btree_vars);
+        let outer_read_dir = std::mem::take(&mut self.read_dir_vars);
         let outer_sorted = std::mem::take(&mut self.sorted_locals);
         let outer_mpsc_rx = std::mem::take(&mut self.mpsc_rx_vars);
         let outer_commands = std::mem::take(&mut self.command_vars);
@@ -379,7 +372,10 @@ impl<'a> TieredVisitor<'a> {
                         self.tainted_caps.push(id.clone());
                     }
                     if is_hash_collection_type(&arg.ty) {
-                        self.hash_vars.push(id);
+                        self.hash_vars.push(id.clone());
+                    }
+                    if is_btree_collection_type(&arg.ty) {
+                        self.btree_vars.push(id);
                     }
                 }
             }
@@ -393,6 +389,8 @@ impl<'a> TieredVisitor<'a> {
         self.bounded_vars = outer_bounded;
         self.small_int_vars = outer_small;
         self.hash_vars = outer_hash;
+        self.btree_vars = outer_btree;
+        self.read_dir_vars = outer_read_dir;
         self.sorted_locals = outer_sorted;
         self.mpsc_rx_vars = outer_mpsc_rx;
         self.command_vars = outer_commands;
@@ -462,13 +460,7 @@ impl<'a> TieredVisitor<'a> {
             return;
         }
         for attr in attrs {
-            if attr.path().is_ident("allow")
-                && attr
-                    .parse_args_with(
-                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-                    )
-                    .is_ok_and(|entries| entries.iter().any(policy_lint))
-            {
+            if crate::os_seam::attr_escapes_policy_lint(attr) {
                 self.keys.insert(format!("escape {}::allow", self.loc()));
             }
         }
@@ -595,9 +587,11 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
         let bounded_mark = self.bounded_vars.len();
         let small_mark = self.small_int_vars.len();
         let hash_mark = self.hash_vars.len();
+        let btree_mark = self.btree_vars.len();
+        let rd_mark = self.read_dir_vars.len();
         let sorted_mark = self.sorted_locals.len();
         let mpsc_rx_mark = self.mpsc_rx_vars.len();
-        if self.verify() {
+        if self.verify() || self.check_unsorted_read_dir() {
             self.sorted_locals.extend(sorted_locals_in_block(node));
         }
         syn::visit::visit_block(self, node);
@@ -607,6 +601,8 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
         self.bounded_vars.truncate(bounded_mark);
         self.small_int_vars.truncate(small_mark);
         self.hash_vars.truncate(hash_mark);
+        self.btree_vars.truncate(btree_mark);
+        self.read_dir_vars.truncate(rd_mark);
         self.sorted_locals.truncate(sorted_mark);
         self.mpsc_rx_vars.truncate(mpsc_rx_mark);
     }
@@ -614,11 +610,20 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
         self.visit_expr(&node.cond);
         let bounded_mark = self.bounded_vars.len();
+        let rd_mark = self.read_dir_vars.len();
         if let Some(var) = upper_bounded_ident(&node.cond, false) {
             self.bounded_vars.push(var);
         }
+        if self.check_unsorted_read_dir()
+            && let Expr::Let(expr_let) = node.cond.as_ref()
+            && expr_is_read_dir(&expr_let.expr, &self.read_dir_vars)
+            && let Some(bound) = pat_single_bound_ident(&expr_let.pat)
+        {
+            self.read_dir_vars.push(bound);
+        }
         self.visit_block(&node.then_branch);
         self.bounded_vars.truncate(bounded_mark);
+        self.read_dir_vars.truncate(rd_mark);
         if let Some((_, else_branch)) = &node.else_branch {
             self.visit_expr(else_branch);
         }
@@ -675,6 +680,17 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
             )
         {
             self.report("verify", "nondet_hash_iter");
+        }
+        if self.check_unsorted_read_dir()
+            && !self.order_independent
+            && expr_is_read_dir(&node.expr, &self.read_dir_vars)
+            && !read_dir_loop_collects_order_independently(
+                &node.body,
+                &self.sorted_locals,
+                &self.btree_vars,
+            )
+        {
+            self.report("verify", "unsorted_read_dir");
         }
         let spawns = self.hot() && block_contains_spawn(&node.body);
         self.loop_depth += 1;
@@ -1012,7 +1028,21 @@ impl<'ast> Visit<'ast> for TieredVisitor<'_> {
                 }
             }
         }
+        if let Some(id) = pat_single_bound_ident(pat)
+            && let Some(init) = &local.init
+            && expr_is_read_dir(&init.expr, &self.read_dir_vars)
+        {
+            self.read_dir_vars.push(id);
+        }
         if let Some(id) = local_name {
+            if ann_ty.is_some_and(is_btree_collection_type)
+                || local
+                    .init
+                    .as_ref()
+                    .is_some_and(|init| expr_initializes_btree_collection(&init.expr))
+            {
+                self.btree_vars.push(id.clone());
+            }
             if ann_ty.is_some_and(is_small_int_type) {
                 self.small_int_vars.push(id.clone());
             } else if ann_ty.is_some_and(is_wire_int_type) {
@@ -1288,7 +1318,13 @@ pub fn audit_tiered_file(
     options.test |= is_test_attr(&parsed.attrs);
     options.verify &= !options.allow_io && !options.binary;
     if !options.safe
-        && (options.test || !(options.hot || options.live || options.verify || options.test_impure))
+        && (options.test
+            || !(options.hot
+                || options.live
+                || options.verify
+                || options.unsorted_read_dir
+                || options.os_seam
+                || options.test_impure))
     {
         return Default::default();
     }
@@ -1332,6 +1368,8 @@ pub fn audit_tiered_file(
         bounded_vars: Vec::new(),
         small_int_vars: Vec::new(),
         hash_vars: Vec::new(),
+        btree_vars: Vec::new(),
+        read_dir_vars: Vec::new(),
         file_hash_fields,
         sorted_locals: Vec::new(),
         order_independent: false,
@@ -1345,7 +1383,11 @@ pub fn audit_tiered_file(
     };
     if visitor.safe() {
         visitor.check_allow_attrs(&parsed.attrs);
-        if options.tcb && options.root && !has_forbid_unsafe_code(parsed) {
+        if options.tcb
+            && options.root
+            && !options.native_forbid_unsafe
+            && !has_forbid_unsafe_code(parsed)
+        {
             visitor
                 .keys
                 .insert(format!("tcb {rel_file}::missing_forbid_unsafe"));
@@ -1360,6 +1402,11 @@ pub fn audit_tiered_file(
         }
     }
     visitor.visit_file(parsed);
+    if options.os_seam && !options.allow_os && !options.test {
+        visitor
+            .keys
+            .extend(crate::os_seam::audit_os_seam_file(rel_file, parsed));
+    }
     if options.test_impure && !options.test && !options.binary {
         crate::test_purity::collect_impure_unit_tests(rel_file, parsed, &mut visitor.keys);
     }

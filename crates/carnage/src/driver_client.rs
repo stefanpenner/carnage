@@ -7,6 +7,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+use crate::os_seam::DriverPolicy;
 use crate::workspace::CapturedRustc;
 
 #[derive(Debug, Serialize)]
@@ -19,6 +20,15 @@ struct DriverRequest<'a> {
     edited_files: &'a [PathBuf],
     stub_siblings: bool,
     query_graph: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<&'a DriverPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub struct DriverPolicyViolation {
+    pub lint: String,
+    pub def_path: String,
+    pub target: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,6 +46,8 @@ pub struct DriverResponse {
     pub dep_files: Vec<PathBuf>,
     #[serde(default)]
     pub env_deps: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    pub policy_violations: Vec<DriverPolicyViolation>,
 }
 
 /// Persistent client for the optional nightly `carnage-driver` in-process `rustc_driver` worker.
@@ -571,6 +583,28 @@ impl DriverClient {
         edited_files: &[PathBuf],
         client_env: Option<&BTreeMap<String, String>>,
     ) -> Result<(DriverResponse, String), String> {
+        self.check_targeted_with_policy(
+            cap,
+            lib_name,
+            scratch_dir,
+            target_fns,
+            edited_files,
+            client_env,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_targeted_with_policy(
+        &mut self,
+        cap: &CapturedRustc,
+        lib_name: &str,
+        scratch_dir: &Path,
+        target_fns: &[String],
+        edited_files: &[PathBuf],
+        client_env: Option<&BTreeMap<String, String>>,
+        policy: Option<&DriverPolicy>,
+    ) -> Result<(DriverResponse, String), String> {
         let args = build_driver_args(cap, lib_name, scratch_dir);
 
         let merged_env: Option<BTreeMap<String, String>> = client_env.map(|cenv| {
@@ -599,6 +633,7 @@ impl DriverClient {
             edited_files,
             stub_siblings: true,
             query_graph: false,
+            policy,
         };
         let line = serde_json::to_string(&req).map_err(|e| format!("encode driver req: {e}"))?;
         writeln!(self.stdin, "{line}").map_err(|e| format!("write driver req: {e}"))?;
@@ -640,6 +675,7 @@ impl DriverClient {
             edited_files: &[],
             stub_siblings: false,
             query_graph: true,
+            policy: None,
         };
         let line = serde_json::to_string(&req).map_err(|e| format!("encode driver req: {e}"))?;
         writeln!(self.stdin, "{line}").map_err(|e| format!("write driver req: {e}"))?;
@@ -653,6 +689,49 @@ impl DriverClient {
             .map_err(|e| format!("read driver resp: {e}"))?;
         serde_json::from_str(&resp_line).map_err(|e| format!("decode driver resp: {e}"))
     }
+}
+
+pub fn load_driver_policy(
+    workspace_root: &Path,
+    crate_manifest_dir: &Path,
+    edited_files: &[PathBuf],
+) -> Option<DriverPolicy> {
+    let ws_toml = fs::read_to_string(workspace_root.join("Cargo.toml")).ok()?;
+    let member_toml = fs::read_to_string(crate_manifest_dir.join("Cargo.toml")).ok()?;
+    let clippy_toml = fs::read_to_string(crate_manifest_dir.join("clippy.toml"))
+        .or_else(|_| fs::read_to_string(workspace_root.join("clippy.toml")))
+        .ok();
+    let ws_canon = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let is_root = fs::canonicalize(crate_manifest_dir)
+        .map(|p| p == ws_canon)
+        .unwrap_or(crate_manifest_dir == workspace_root);
+    let edited_ws_rels: Vec<String> = edited_files
+        .iter()
+        .map(|p| {
+            p.strip_prefix(&ws_canon)
+                .or_else(|_| p.strip_prefix(workspace_root))
+                .unwrap_or(p)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let edited_crate_rels: Vec<String> = edited_files
+        .iter()
+        .map(|p| {
+            p.strip_prefix(crate_manifest_dir)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    crate::os_seam::resolve_driver_policy(
+        &ws_toml,
+        &member_toml,
+        clippy_toml.as_deref(),
+        is_root,
+        &edited_ws_rels,
+        &edited_crate_rels,
+    )
 }
 
 #[cfg(test)]

@@ -793,6 +793,7 @@ const VERIFY_RULES: &[&str] = &[
     "nondet_clock",
     "nondet_rng",
     "nondet_hash_iter",
+    "unsorted_read_dir",
     "ignored_proof",
     "missing_property_or_model_test",
     "test_impure",
@@ -904,9 +905,15 @@ impl EffectiveToggles {
             "live" | "unbounded_channel" | "promises" => {
                 pack_live || (kind == "unbounded_channel" && pack_safe)
             }
-            "verify" | "proven" => pack_verify,
-            // Opt-in test-velocity ratchet (`enable = ["test_impure"]`) so existing baselines stay green.
-            "test_impure" => false,
+            "verify" | "proven" => {
+                if key.ends_with("::unsorted_read_dir") {
+                    false
+                } else {
+                    pack_verify
+                }
+            }
+            // Opt-in ratchets (`enable = ["test_impure" | "os_seam" | "dup_dep"]`) so existing baselines stay green.
+            "test_impure" | "os_seam" | "dup_dep" => false,
             _ => true,
         };
         from_pack || self.is_enabled_key(key)

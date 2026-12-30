@@ -8,7 +8,12 @@ const CLIPPY_TOML: &str = "\
 # [workspace.lints.clippy]
 # await_holding_lock = \"deny\"
 # cast_possible_truncation = \"warn\"
+# disallowed_macros = \"deny\"
+# disallowed_methods = \"deny\"
+# disallowed_types = \"deny\"
+# exit = \"deny\"
 # indexing_slicing = \"warn\"
+# let_underscore_must_use = \"deny\"
 # undocumented_unsafe_blocks = \"deny\"
 #
 # [profile.profiling]
@@ -18,6 +23,12 @@ const CLIPPY_TOML: &str = "\
 #
 # [workspace.metadata.carnage]
 # packs = [\"fast\", \"safe\", \"live\", \"verify\"]
+# enable = [\"os_seam\", \"dup_dep\", \"unsorted_read_dir\", \"native_lints\"]
+too-many-lines-threshold = 120
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
 disallowed-types = [
     \"std::fs::File\",
     \"std::net::TcpStream\",
@@ -31,6 +42,9 @@ disallowed-methods = [
     \"std::fs::write\",
     \"std::env::var\",
     \"std::thread::sleep\",
+]
+disallowed-macros = [
+    \"std::thread_local\",
 ]
 ";
 

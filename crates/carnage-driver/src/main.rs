@@ -10,12 +10,14 @@
 
 #![feature(rustc_private)]
 
+#[cfg(carnage_rustc_1_103)]
+extern crate rustc_attr_ir;
 extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_hashes;
 extern crate rustc_hir;
 extern crate rustc_interface;
-#[cfg(carnage_rustc_1_103)]
+extern crate rustc_lint;
 extern crate rustc_lint_defs;
 extern crate rustc_middle;
 #[cfg(carnage_rustc_1_103)]
@@ -23,7 +25,10 @@ extern crate rustc_serialize;
 extern crate rustc_session;
 extern crate rustc_span;
 
+mod policy;
 mod stub;
+
+use policy::{PolicyRequest, PolicyViolation, audit_def_policy, format_policy_violations};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -69,6 +74,9 @@ struct DriverRequest {
     /// Optional interface SVH override in hex (must parse as non-zero u64).
     #[serde(default)]
     svh_hex: Option<String>,
+    /// Optional fast `< 0.5 ms` TyCtxt policy check on edited functions.
+    #[serde(default)]
+    policy: Option<PolicyRequest>,
 }
 
 fn default_true() -> bool {
@@ -94,6 +102,8 @@ struct DriverResponse {
     dep_files: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     env_deps: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    policy_violations: Vec<PolicyViolation>,
 }
 
 struct StubbingFileLoader {
@@ -170,7 +180,7 @@ type DriverGenericArgs<'tcx> = ty::GenericArgs<'tcx>;
 #[cfg(not(carnage_rustc_1_103))]
 type DriverGenericArgs<'tcx> = ty::GenericArgsRef<'tcx>;
 
-fn try_resolve_callee<'tcx>(
+pub(crate) fn try_resolve_callee<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller: LocalDefId,
     callee_def_id: DefId,
@@ -309,12 +319,14 @@ struct BodyOnlyCallbacks {
     stub_cache: Option<StubCache>,
     query_graph: bool,
     svh_override: Option<u64>,
+    policy: Option<PolicyRequest>,
     checked_defs: Arc<AtomicUsize>,
     targeted: Arc<AtomicBool>,
     had_errors: Arc<AtomicBool>,
     typeck_us: Arc<AtomicUsize>,
     graph_out: Arc<Mutex<GraphOutput>>,
     dep_out: Arc<Mutex<DepInfoOutput>>,
+    policy_out: Arc<Mutex<BTreeSet<PolicyViolation>>>,
 }
 
 impl BodyOnlyCallbacks {
@@ -711,6 +723,11 @@ impl Callbacks for BodyOnlyCallbacks {
         if self.svh_override.is_some() || need_shallow_hir {
             config.override_queries = Some(override_driver_queries);
         }
+        if self.policy.as_ref().is_some_and(|p| !p.is_empty()) {
+            config.register_lints = Some(Box::new(|_sess, lint_store| {
+                policy::register_policy_lints(lint_store);
+            }));
+        }
         if let Some(cache) = self.stub_cache.take() {
             config.file_loader = Some(Box::new(StubbingFileLoader {
                 cwd: self.cwd.clone(),
@@ -791,14 +808,23 @@ impl Callbacks for BodyOnlyCallbacks {
         }
 
         let t0 = Instant::now();
+        let mut violations = BTreeSet::new();
         for local_def_id in &matched {
             let _ = tcx.typeck(*local_def_id);
             let _ = tcx.mir_borrowck(*local_def_id);
+            if let Some(ref policy) = self.policy {
+                audit_def_policy(tcx, *local_def_id, policy, &mut violations);
+            }
         }
         let elapsed_us = t0.elapsed().as_micros() as usize;
         self.typeck_us.store(elapsed_us, Ordering::Relaxed);
         self.checked_defs.store(matched.len(), Ordering::Relaxed);
         self.targeted.store(true, Ordering::Relaxed);
+        if !violations.is_empty() {
+            if let Ok(mut guard) = self.policy_out.lock() {
+                guard.extend(violations);
+            }
+        }
 
         self.populate_dep_info(tcx);
         self.populate_graph(tcx);
@@ -817,6 +843,21 @@ impl Callbacks for BodyOnlyCallbacks {
     ) -> Compilation {
         self.populate_dep_info(tcx);
         self.populate_graph(tcx);
+        if let Some(ref policy) = self.policy
+            && !policy.is_empty()
+        {
+            let mut violations = BTreeSet::new();
+            for local_def_id in tcx.hir_body_owners() {
+                if def_in_edited_files(tcx, local_def_id, &self.edited_files, &self.cwd, &self.path_cache) {
+                    audit_def_policy(tcx, local_def_id, policy, &mut violations);
+                }
+            }
+            if !violations.is_empty() {
+                if let Ok(mut guard) = self.policy_out.lock() {
+                    guard.extend(violations);
+                }
+            }
+        }
         if tcx.dcx().has_errors().is_some() {
             self.had_errors.store(true, Ordering::Relaxed);
         }
@@ -836,6 +877,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
     let typeck_us = Arc::new(AtomicUsize::new(0));
     let graph_out = Arc::new(Mutex::new(GraphOutput::default()));
     let dep_out = Arc::new(Mutex::new(DepInfoOutput::default()));
+    let policy_out = Arc::new(Mutex::new(BTreeSet::new()));
 
     if let Err(e) = env::set_current_dir(&req.cwd) {
         return DriverResponse {
@@ -851,6 +893,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
             dep_info_reported: false,
             dep_files: Vec::new(),
             env_deps: BTreeMap::new(),
+            policy_violations: Vec::new(),
         };
     }
     let mut saved_env: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -909,6 +952,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
                     dep_info_reported: false,
                     dep_files: Vec::new(),
                     env_deps: BTreeMap::new(),
+                    policy_violations: Vec::new(),
                 };
             }
         },
@@ -930,10 +974,12 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
     let typeck_us_c = Arc::clone(&typeck_us);
     let graph_out_c = Arc::clone(&graph_out);
     let dep_out_c = Arc::clone(&dep_out);
+    let policy_out_c = Arc::clone(&policy_out);
     let args = req.args;
     let strip_cfg_test = !args_enable_cfg_test(&args);
     let target_fns = req.target_fns;
     let query_graph = req.query_graph;
+    let policy = req.policy;
     let path_cache = cache.clone();
     let stub_cache = if use_stubbing {
         Some(cache.clone())
@@ -954,12 +1000,14 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
                 stub_cache,
                 query_graph,
                 svh_override,
+                policy,
                 checked_defs: checked_defs_c,
                 targeted: targeted_c,
                 had_errors: had_errors_c,
                 typeck_us: typeck_us_c,
                 graph_out: graph_out_c,
                 dep_out: dep_out_c,
+                policy_out: policy_out_c,
             };
             rustc_driver::catch_fatal_errors(|| {
                 #[cfg(carnage_rustc_1_103)]
@@ -986,6 +1034,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
                 dep_info_reported: false,
                 dep_files: Vec::new(),
                 env_deps: BTreeMap::new(),
+                policy_violations: Vec::new(),
             };
         }
     };
@@ -1005,6 +1054,19 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
         );
     }
 
+    let policy_violations: Vec<PolicyViolation> = policy_out
+        .lock()
+        .map(|g| g.iter().cloned().collect())
+        .unwrap_or_default();
+    if !policy_violations.is_empty() {
+        ok = false;
+        let formatted = format_policy_violations(&policy_violations);
+        error = Some(match error {
+            Some(prev) => format!("{prev}\n{formatted}"),
+            None => formatted,
+        });
+    }
+
     let graph = graph_out.lock().unwrap();
     let dep = dep_out.lock().unwrap();
     DriverResponse {
@@ -1020,6 +1082,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
         dep_info_reported: dep.populated,
         dep_files: dep.dep_files.clone(),
         env_deps: dep.env_deps.clone(),
+        policy_violations,
     }
 }
 
@@ -1039,6 +1102,7 @@ fn main() {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp = run_one(req, &stub_cache);
         if !resp.ok {
@@ -1078,6 +1142,7 @@ fn main() {
                 dep_info_reported: false,
                 dep_files: Vec::new(),
                 env_deps: BTreeMap::new(),
+                policy_violations: Vec::new(),
             },
         };
         let encoded = serde_json::to_string(&resp).unwrap();
@@ -1164,6 +1229,7 @@ mod tests {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp_a = run_one(req_a, &cache);
         assert!(resp_a.ok, "expected a::compute check to pass: {resp_a:?}");
@@ -1181,6 +1247,7 @@ mod tests {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp_b = run_one(req_b, &cache);
         assert!(!resp_b.ok, "expected b::compute type error to fail: {resp_b:?}");
@@ -1225,6 +1292,7 @@ mod tests {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp = run_one(req, &cache);
         assert!(
@@ -1249,6 +1317,7 @@ mod tests {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp_stubbed = run_one(req_stubbed, &cache);
         assert!(
@@ -1314,6 +1383,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             query_graph: true,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp1 = run_one(req1, &cache);
         assert!(resp1.ok, "query_graph compile failed: {resp1:?}");
@@ -1366,6 +1436,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             query_graph: true,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp2 = run_one(req2, &cache);
         assert!(resp2.ok);
@@ -1391,6 +1462,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             query_graph: true,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp3 = run_one(req3, &cache);
         assert!(resp3.ok);
@@ -1425,6 +1497,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             dep_info_reported: false,
             dep_files: Vec::new(),
             env_deps: BTreeMap::new(),
+            policy_violations: Vec::new(),
         };
         let encoded = serde_json::to_string(&resp).unwrap();
         assert!(!encoded.contains("call_edges"), "{encoded}");
@@ -1489,6 +1562,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             stub_siblings: true,
             query_graph: false,
             svh_hex: None,
+            policy: None,
         };
         let resp = run_one(req, &cache);
         let restored = env::var("DRIVER_OPT_VAR").ok();
@@ -1566,6 +1640,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let r1 = run_one(req_a_meta, &cache);
         assert!(r1.ok, "Action A (.rmeta) failed: {r1:?}");
@@ -1597,6 +1672,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let r2 = run_one(req_b, &cache);
         assert!(r2.ok, "Downstream B compile failed: {r2:?}");
@@ -1623,6 +1699,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let r3 = run_one(req_a_rlib, &cache);
         assert!(r3.ok, "Action B (.rlib) failed: {r3:?}");
@@ -1660,6 +1737,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let r4 = run_one(req_c, &cache);
         assert!(r4.ok, "Link C failed (E0460 regression!): {r4:?}");
@@ -1706,6 +1784,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
                 query_graph: false,
                 svh_hex: Some(bad.to_string()),
                 clear_env: false,
+                policy: None,
             };
             let resp = run_one(req, &cache);
             assert!(
@@ -1728,6 +1807,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp_env = run_one(req_env, &cache);
         assert!(
@@ -1762,6 +1842,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             query_graph: false,
             svh_hex: Some("deadbeefcafebabe".to_string()),
             clear_env: false,
+            policy: None,
         };
         let resp = run_one(req, &cache);
         assert!(resp.ok, "valid svh_hex request should succeed: {resp:?}");
@@ -1829,6 +1910,7 @@ pub fn check_me() {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp_fail = run_one(req_fail, &cache);
         assert!(
@@ -1858,6 +1940,7 @@ pub fn check_me() {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp_ok = run_one(req_ok, &cache);
         assert!(
@@ -1947,6 +2030,7 @@ pub fn check_me() {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp_fail = run_one(req_fail, &cache);
         assert!(
@@ -1974,6 +2058,7 @@ pub fn check_me() -> i64 {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp_ok = run_one(req_ok, &cache);
         assert!(
@@ -2042,6 +2127,7 @@ pub fn compute(x: i64) -> i64 {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp = run_one(req, &cache);
         assert!(
@@ -2106,6 +2192,7 @@ pub fn check_test_caller() -> i64 {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp_cfg = run_one(req_cfg, &cache);
         assert!(
@@ -2126,6 +2213,7 @@ pub fn check_test_caller() -> i64 {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp_test = run_one(req_test, &cache);
         assert!(
@@ -2222,6 +2310,7 @@ pub fn check_all(base: i64) -> impl Iterator<Item = i64> {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp_ok = run_one(req_ok, &cache);
         assert!(
@@ -2252,6 +2341,7 @@ pub fn check_all<'a>(c: InvCell<'static, i64>) -> InvCell<'a, i64> {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp_inv_fail = run_one(req_inv_fail, &cache);
         assert!(
@@ -2303,6 +2393,7 @@ pub fn compute() -> usize {
             query_graph: false,
             svh_hex: None,
             clear_env: false,
+            policy: None,
         };
         let resp = run_one(req, &cache);
         assert!(
@@ -2389,6 +2480,7 @@ pub fn check_ed24(a: Option<i64>, b: Option<i64>) -> i64 {
             stub_siblings: true,
             query_graph: false,
             svh_hex: None,
+            policy: None,
         };
         let resp = run_one(req, &cache);
         assert!(
