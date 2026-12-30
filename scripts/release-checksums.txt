@@ -1,1 +1,3 @@
-# Populated automatically on release tag commits by .github/workflows/release.yml.
+bb2001c269c3d5b80ea536808bc944afc446c52d3ab68872d331ff4405dbcbc3  carnage-v0.4.3-aarch64-apple-darwin.tar.gz
+bddb320e939f0ac8a5d7e9afac8f79e15d35bf5dabc43f6057b4d7ad1871dbae  carnage-v0.4.3-aarch64-unknown-linux-gnu.tar.gz
+83536a729f61c524b3fd4c3946f0b13953db835778625578edf8c7ec698b522a  carnage-v0.4.3-x86_64-unknown-linux-gnu.tar.gz
