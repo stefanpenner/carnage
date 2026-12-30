@@ -1237,12 +1237,12 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 .collect();
             let call_args = param_names.join(", ");
             format!(
-                "extern \"C\" fn {shim_name}({}) -> {ret_ty} {{\n    {fn_path}({call_args})\n}}\n\n#[no_mangle]\npub extern \"C\" fn {sym_name}() -> usize {{\n    {shim_name} as usize\n}}",
+                "extern \"C\" fn {shim_name}({}) -> {ret_ty} {{\n    {fn_path}({call_args})\n}}\n\n#[no_mangle]\npub extern \"C\" fn {sym_name}() -> usize {{\n    {shim_name} as *const () as usize\n}}",
                 params_decl.join(", ")
             )
         } else {
             format!(
-                "#[no_mangle]\npub extern \"C\" fn {sym_name}() -> usize {{\n    {fn_path} as usize\n}}"
+                "#[no_mangle]\npub extern \"C\" fn {sym_name}() -> usize {{\n    {fn_path} as *const () as usize\n}}"
             )
         };
 
@@ -1525,7 +1525,7 @@ fn transform_crate_lib(
                     let arg_names = params.join(", ");
 
                     out.push_str(&format!(
-                        "pub static {slot_ident}: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n"
+                        "#[allow(non_upper_case_globals)]\npub static {slot_ident}: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n"
                     ));
                     let has_inline_attr = item_fn.attrs.iter().any(|a| a.path().is_ident("inline"));
                     if !has_inline_attr {
@@ -2096,6 +2096,7 @@ pub mod sub {
     pub fn trimmed_len(s: &str) -> usize {
         s.trim().len()
     }
+    #[allow(dead_code)]
     fn private_helper(s: &str) -> usize {
         s.len()
     }

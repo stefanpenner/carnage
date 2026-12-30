@@ -4718,6 +4718,7 @@ impl Calc {
 }
 
 #[cfg(test)]
+#[allow(unexpected_cfgs)]
 mod tests {
     use super::*;
 
@@ -4816,7 +4817,7 @@ mod tests {
         assert_eq!(base.tests_run, vec!["tests::case_01"]);
 
         // Breaking `compute()` MUST fail `tests::case_01` (zero false greens on `include!`).
-        fs::write(&lib_rs, orig.replace("x + 1", "0")).unwrap();
+        fs::write(&lib_rs, orig.replace("x + 1", "x.wrapping_mul(0)")).unwrap();
         let r_fail = daemon.test_scoped(Some("inc_app"), &[]).unwrap();
         assert!(!r_fail.ok, "broken compute() behind include!() must fail!");
         assert_eq!(r_fail.tests_failed, vec!["tests::case_01"]);
@@ -5821,7 +5822,7 @@ mod tests {
         .unwrap();
         fs::write(
             ws.join("src/lib.rs"),
-            "#[test]\nfn audit_flag_off() {\n    assert!(!cfg!(audit), \"audit cfg enabled\");\n}\n",
+            "#[test]\nfn audit_flag_off() {\n    assert!(option_env!(\"CARNAGE_AUDIT_CFG\").is_none(), \"audit cfg enabled\");\n}\n",
         )
         .unwrap();
 
@@ -5835,17 +5836,17 @@ mod tests {
         assert!(reuse.ok);
         assert_eq!(reuse.mode, "daemon-no-change");
 
-        // Writing `.cargo/config.toml` with `--cfg audit` must invalidate cached green and fail!
+        // Writing `.cargo/config.toml` with `[env]` must invalidate cached green and fail!
         fs::create_dir_all(ws.join(".cargo")).unwrap();
         fs::write(
             ws.join(".cargo/config.toml"),
-            "[build]\nrustflags = [\"--cfg\", \"audit\"]\n",
+            "[env]\nCARNAGE_AUDIT_CFG = \"1\"\n",
         )
         .unwrap();
         let broken = daemon.test_scoped(Some("cfg_audit"), &[]).unwrap();
         assert!(
             !broken.ok,
-            ".cargo/config.toml adding --cfg audit must invalidate cached green and fail"
+            ".cargo/config.toml adding [env] must invalidate cached green and fail"
         );
         assert_eq!(broken.mode, "fallback-full-test");
         assert_eq!(broken.tests_failed, vec!["audit_flag_off"]);
@@ -6010,7 +6011,8 @@ mod tests {
 
         // Changing client RUSTFLAGS env MUST invalidate build inputs (fail closed).
         let mut custom_env = harness.0.state.build_inputs.env.clone();
-        custom_env.insert("RUSTFLAGS".into(), "-D warnings".into());
+        let prev = custom_env.get("RUSTFLAGS").cloned().unwrap_or_default();
+        custom_env.insert("RUSTFLAGS".into(), format!("{prev} -C debug-assertions=on"));
         let env_scan = harness.0.scan_changes_for(None, Some(&custom_env)).unwrap();
         assert!(
             env_scan

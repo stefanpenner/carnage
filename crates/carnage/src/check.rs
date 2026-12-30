@@ -219,7 +219,7 @@ pub fn run_cargo_check_with_capture_opts(
     let cap_dir = WorkspaceState::capture_dir(root);
     fs::create_dir_all(&cap_dir).map_err(|e| format!("create capture dir: {e}"))?;
     let capture_target = cache.join("capture-target");
-    let _ = crate::seed::try_seed_if_empty(root, &capture_target, "debug");
+    let _ = crate::seed::try_seed_if_empty_with_env(root, &capture_target, "debug", client_env);
     let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = Command::new("cargo");
     cmd.arg("check");
@@ -252,7 +252,12 @@ pub fn run_cargo_check_with_capture_opts(
         .output()
         .map_err(|e| format!("run cargo check: {e}"))?;
     if out.status.success() {
-        let _ = crate::seed::populate_seed_from_target(root, &capture_target, "debug");
+        let _ = crate::seed::try_populate_seed_from_target_with_env(
+            root,
+            &capture_target,
+            "debug",
+            client_env,
+        );
     }
     Ok((
         out.status.success(),

@@ -1,0 +1,47 @@
+name: Carnage Seed Setup
+description: Ensure Rust + fast linker, restore cached Registry-Only CoW Seeds via carnage, and expose cache-hit output.
+
+inputs:
+  profile:
+    description: Cargo profile to restore (debug or release)
+    default: debug
+  components:
+    description: Optional rustup components (e.g. clippy)
+    default: ""
+  key-suffix:
+    description: Cache key suffix differentiating jobs/env
+    default: debug
+  lockfile:
+    description: Path to Cargo.lock for external-only dependency hashing
+    default: Cargo.lock
+  workspaces:
+    description: Whitespace-separated workspaces to restore on cache hit
+    default: "."
+
+outputs:
+  cache-hit:
+    description: Whether the exact seed cache hit
+    value: ${{ steps.cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Rust & fast linker
+      id: rust
+      shell: bash
+      run: .github/scripts/setup-rust-env.sh "${{ inputs.components }}" "${{ inputs.lockfile }}"
+    - name: Restore seed and registry cache
+      uses: actions/cache@v6
+      id: cache
+      with:
+        path: |
+          ~/.cache/carnage/dep-seed
+          ~/.cache/carnage/ci-bin
+          ~/.cargo/registry/src
+          ~/.cargo/registry/index
+        key: carnage-seed-v5-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key-suffix }}-${{ steps.rust.outputs.hash }}-${{ steps.rust.outputs.deps_hash }}
+        restore-keys: |
+          carnage-seed-v5-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key-suffix }}-${{ steps.rust.outputs.hash }}-
+    - name: Restore CoW seed via carnage
+      shell: bash
+      run: .github/scripts/restore-seed.sh "${{ inputs.profile }}" ${{ inputs.workspaces }}

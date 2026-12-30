@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "cargo-carnage"
-path = "src/main.rs"
+path = "src/bin/cargo-carnage.rs"
 
 [dependencies]
 blake3 = { version = "1", features = ["pure"] }
@@ -35,6 +35,7 @@ syn = { version = "2", features = ["full", "visit"] }
 [package.metadata.carnage]
 allow_io = [
     "analyze",
+    "app",
     "backtest",
     "bin::carnage_header",
     "bin::stress",
@@ -46,10 +47,9 @@ allow_io = [
     "header",
     "hot_runner",
     "init",
-    "main",
     "seed",
     "seed::os",
     "workspace",
 ]
-allow_ffi = ["daemon", "hot_runner", "main", "seed::os"]
+allow_ffi = ["app", "daemon", "hot_runner", "seed::os"]
 allow_native = ["libc", "mach2"]

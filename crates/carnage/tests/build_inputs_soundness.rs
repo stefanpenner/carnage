@@ -38,7 +38,9 @@ fn temp_ws(label: &str) -> std::path::PathBuf {
 fn run_cli_check(ws: &Path, extra_env: &[(&str, &str)]) -> (bool, CheckReport) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_carnage"));
     cmd.args(["check", "-w", &ws.to_string_lossy(), "--json"])
-        .env("CARNAGE_NO_DAEMON", "1");
+        .env("CARNAGE_NO_DAEMON", "1")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

@@ -6,42 +6,34 @@ on:
     tags: ["v*"]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    name: Verify
+    runs-on: ubuntu-24.04-arm
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Classify diff
+        id: diff
+        run: .github/scripts/classify-docs-only.sh "${{ github.event_name }}" "${{ github.event.pull_request.base.sha }}"
+      - name: Setup Rust & restore CoW seed
+        id: seed
+        if: steps.diff.outputs.docs_only != 'true'
+        uses: ./.github/actions/carnage-seed
         with:
+          profile: debug
           components: clippy
-      - name: Verify zero Python scripts in repo
-        run: test -z "$(git ls-files '*.py')"
-      - name: Run workspace tests
-        run: cargo test --workspace
-      - name: Gate README claims (body, unused-pub, used-pub, fail-closed)
-        run: |
-          for t in \
-            header::tests::header_rmeta_sha256_is_identical_across_body_edits_and_changes_on_sig_edit \
-            header::tests::compute_changed_test_filter_narrows_test_edits_and_fails_closed_on_prod_edit \
-            callgraph::tests::symbol_diff_unreferenced_pub_fn_impacts_only_defining_crate \
-            callgraph::tests::symbol_diff_compute_score_impacts_only_referencing_crates \
-            callgraph::tests::symbol_diff_reexport_and_wildcard_rdeps_never_false_green \
-            header::tests::prune_pub_items_for_consumer_drops_unused_and_keeps_transitive_deps \
-            header::tests::extract_consumer_used_symbols_fails_closed_on_glob_import
-          do
-            out="$(cargo test -p carnage --lib "$t" -- --exact)"
-            echo "$out"
-            echo "$out" | grep -q "1 passed"
-          done
-      - name: Gate Blood example benchmarks
-        run: cargo run --release --bin blood_examples_bench -- --check
-      - name: Gate benchmark + fault-injection parity
-        run: cargo run --release --bin bench -- check
-      - name: Gate O(1) scaling & RSS budget (100 crates / 10k fns)
-        run: cargo run --release --bin stress -- --crates 100 --files-per-crate 5 --fns-per-file 20 --edits 10 --max-edit-ms 5.0 --max-rss-mb 64.0
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Dogfood carnage check
-        run: cargo run --bin carnage -- check -w .
-      - name: Dogfood carnage ratchet
-        run: cargo run --bin carnage -- ratchet -w .
+          key-suffix: debug0-dw
+      - name: Run workspace verification
+        if: steps.diff.outputs.docs_only != 'true'
+        env:
+          CARNAGE_SEED_CACHE_HIT: ${{ steps.seed.outputs.cache-hit }}
+        run: .github/scripts/verify.sh

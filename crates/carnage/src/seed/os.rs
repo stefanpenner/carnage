@@ -112,6 +112,9 @@ fn clone_tree_impl(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), Strin
                     // SAFETY: FICLONE takes src_fd as an ioctl integer arg on valid open fds.
                     let rc = unsafe { libc::ioctl(df.as_raw_fd(), FICLONE, sf.as_raw_fd()) };
                     if rc == 0 {
+                        if let Ok(mtime) = meta.modified() {
+                            let _ = df.set_modified(mtime);
+                        }
                         let _ = fs::set_permissions(&d_path, meta.permissions());
                         used_ficlone = true;
                         cloned = true;
@@ -130,6 +133,7 @@ fn clone_tree_impl(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), Strin
                     fs::copy(&s_path, &d_path).map_err(|e| {
                         format!("copy {} -> {}: {e}", s_path.display(), d_path.display())
                     })?;
+                    preserve_mtime(&d_path, &meta);
                 }
                 files += 1;
             }
@@ -142,6 +146,18 @@ fn clone_tree_impl(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), Strin
         CloneMethod::KernelCopy
     };
     Ok((method, files))
+}
+
+fn preserve_mtime(dst: &Path, meta: &fs::Metadata) {
+    if let Ok(mtime) = meta.modified() {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(dst)
+            .or_else(|_| fs::OpenOptions::new().read(true).open(dst));
+        if let Ok(f) = file {
+            let _ = f.set_modified(mtime);
+        }
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -171,6 +187,7 @@ fn copy_tree_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
                 fs::copy(&s_path, &d_path).map_err(|e| {
                     format!("copy {} -> {}: {e}", s_path.display(), d_path.display())
                 })?;
+                preserve_mtime(&d_path, &meta);
                 files += 1;
             }
         }

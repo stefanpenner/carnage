@@ -1,9 +1,11 @@
 pub mod analyze;
+pub mod app;
 pub mod backtest;
 pub mod build_inputs;
 pub mod callgraph;
 pub mod check;
 pub mod cli;
+pub mod compare;
 pub mod cranelift_cache;
 pub mod daemon;
 pub mod driver_client;

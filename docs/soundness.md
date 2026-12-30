@@ -1,67 +1,71 @@
 # Safety and Soundness Guarantees
 
-`carnage` enforces one invariant: **zero false-green passes**.
-Every fast-path shortcut fails closed and runs real `rustc` type checking and borrow checking.
+`carnage` accelerates isolated edits and fails closed to real `cargo` or `rustc` whenever an edit can affect unverified crates or build outputs.
 
-## 1. Fail-Closed Soundness Decision Tree
+## 1. Fail-Closed Decision Tree
 
-[crates/carnage/src/gate.rs](../crates/carnage/src/gate.rs) implements all interface-isolation checks and verifies them with 40 unit tests.
+[gate.rs](../crates/carnage/src/gate.rs), [build_inputs.rs](../crates/carnage/src/build_inputs.rs), [workspace/out_dir.rs](../crates/carnage/src/workspace/out_dir.rs), and [daemon.rs](../crates/carnage/src/daemon.rs) enforce this routing:
 
 ```text
-mtime + len scan (skips unchanged files in < 1 ms)
- ├─ File deleted, added, or syntax error? ───────────▶ Full cargo fallback
- ├─ interface_hash changed?
- │   (signature, visibility change,
- │    impl Trait / RPIT, const fn, async fn, unsafe fn,
- │    generics, where clause, #[inline], #[no_mangle],
- │    macro_rules!, nested impl / pub item) ─────────▶ Full cargo fallback
- └─ Only eligible concrete fn or inherent method body changed:
+Build-input & mtime scan (< 1 ms on unchanged files)
+ ├─ Manifest, lockfile, config, toolchain, env, or build.rs contract changed?
+ │   (Cargo.toml, Cargo.lock, .cargo/config, rust-toolchain, RUSTFLAGS,
+ │    build.rs, rerun-if-changed file/dir, symlink, >4,096 dir entries,
+ │    or rerun-if-env-changed value) ──────────────────▶ Full cargo fallback
+ ├─ File added, deleted, or syntax error? ───────────▶ Full cargo fallback
+ ├─ Interface changed?
+ │   ├─ Clean .rs pub signature/item edit & SymbolIndex
+ │   │   proves narrow rdep set (no wildcards/re-exports) ▶ Scoped check of impacted crates only
+ │   └─ Generic, const, async, unsafe, #[inline],
+ │       RPIT, macro_rules!, nested impl, or ambiguous ▶ Full cargo fallback
+ └─ Only eligible concrete fn or #[test] body changed:
+     ├─ external_refs_hash unchanged ────────────────▶ Skip reparsing unchanged files
      ├─ Real rustc typeck + mir_borrowck fails? ─────▶ Exact rustc error (exit 1)
-     ├─ `carnage check` ─────────────────────────────────▶ Done (0 downstream rmeta touched)
+     ├─ `carnage check` ─────────────────────────────▶ Done (0 target/ writes)
      └─ `carnage test`:
-         ├─ Test baseline unverified / prior failure? ─▶ Full cargo test fallback
-         ├─ Cranelift-eligible body ─────────────────▶ JIT + atomic patch + scoped tests
-         └─ Unsupported body construct ──────────────▶ Full cargo test fallback
+         ├─ Baseline unverified / prior failure? ────▶ Full cargo test fallback
+         ├─ #[test]-only body edit ──────────────────▶ Narrowed test filter
+         ├─ Cranelift-eligible body (hot_runner on) ─▶ JIT + atomic slot patch + scoped tests
+         └─ Unsupported construct ───────────────────▶ Scoped/full cargo test fallback
 ```
 
-## 2. `StubbingFileLoader` Soundness (`carnage-driver`)
+## 2. `StubbingFileLoader` (`carnage-driver`)
 
-In [crates/carnage-driver/src/stub.rs](../crates/carnage-driver/src/stub.rs), `StubbingFileLoader` caches unchanged sibling `.rs` files in RAM.
-It replaces each eligible concrete function body with `{ loop {} }`, which has type `!` and coerces to any concrete return type.
+In [stub.rs](../crates/carnage-driver/src/stub.rs), `StubbingFileLoader` caches unchanged sibling `.rs` files in RAM and replaces eligible concrete function bodies with `{ loop {} }` (type `!`, which coerces to any concrete return type).
 
-`StubbingFileLoader` **never** stubs these items:
-- **The edited file:** The loader always reads the edited file verbatim from disk.
-- **Any `const fn`:** The compiler may evaluate a `const fn` during type checking.
-- **Any `async fn`:** Locals held across `.await` determine the `Send` and `Sync` auto-traits of the returned `impl Future`.
-- **Any function with `impl Trait` or RPIT in its signature:** The compiler infers the hidden opaque type from the function body.
-- **Any function body containing `macro_rules!`, `impl` blocks, or nested `pub` items:** These items affect crate-wide resolution or downstream crates.
+It does not stub:
+- The edited file (always read verbatim from disk).
+- `const fn`, `async fn`, or `impl Trait` / RPIT functions.
+- Bodies containing `macro_rules!`, `impl` blocks, or nested `pub` items.
 
-## 3. Verified Fault-Injection Matrix
+## 3. Registry-Only CoW Seed Isolation (`seed.rs`)
 
-The workspace unit tests (`cargo test --workspace`), driver tests (`cargo +nightly test --manifest-path crates/carnage-driver/Cargo.toml`), and [examples/src/bin/bench.rs](../examples/src/bin/bench.rs) test every failure class below.
+[seed.rs](../crates/carnage/src/seed.rs) pre-warms absent shadow targets (`capture-target`, `hot_runner`) without sharing mutable workspace state:
+- Keeps only `registry+...` and `git+...` crates parsed from `Cargo.lock`.
+- Strips workspace members, local `path` dependencies, name collisions, `incremental/`, binaries, and Cargo lock files before atomic rename publish. Any deletion error aborts publication and removes staging.
+- Never creates hardlinks (`clonefile` on APFS, `FICLONE` on Linux Btrfs/XFS, or isolated file copy).
+- [DepSeed.tla](specs/DepSeed.tla) and `model_check_dep_seed_invariants_and_baits` in [nemesis_tests.rs](../crates/carnage/src/nemesis_tests.rs) check 49,600 reachable states and 6 mutant baits with 0 violations.
+
+## 4. Verified Fault-Injection Matrix
+
+`cargo test --workspace` (including [nemesis_tests.rs](../crates/carnage/src/nemesis_tests.rs), [stellar_regressions.rs](../crates/carnage/tests/stellar_regressions.rs), and [seed/tests.rs](../crates/carnage/src/seed/tests.rs)), `carnage-driver` tests, and [bench.rs](../examples/src/bin/bench.rs) test these failure classes:
 
 | Injected Fault | Expected Behavior | Verified |
 |---|---|:---:|
-| Type error inside private body | Fails with exact `rustc` `mismatched types` error | Yes |
-| Borrow-checker error inside private body | Fails inside `carnage-driver` `mir_borrowck` | Yes |
-| Logic bug inside private body | All 8/8 call-graph-impacted tests fail in hot runner | Yes |
-| Signature edit | Triggers `fallback-full` | Yes |
+| Type error inside concrete body | Exact `rustc` type error (`rc=1`) | Yes |
+| Borrow-checker error inside concrete body | Rejected by `rustc` / `carnage-driver` `mir_borrowck` | Yes |
+| Logic bug inside concrete body | Impacted tests fail in `hot_runner` or `cargo test` | Yes |
 | Concrete `pub fn` body edit (same signature) | Isolated `BodyOnly` (`gate.rs` + `nemesis_tests.rs`) | Yes |
-| `pub fn` signature / visibility edit | Triggers `fallback-full` | Yes |
-| Fresh daemon / prior failed test on no-change `test` | Forces full `cargo test` (`TestSession`) | Yes |
-| `impl Trait` / RPIT body edit | Triggers `fallback-full` | Yes |
-| `const fn` edit | Triggers `fallback-full` | Yes |
-| Generic `fn` edit | Triggers `fallback-full` | Yes |
-| `#[inline]` `fn` edit | Triggers `fallback-full` | Yes |
-| `macro_rules!` edit | Triggers `fallback-full` | Yes |
-| Nested `impl` inside private body | Triggers `fallback-full` | Yes |
-| Syntax error | Fails closed to `cargo` | Yes |
-| `Cargo.toml`, `Cargo.lock`, `.cargo/config[.toml]`, `rust-toolchain[.toml]`, `build.rs`, new `tests/` or `src/bin/` target, or `RUSTFLAGS` / `CARGO_PROFILE_DEV_*` edit | Fails closed to `fallback-full` (`build_inputs.rs`, `0.30 ms` release `gate_ms` p50; adapted from [`t3dotgg/lust-lang`](https://github.com/t3dotgg/lust-lang) §1.1 full build-input graph key) | Yes |
+| Unused `pub` signature edit (clean `.rs` interface) | Scoped to defining crate (`SymbolIndex`); stamps commit only for verified crates | Yes |
+| Used `pub` signature edit, re-export, or glob import | Impacted rdeps checked or fails closed to `cargo` | Yes |
+| Generic, `#[inline]`, `const fn`, `async fn`, RPIT, `macro_rules!`, nested `impl`, or syntax error | Fails closed to `cargo` | Yes |
+| Fresh daemon or prior test failure on no-change `test` | Forces full `cargo test` (`TestSession`) | Yes |
+| `Cargo.toml`, `Cargo.lock`, `.cargo/config`, `rust-toolchain`, `build.rs`, new bin/test target, or `RUSTFLAGS` edit | Fails closed to `fallback-full` (`build_inputs.rs`) | Yes |
+| `build.rs` `rerun-if-changed` file, recursive dir, symlink, `>4,096` entries, or `rerun-if-env-changed` edit | Fails closed to `fallback-full` (`workspace/out_dir.rs`, `stellar_regressions.rs`) | Yes |
+| Older-mtime broken worktree or vendored `path` dep after CoW Seed restore | Rejected by `cargo check` (`seed/tests.rs`) | Yes |
 
-## 4. Current PoC Limits and Next Frontier
+## 5. Current Limits
 
-Three current implementation limits cause `carnage` to revert to `cargo` or run extra tests.
-
-- **Nightly ABI for `carnage-driver`:** `carnage-driver` links to nightly `rustc_private`, so it activates only when the workspace uses the matching nightly toolchain. On stable workspaces, `carnage daemon` reverts to isolated `rustc --emit=metadata`.
-- **T3 Cranelift lowering scope:** `cranelift_cache.rs` lowers `(i64, ...) -> i64` concrete function bodies directly to AArch64 and reverts to `cargo test` for richer signatures. Routing `tcx.optimized_mir(def_id)` directly to `rustc_codegen_cranelift` will extend hot-patching to arbitrary Rust types.
-- **Call-graph precision:** `callgraph.rs` resolves call edges from `syn` ASTs, including macro token trees such as `assert_eq!`. Upgrading to `tcx` `DefId` edges will handle trait-object and function-pointer dispatch without conservative over-selection.
+- **Nightly ABI for `carnage-driver`:** `carnage-driver` links against `rustc_private` and activates only when the workspace toolchain matches the driver nightly. Mismatched toolchains revert to one-shot isolated `rustc --emit=metadata`.
+- **Cranelift lowering scope:** `cranelift_cache.rs` lowers `(i64, ...) -> i64` concrete bodies to native code and reverts to `cargo test` for richer signatures.
+- **Call-graph source:** On matching nightly, `carnage-driver` enriches call graphs via `tcx` (`query_graph`). On stable, `callgraph.rs` derives edges conservatively from `syn` ASTs.

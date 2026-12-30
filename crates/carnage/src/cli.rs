@@ -16,6 +16,7 @@ Commands:
   install-driver Install nightly carnage-driver (15-30 ms RAM checks + call graph)
   compare        Benchmark cargo vs carnage side-by-side on this workspace
   classify-diff  Classify git diff blast_radius as `isolated` or `pub-interface`
+  seed           Restore or save immutable Registry-Only CoW Seed (`restore` | `save`)
   analyze        Report workspace findings (--card, --json) or list core crates (--core-crates)
   profile        Sample a workload, rank >=5% hot crates, optionally --apply [--prune]
   ratchet        Rank hotspots, lock/tighten .carnage/ratchet.txt (--init, --update [--unlock], --check)";
@@ -190,6 +191,7 @@ pub enum ParsedCli {
 pub struct CliOptions {
     pub cmd: String,
     pub ws_dir: PathBuf,
+    pub ws_dirs: Vec<PathBuf>,
     pub package: Option<String>,
     pub json_out: bool,
     pub card_out: bool,
@@ -213,6 +215,7 @@ pub struct CliOptions {
     pub passthrough_args: Vec<String>,
     pub cargo_extra_args: Vec<String>,
     pub into_target: Option<PathBuf>,
+    pub seed_action: Option<String>,
     pub seed_profile: String,
     pub max_commits: usize,
     pub seed_test: bool,
@@ -245,6 +248,7 @@ pub fn parse_cli_args(
     let mut opts = CliOptions {
         cmd: cmd.clone(),
         ws_dir: default_ws_dir,
+        ws_dirs: Vec::new(),
         package: None,
         json_out: false,
         card_out: false,
@@ -268,6 +272,7 @@ pub fn parse_cli_args(
         passthrough_args: Vec::new(),
         cargo_extra_args: Vec::new(),
         into_target: None,
+        seed_action: None,
         seed_profile: String::from("debug"),
         max_commits: 50,
         seed_test: false,
@@ -324,7 +329,9 @@ pub fn parse_cli_args(
             }
             "--workspace" | "-w" => {
                 if let Some(p) = args.get(i + 1) {
-                    opts.ws_dir = PathBuf::from(p);
+                    let path = PathBuf::from(p);
+                    opts.ws_dir = path.clone();
+                    opts.ws_dirs.push(path);
                     i += 2;
                 } else {
                     return Err("missing path for --workspace".into());
@@ -440,6 +447,12 @@ pub fn parse_cli_args(
             other => {
                 if cmd == "run" || cmd == "clippy" {
                     opts.cargo_extra_args.push(other.to_string());
+                    i += 1;
+                } else if cmd == "seed"
+                    && opts.seed_action.is_none()
+                    && (other == "restore" || other == "save")
+                {
+                    opts.seed_action = Some(other.to_string());
                     i += 1;
                 } else {
                     return Err(format!("unknown arg: {other}"));
@@ -828,5 +841,68 @@ mod tests {
             }
             other => panic!("unexpected parse result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_cli_args_supports_seed_restore_and_save() {
+        let ws = PathBuf::from("/tmp/ws");
+        let restore = [
+            "carnage",
+            "seed",
+            "restore",
+            "-w",
+            ".",
+            "--profile",
+            "release",
+            "--into",
+            "out-target",
+        ]
+        .map(String::from);
+        let ParsedCli::Command(opts) = parse_cli_args(&restore, ws.clone(), false).unwrap() else {
+            panic!("expected seed restore command");
+        };
+        assert_eq!(opts.cmd, "seed");
+        assert_eq!(opts.seed_action.as_deref(), Some("restore"));
+        assert_eq!(opts.seed_profile, "release");
+        assert_eq!(opts.into_target, Some(PathBuf::from("out-target")));
+
+        let save = [
+            "carnage",
+            "seed",
+            "save",
+            "-w",
+            ".",
+            "--from",
+            "custom-target",
+            "--json",
+        ]
+        .map(String::from);
+        let ParsedCli::Command(opts) = parse_cli_args(&save, ws.clone(), false).unwrap() else {
+            panic!("expected seed save command");
+        };
+        assert_eq!(opts.cmd, "seed");
+        assert_eq!(opts.seed_action.as_deref(), Some("save"));
+        assert_eq!(opts.from_profile, Some(PathBuf::from("custom-target")));
+        assert!(opts.json_out);
+
+        let multi = [
+            "carnage",
+            "seed",
+            "restore",
+            "-w",
+            ".",
+            "-w",
+            "benchmarks/blood/1brc",
+            "--profile",
+            "debug",
+        ]
+        .map(String::from);
+        let ParsedCli::Command(opts) = parse_cli_args(&multi, ws, false).unwrap() else {
+            panic!("expected multi-workspace seed restore command");
+        };
+        assert_eq!(
+            opts.ws_dirs,
+            vec![PathBuf::from("."), PathBuf::from("benchmarks/blood/1brc")]
+        );
     }
 }

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use carnage::{check, daemon, daemon::DaemonRequest, workspace};
+use crate::{check, daemon, daemon::DaemonRequest, workspace};
 
 struct FileRestoreGuard {
     path: PathBuf,
@@ -113,11 +113,11 @@ fn find_eligible_compare_target(
                 edited.push_str("    let _ = 0;\n");
                 edited.push_str(&orig[pos + 2..]);
                 if let (Ok(fp1), Ok(fp2)) = (
-                    carnage::gate::fingerprint_source(&orig),
-                    carnage::gate::fingerprint_source(&edited),
+                    crate::gate::fingerprint_source(&orig),
+                    crate::gate::fingerprint_source(&edited),
                 ) && matches!(
-                    carnage::gate::evaluate_gate(&fp1, &fp2),
-                    carnage::gate::GateDecision::BodyOnly { .. }
+                    crate::gate::evaluate_gate(&fp1, &fp2),
+                    crate::gate::GateDecision::BodyOnly { .. }
                 ) {
                     return Some((fpath.clone(), orig, edited));
                 }
