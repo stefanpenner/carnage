@@ -51,6 +51,10 @@ struct DriverRequest {
     args: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    /// When true, clear inherited process environment before applying `env`
+    /// so client-unset variables never leak from the resident driver process.
+    #[serde(default)]
+    clear_env: bool,
     cwd: PathBuf,
     target_fns: Vec<String>,
     /// Files currently edited (must be read verbatim from disk, never stubbed).
@@ -84,6 +88,12 @@ struct DriverResponse {
     call_edges: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     sig_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    dep_info_reported: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dep_files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    env_deps: BTreeMap<String, Option<String>>,
 }
 
 struct StubbingFileLoader {
@@ -262,6 +272,13 @@ struct GraphOutput {
     sig_hashes: BTreeMap<String, String>,
 }
 
+#[derive(Default)]
+struct DepInfoOutput {
+    populated: bool,
+    dep_files: Vec<PathBuf>,
+    env_deps: BTreeMap<String, Option<String>>,
+}
+
 fn args_enable_cfg_test(args: &[String]) -> bool {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -297,9 +314,46 @@ struct BodyOnlyCallbacks {
     had_errors: Arc<AtomicBool>,
     typeck_us: Arc<AtomicUsize>,
     graph_out: Arc<Mutex<GraphOutput>>,
+    dep_out: Arc<Mutex<DepInfoOutput>>,
 }
 
 impl BodyOnlyCallbacks {
+    fn populate_dep_info<'tcx>(&self, tcx: TyCtxt<'tcx>) {
+        let mut guard = self.dep_out.lock().unwrap();
+        if guard.populated {
+            return;
+        }
+        let mut files = BTreeSet::new();
+        #[cfg(carnage_rustc_1_103)]
+        let file_depinfo = tcx.sess.file_depinfo.borrow();
+        #[cfg(not(carnage_rustc_1_103))]
+        let file_depinfo = tcx.sess.psess.file_depinfo.borrow();
+        for sym in file_depinfo.iter() {
+            files.insert(PathBuf::from(sym.as_str()));
+        }
+        for sf in tcx.sess.source_map().files().iter() {
+            if let rustc_span::FileName::Real(real_name) = &sf.name
+                && let Some(local_path) = real_name.local_path()
+            {
+                files.insert(local_path.to_path_buf());
+            }
+        }
+        let mut env_deps = BTreeMap::new();
+        #[cfg(carnage_rustc_1_103)]
+        let env_depinfo = tcx.sess.env_depinfo.borrow();
+        #[cfg(not(carnage_rustc_1_103))]
+        let env_depinfo = tcx.sess.psess.env_depinfo.borrow();
+        for (key, val) in env_depinfo.iter() {
+            env_deps.insert(
+                key.as_str().to_string(),
+                val.map(|v| v.as_str().to_string()),
+            );
+        }
+        guard.dep_files = files.into_iter().collect();
+        guard.env_deps = env_deps;
+        guard.populated = true;
+    }
+
     fn populate_graph<'tcx>(&self, tcx: TyCtxt<'tcx>) {
         if !self.query_graph {
             return;
@@ -746,6 +800,7 @@ impl Callbacks for BodyOnlyCallbacks {
         self.checked_defs.store(matched.len(), Ordering::Relaxed);
         self.targeted.store(true, Ordering::Relaxed);
 
+        self.populate_dep_info(tcx);
         self.populate_graph(tcx);
 
         if tcx.dcx().has_errors().is_some() {
@@ -760,6 +815,7 @@ impl Callbacks for BodyOnlyCallbacks {
         _compiler: &interface::Compiler,
         tcx: TyCtxt<'tcx>,
     ) -> Compilation {
+        self.populate_dep_info(tcx);
         self.populate_graph(tcx);
         if tcx.dcx().has_errors().is_some() {
             self.had_errors.store(true, Ordering::Relaxed);
@@ -779,6 +835,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
     let had_errors = Arc::new(AtomicBool::new(false));
     let typeck_us = Arc::new(AtomicUsize::new(0));
     let graph_out = Arc::new(Mutex::new(GraphOutput::default()));
+    let dep_out = Arc::new(Mutex::new(DepInfoOutput::default()));
 
     if let Err(e) = env::set_current_dir(&req.cwd) {
         return DriverResponse {
@@ -791,16 +848,30 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
             error: Some(format!("set_current_dir: {e}")),
             call_edges: Vec::new(),
             sig_hashes: BTreeMap::new(),
+            dep_info_reported: false,
+            dep_files: Vec::new(),
+            env_deps: BTreeMap::new(),
         };
     }
-    let mut saved_env: Vec<(String, Option<String>)> = Vec::with_capacity(req.env.len());
+    let mut saved_env: BTreeMap<String, Option<String>> = BTreeMap::new();
+    if req.clear_env {
+        let existing: Vec<(String, String)> = env::vars().collect();
+        for (k, v) in existing {
+            if !req.env.contains_key(&k) {
+                saved_env.insert(k.clone(), Some(v));
+                unsafe {
+                    env::remove_var(&k);
+                }
+            }
+        }
+    }
     for (k, v) in &req.env {
-        saved_env.push((k.clone(), env::var(k).ok()));
+        saved_env.entry(k.clone()).or_insert_with(|| env::var(k).ok());
         unsafe {
             env::set_var(k, v);
         }
     }
-    struct EnvRestore(Vec<(String, Option<String>)>);
+    struct EnvRestore(BTreeMap<String, Option<String>>);
     impl Drop for EnvRestore {
         fn drop(&mut self) {
             for (k, prev) in &self.0 {
@@ -835,6 +906,9 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
                     error: Some(err),
                     call_edges: Vec::new(),
                     sig_hashes: BTreeMap::new(),
+                    dep_info_reported: false,
+                    dep_files: Vec::new(),
+                    env_deps: BTreeMap::new(),
                 };
             }
         },
@@ -855,6 +929,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
     let had_errors_c = Arc::clone(&had_errors);
     let typeck_us_c = Arc::clone(&typeck_us);
     let graph_out_c = Arc::clone(&graph_out);
+    let dep_out_c = Arc::clone(&dep_out);
     let args = req.args;
     let strip_cfg_test = !args_enable_cfg_test(&args);
     let target_fns = req.target_fns;
@@ -884,6 +959,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
                 had_errors: had_errors_c,
                 typeck_us: typeck_us_c,
                 graph_out: graph_out_c,
+                dep_out: dep_out_c,
             };
             rustc_driver::catch_fatal_errors(|| {
                 #[cfg(carnage_rustc_1_103)]
@@ -907,6 +983,9 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
                 error: Some(format!("spawn thread: {e}")),
                 call_edges: Vec::new(),
                 sig_hashes: BTreeMap::new(),
+                dep_info_reported: false,
+                dep_files: Vec::new(),
+                env_deps: BTreeMap::new(),
             };
         }
     };
@@ -927,6 +1006,7 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
     }
 
     let graph = graph_out.lock().unwrap();
+    let dep = dep_out.lock().unwrap();
     DriverResponse {
         ok,
         elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
@@ -937,6 +1017,9 @@ fn run_one(req: DriverRequest, cache: &StubCache) -> DriverResponse {
         error,
         call_edges: graph.call_edges.clone(),
         sig_hashes: graph.sig_hashes.clone(),
+        dep_info_reported: dep.populated,
+        dep_files: dep.dep_files.clone(),
+        env_deps: dep.env_deps.clone(),
     }
 }
 
@@ -955,6 +1038,7 @@ fn main() {
             stub_siblings: false,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp = run_one(req, &stub_cache);
         if !resp.ok {
@@ -991,6 +1075,9 @@ fn main() {
                 error: Some(format!("invalid json request: {e}")),
                 call_edges: Vec::new(),
                 sig_hashes: BTreeMap::new(),
+                dep_info_reported: false,
+                dep_files: Vec::new(),
+                env_deps: BTreeMap::new(),
             },
         };
         let encoded = serde_json::to_string(&resp).unwrap();
@@ -1076,6 +1163,7 @@ mod tests {
             stub_siblings: false,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp_a = run_one(req_a, &cache);
         assert!(resp_a.ok, "expected a::compute check to pass: {resp_a:?}");
@@ -1092,6 +1180,7 @@ mod tests {
             stub_siblings: false,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp_b = run_one(req_b, &cache);
         assert!(!resp_b.ok, "expected b::compute type error to fail: {resp_b:?}");
@@ -1135,6 +1224,7 @@ mod tests {
             stub_siblings: false,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp = run_one(req, &cache);
         assert!(
@@ -1158,6 +1248,7 @@ mod tests {
             stub_siblings: true,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp_stubbed = run_one(req_stubbed, &cache);
         assert!(
@@ -1222,6 +1313,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             stub_siblings: true,
             query_graph: true,
             svh_hex: None,
+            clear_env: false,
         };
         let resp1 = run_one(req1, &cache);
         assert!(resp1.ok, "query_graph compile failed: {resp1:?}");
@@ -1273,6 +1365,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             stub_siblings: true,
             query_graph: true,
             svh_hex: None,
+            clear_env: false,
         };
         let resp2 = run_one(req2, &cache);
         assert!(resp2.ok);
@@ -1297,6 +1390,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             stub_siblings: true,
             query_graph: true,
             svh_hex: None,
+            clear_env: false,
         };
         let resp3 = run_one(req3, &cache);
         assert!(resp3.ok);
@@ -1328,10 +1422,104 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             error: None,
             call_edges: Vec::new(),
             sig_hashes: BTreeMap::new(),
+            dep_info_reported: false,
+            dep_files: Vec::new(),
+            env_deps: BTreeMap::new(),
         };
         let encoded = serde_json::to_string(&resp).unwrap();
         assert!(!encoded.contains("call_edges"), "{encoded}");
         assert!(!encoded.contains("sig_hashes"), "{encoded}");
+        assert!(!encoded.contains("dep_files"), "{encoded}");
+        assert!(!encoded.contains("env_deps"), "{encoded}");
+    }
+
+    #[test]
+    fn targeted_check_reports_file_and_env_dep_info_with_clear_env() {
+        let _guard = DRIVER_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "brs_driver_dep_info_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let data_path = dir.join("data.bin");
+        let lib_rs = dir.join("lib.rs");
+        fs::write(&data_path, b"AB").unwrap();
+        fs::write(
+            &lib_rs,
+            r#"pub fn check() -> usize {
+    let raw = include_bytes!("data.bin");
+    let tag = env!("DRIVER_TAG_VAR");
+    let opt = option_env!("DRIVER_OPT_VAR");
+    raw.len() + tag.len() + usize::from(opt.is_some())
+}
+"#,
+        )
+        .unwrap();
+
+        let mut env_map: BTreeMap<String, String> = env::vars().collect();
+        env_map.insert("DRIVER_TAG_VAR".into(), "OK".into());
+        env_map.remove("DRIVER_OPT_VAR");
+
+        // Set DRIVER_OPT_VAR in parent process to verify clear_env strips it during run_one.
+        unsafe {
+            env::set_var("DRIVER_OPT_VAR", "LEAKED");
+        }
+        let cache = StubCache::default();
+        let req = DriverRequest {
+            args: vec![
+                "rustc".into(),
+                "--crate-name".into(),
+                "dep_probe".into(),
+                "--crate-type".into(),
+                "lib".into(),
+                "--edition".into(),
+                "2021".into(),
+                "--emit=metadata".into(),
+                "-o".into(),
+                dir.join("libdep_probe.rmeta").to_string_lossy().into_owned(),
+                lib_rs.to_string_lossy().into_owned(),
+            ],
+            env: env_map,
+            clear_env: true,
+            cwd: dir.clone(),
+            target_fns: vec!["check".into()],
+            edited_files: vec![lib_rs.clone()],
+            stub_siblings: true,
+            query_graph: false,
+            svh_hex: None,
+        };
+        let resp = run_one(req, &cache);
+        let restored = env::var("DRIVER_OPT_VAR").ok();
+        unsafe {
+            env::remove_var("DRIVER_OPT_VAR");
+        }
+        assert_eq!(
+            restored.as_deref(),
+            Some("LEAKED"),
+            "EnvRestore must restore cleared parent env var"
+        );
+        assert!(resp.ok && resp.targeted, "resp={resp:?}");
+        assert!(resp.dep_info_reported, "dep_info_reported must be true");
+        assert!(
+            resp.dep_files
+                .iter()
+                .any(|p| p.file_name().and_then(|s| s.to_str()) == Some("data.bin")),
+            "dep_files must contain data.bin: {:?}",
+            resp.dep_files
+        );
+        assert_eq!(
+            resp.env_deps.get("DRIVER_TAG_VAR"),
+            Some(&Some("OK".to_string()))
+        );
+        assert_eq!(
+            resp.env_deps.get("DRIVER_OPT_VAR"),
+            Some(&None),
+            "clear_env must hide DRIVER_OPT_VAR from option_env!"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1377,6 +1565,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             stub_siblings: false,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let r1 = run_one(req_a_meta, &cache);
         assert!(r1.ok, "Action A (.rmeta) failed: {r1:?}");
@@ -1407,6 +1596,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             stub_siblings: false,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let r2 = run_one(req_b, &cache);
         assert!(r2.ok, "Downstream B compile failed: {r2:?}");
@@ -1432,6 +1622,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             stub_siblings: false,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let r3 = run_one(req_a_rlib, &cache);
         assert!(r3.ok, "Action B (.rlib) failed: {r3:?}");
@@ -1468,6 +1659,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             stub_siblings: false,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let r4 = run_one(req_c, &cache);
         assert!(r4.ok, "Link C failed (E0460 regression!): {r4:?}");
@@ -1513,6 +1705,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
                 stub_siblings: false,
                 query_graph: false,
                 svh_hex: Some(bad.to_string()),
+                clear_env: false,
             };
             let resp = run_one(req, &cache);
             assert!(
@@ -1534,6 +1727,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             stub_siblings: false,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp_env = run_one(req_env, &cache);
         assert!(
@@ -1567,6 +1761,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
             stub_siblings: false,
             query_graph: false,
             svh_hex: Some("deadbeefcafebabe".to_string()),
+            clear_env: false,
         };
         let resp = run_one(req, &cache);
         assert!(resp.ok, "valid svh_hex request should succeed: {resp:?}");
@@ -1633,6 +1828,7 @@ pub fn check_me() {
             stub_siblings: true,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp_fail = run_one(req_fail, &cache);
         assert!(
@@ -1661,6 +1857,7 @@ pub fn check_me() {
             stub_siblings: true,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp_ok = run_one(req_ok, &cache);
         assert!(
@@ -1749,6 +1946,7 @@ pub fn check_me() {
             stub_siblings: true,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp_fail = run_one(req_fail, &cache);
         assert!(
@@ -1775,6 +1973,7 @@ pub fn check_me() -> i64 {
             stub_siblings: true,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp_ok = run_one(req_ok, &cache);
         assert!(
@@ -1842,6 +2041,7 @@ pub fn compute(x: i64) -> i64 {
             stub_siblings: true,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp = run_one(req, &cache);
         assert!(
@@ -1905,6 +2105,7 @@ pub fn check_test_caller() -> i64 {
             stub_siblings: true,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp_cfg = run_one(req_cfg, &cache);
         assert!(
@@ -1924,6 +2125,7 @@ pub fn check_test_caller() -> i64 {
             stub_siblings: true,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp_test = run_one(req_test, &cache);
         assert!(
@@ -2019,6 +2221,7 @@ pub fn check_all(base: i64) -> impl Iterator<Item = i64> {
             stub_siblings: true,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp_ok = run_one(req_ok, &cache);
         assert!(
@@ -2048,6 +2251,7 @@ pub fn check_all<'a>(c: InvCell<'static, i64>) -> InvCell<'a, i64> {
             stub_siblings: true,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp_inv_fail = run_one(req_inv_fail, &cache);
         assert!(
@@ -2098,6 +2302,7 @@ pub fn compute() -> usize {
             stub_siblings: true,
             query_graph: false,
             svh_hex: None,
+            clear_env: false,
         };
         let resp = run_one(req, &cache);
         assert!(
@@ -2177,6 +2382,7 @@ pub fn check_ed24(a: Option<i64>, b: Option<i64>) -> i64 {
         let req = DriverRequest {
             args,
             env: BTreeMap::new(),
+            clear_env: false,
             cwd: dir.clone(),
             target_fns: vec!["edited::check_ed24".to_string()],
             edited_files: vec![edited_rs.clone()],

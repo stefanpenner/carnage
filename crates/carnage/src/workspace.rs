@@ -7,10 +7,16 @@ use std::process::Command;
 use std::time::UNIX_EPOCH;
 use syn::visit::Visit;
 
-use crate::build_inputs::{
-    BuildInputSnapshot, filter_build_env, tracked_file_paths, tracked_target_dirs,
-};
+use crate::build_inputs::BuildInputSnapshot;
 use crate::gate::{FileFingerprint, fingerprint_source};
+
+mod dep_info;
+pub use dep_info::{
+    collect_build_inputs, merge_dep_info_into_build_inputs,
+    merge_emitted_dep_infos_into_build_inputs, merge_target_dep_info_into_build_inputs,
+    read_file_blake3, snapshot_cargo_configs,
+};
+use dep_info::read_sorted_dir_entries;
 
 mod out_dir;
 pub use out_dir::{
@@ -34,6 +40,61 @@ pub fn read_file_stamp(p: &Path) -> Option<FileStamp> {
         mtime_nanos: dur.subsec_nanos(),
         len: m.len(),
     })
+}
+
+fn cap_matches_pkg(key: &str, cap: &CapturedRustc, pkg_name: &str, lib_name: &str) -> bool {
+    match cap.env.get("CARGO_PKG_NAME").map(String::as_str) {
+        Some(cap_pkg) => cap_pkg == pkg_name,
+        None => key == lib_name || key == pkg_name,
+    }
+}
+
+pub(crate) fn find_captured_rustc_for_pkg<'a>(
+    rustc_invocations: &'a BTreeMap<String, CapturedRustc>,
+    pkg_name: &str,
+    lib_name: &str,
+) -> Option<&'a CapturedRustc> {
+    if let Some(cap) = rustc_invocations.get(lib_name)
+        && cap_matches_pkg(lib_name, cap, pkg_name, lib_name)
+    {
+        return Some(cap);
+    }
+    if let Some(cap) = rustc_invocations.get(pkg_name)
+        && cap_matches_pkg(pkg_name, cap, pkg_name, lib_name)
+    {
+        return Some(cap);
+    }
+    rustc_invocations
+        .iter()
+        .find(|(k, cap)| {
+            cap_matches_pkg(k, cap, pkg_name, lib_name)
+                && !cap.env.contains_key("CARGO_BIN_NAME")
+        })
+        .or_else(|| {
+            rustc_invocations
+                .iter()
+                .find(|(k, cap)| cap_matches_pkg(k, cap, pkg_name, lib_name))
+        })
+        .map(|(_, cap)| cap)
+}
+
+pub(crate) fn find_all_captured_rustc_for_pkg<'a>(
+    rustc_invocations: &'a BTreeMap<String, CapturedRustc>,
+    pkg_name: &str,
+    lib_name: &str,
+) -> Vec<&'a CapturedRustc> {
+    let mut out = Vec::new();
+    if let Some(cap) = rustc_invocations.get(lib_name)
+        && cap_matches_pkg(lib_name, cap, pkg_name, lib_name)
+    {
+        out.push(cap);
+    }
+    for (k, cap) in rustc_invocations {
+        if k != lib_name && cap_matches_pkg(k, cap, pkg_name, lib_name) {
+            out.push(cap);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,43 +211,6 @@ fn parse_toml_string_value(raw: &str) -> Option<String> {
     None
 }
 
-/// Snapshot BLAKE3 content hashes of all existing Cargo config files (`.cargo/config.toml` and
-/// `.cargo/config`) in the workspace, crate manifests, ancestor directories, and `CARGO_HOME`.
-pub fn snapshot_cargo_configs(
-    root: &Path,
-    crates: &BTreeMap<String, CrateInfo>,
-) -> BTreeMap<PathBuf, [u8; 32]> {
-    let mut candidates = Vec::new();
-    let mut cur = Some(root);
-    while let Some(dir) = cur {
-        candidates.push(dir.join(".cargo/config.toml"));
-        candidates.push(dir.join(".cargo/config"));
-        cur = dir.parent();
-    }
-    for cinfo in crates.values() {
-        if cinfo.manifest_dir != root {
-            candidates.push(cinfo.manifest_dir.join(".cargo/config.toml"));
-            candidates.push(cinfo.manifest_dir.join(".cargo/config"));
-        }
-    }
-    if let Some(home) = std::env::var_os("CARGO_HOME")
-        && !home.is_empty()
-    {
-        let h = PathBuf::from(home);
-        candidates.push(h.join("config.toml"));
-        candidates.push(h.join("config"));
-    }
-    candidates.sort();
-    candidates.dedup();
-    let mut out = BTreeMap::new();
-    for path in candidates {
-        if let Ok(bytes) = fs::read(&path) {
-            out.insert(path, *blake3::hash(&bytes).as_bytes());
-        }
-    }
-    out
-}
-
 fn rel_mod_prefix(rel: &Path) -> String {
     let mut parts = Vec::new();
     let comps: Vec<_> = rel.components().collect();
@@ -205,7 +229,7 @@ fn rel_mod_prefix(rel: &Path) -> String {
 }
 
 impl CrateInfo {
-    fn explicit_manifest_targets(&self, section: &str) -> Vec<(String, PathBuf)> {
+    pub(crate) fn explicit_manifest_targets(&self, section: &str) -> Vec<(String, PathBuf)> {
         let Ok(raw) = fs::read_to_string(self.manifest_dir.join("Cargo.toml")) else {
             return Vec::new();
         };
@@ -699,10 +723,10 @@ impl WorkspaceState {
             let mut has_unresolved_refs = true;
             let mut crate_watched_dirs = Vec::new();
             if include_fingerprints {
-                let out_dir_ctx = rustc_invocations
-                    .get(&lib_name)
-                    .or_else(|| rustc_invocations.get(&pkg.name))
-                    .and_then(|cap| OutDirContext::from_capture(cap, &pkg.name, &manifest_dir));
+                let out_dir_ctx =
+                    find_all_captured_rustc_for_pkg(&rustc_invocations, &pkg.name, &lib_name)
+                        .into_iter()
+                        .find_map(|cap| OutDirContext::from_capture(cap, &pkg.name, &manifest_dir));
                 let mut disc = SourceDiscovery::default();
                 let mut visited = BTreeSet::new();
                 for f in rs_files.iter().chain(integration_test_files.iter()) {
@@ -810,10 +834,12 @@ impl WorkspaceState {
                     }
                 }
             }
-            if let Some(ctx) = rustc_invocations
-                .get(&cinfo.lib_name)
-                .or_else(|| rustc_invocations.get(&cinfo.name))
-                .and_then(|cap| OutDirContext::from_capture(cap, &cinfo.name, &cinfo.manifest_dir))
+            if let Some(ctx) =
+                find_all_captured_rustc_for_pkg(&rustc_invocations, &cinfo.name, &cinfo.lib_name)
+                    .into_iter()
+                    .find_map(|cap| {
+                        OutDirContext::from_capture(cap, &cinfo.name, &cinfo.manifest_dir)
+                    })
             {
                 for f in ctx.rerun_files {
                     build_inputs.files.insert(f.clone(), read_file_stamp(&f));
@@ -831,6 +857,14 @@ impl WorkspaceState {
                 .watched_dirs
                 .insert(dir.clone(), read_sorted_dir_entries(&dir));
         }
+
+        merge_dep_info_into_build_inputs(
+            &crates,
+            &file_to_crate,
+            &rustc_invocations,
+            &mut build_inputs,
+            None,
+        );
 
         Ok(Self {
             root: meta.workspace_root,
@@ -850,11 +884,15 @@ impl WorkspaceState {
             self.crates.values().map(|c| c.manifest_dir.clone()).collect();
         let mut snap = collect_build_inputs(&self.root, &manifest_dirs);
         // Re-snapshot all previously recorded extra files (custom-build scripts/helpers,
-        // `rerun-if-changed` files), watched directories, and `rerun-if-env-changed` variables.
+        // `rerun-if-changed` files, dep-info files), watched directories, and watched env vars.
         for path in self.build_inputs.files.keys() {
             snap.files
                 .entry(path.clone())
                 .or_insert_with(|| read_file_stamp(path));
+        }
+        for path in self.build_inputs.dep_file_hashes.keys() {
+            snap.dep_file_hashes
+                .insert(path.clone(), read_file_blake3(path));
         }
         for dir in self.build_inputs.watched_dirs.keys() {
             snap.watched_dirs
@@ -899,20 +937,11 @@ impl WorkspaceState {
     }
 
     pub fn captured_rustc_for(&self, cinfo: &CrateInfo) -> Option<&CapturedRustc> {
-        self.rustc_invocations.get(&cinfo.lib_name).or_else(|| {
-            self.rustc_invocations.values().find(|cap| cap.env.get("CARGO_PKG_NAME").map(String::as_str) == Some(cinfo.name.as_str()))
-        })
+        find_captured_rustc_for_pkg(&self.rustc_invocations, &cinfo.name, &cinfo.lib_name)
     }
 
     pub fn captured_rustc_all_for(&self, cinfo: &CrateInfo) -> Vec<&CapturedRustc> {
-        let mut out = Vec::new();
-        if let Some(cap) = self.rustc_invocations.get(&cinfo.lib_name) { out.push(cap); }
-        for (k, cap) in &self.rustc_invocations {
-            if k != &cinfo.lib_name && cap.env.get("CARGO_PKG_NAME").map(String::as_str) == Some(cinfo.name.as_str()) {
-                out.push(cap);
-            }
-        }
-        out
+        find_all_captured_rustc_for_pkg(&self.rustc_invocations, &cinfo.name, &cinfo.lib_name)
     }
 
     pub fn captured_rustc_for_edited_files(&self, cinfo: &CrateInfo, edited_files: &[PathBuf]) -> Vec<&CapturedRustc> {
@@ -1452,40 +1481,6 @@ fn collect_rs_entries(
         }
     }
     Ok(())
-}
-
-fn read_sorted_dir_entries(dir: &Path) -> Vec<String> {
-    let mut names = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                names.push(name.to_string());
-            }
-        }
-        names.sort();
-    }
-    names
-}
-
-pub fn collect_build_inputs(root: &Path, manifest_dirs: &[PathBuf]) -> BuildInputSnapshot {
-    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
-    let mut files = BTreeMap::new();
-    for path in tracked_file_paths(root, manifest_dirs, cargo_home.as_deref()) {
-        files.insert(path.clone(), read_file_stamp(&path));
-    }
-
-    let mut target_dirs = BTreeMap::new();
-    for dir in tracked_target_dirs(manifest_dirs) {
-        target_dirs.insert(dir.clone(), read_sorted_dir_entries(&dir));
-    }
-
-    BuildInputSnapshot {
-        files,
-        target_dirs,
-        watched_dirs: BTreeMap::new(),
-        watched_env: BTreeMap::new(),
-        env: filter_build_env(std::env::vars()),
-    }
 }
 
 #[cfg(test)]

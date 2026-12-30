@@ -6,10 +6,11 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
-use crate::build_inputs::diff_build_inputs;
+use crate::build_inputs::{EmittedDepInfo, diff_build_inputs, parse_dep_info};
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
 use crate::workspace::{
-    CapturedRustc, CrateInfo, WorkspaceState, ensure_cache_dir, read_file_stamp,
+    CapturedRustc, CrateInfo, WorkspaceState, ensure_cache_dir,
+    merge_emitted_dep_infos_into_build_inputs, read_file_stamp,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -528,6 +529,7 @@ pub fn run_check_scoped_with_color(
 
     let mut skipped_rdeps = Vec::new();
     let mut combined_stderr = String::new();
+    let mut emitted_dep_infos = Vec::new();
     for cname in &edited_crates {
         let Some(cinfo) = state.crates.get(cname) else {
             return cold_full_check(&root, package, "unknown crate in state", total_t0, color);
@@ -541,15 +543,16 @@ pub fn run_check_scoped_with_color(
             .get(cname)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let (ok, stderr) = run_direct_rustc_check_with_color_for_files(
+        let direct = run_direct_rustc_check_with_dep_info(
             &state,
             cinfo,
             edited_files,
             &scratch_dir,
             color,
+            None,
         )?;
-        combined_stderr.push_str(&stderr);
-        if !ok {
+        combined_stderr.push_str(&direct.stderr);
+        if !direct.ok {
             return Ok(CheckReport {
                 mode: if has_test_edits && !has_body_edits {
                     "test-only-error".into()
@@ -567,9 +570,17 @@ pub fn run_check_scoped_with_color(
                 stderr: combined_stderr,
             });
         }
+        emitted_dep_infos.extend(direct.dep_infos);
     }
     let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
 
+    merge_emitted_dep_infos_into_build_inputs(
+        &state.crates,
+        &state.file_to_crate,
+        &emitted_dep_infos,
+        &mut state.build_inputs,
+        None,
+    );
     for (p, fp, st) in updated_fps {
         state.fingerprints.insert(p.clone(), fp);
         state.stamps.insert(p, st);
@@ -594,6 +605,12 @@ pub fn run_check_scoped_with_color(
     })
 }
 
+pub struct DirectCheckOutput {
+    pub ok: bool,
+    pub stderr: String,
+    pub dep_infos: Vec<EmittedDepInfo>,
+}
+
 pub fn run_direct_rustc_check(
     state: &WorkspaceState,
     cinfo: &CrateInfo,
@@ -608,7 +625,19 @@ pub fn run_direct_rustc_check_with_color(
     scratch_dir: &Path,
     color: bool,
 ) -> Result<(bool, String), String> {
-    run_direct_rustc_check_with_color_for_files(state, cinfo, &[], scratch_dir, color)
+    let out =
+        run_direct_rustc_check_with_dep_info(state, cinfo, &[], scratch_dir, color, None)?;
+    Ok((out.ok, out.stderr))
+}
+
+fn read_emitted_dep_info(dep_path: &Path, cwd: &Path) -> EmittedDepInfo {
+    let parsed = fs::read_to_string(dep_path)
+        .map_err(|e| format!("missing or unreadable direct dep-info {}: {e}", dep_path.display()))
+        .and_then(|txt| parse_dep_info(&txt));
+    EmittedDepInfo {
+        cwd: cwd.to_path_buf(),
+        parsed,
+    }
 }
 
 fn run_single_captured_rustc(
@@ -617,12 +646,13 @@ fn run_single_captured_rustc(
     idx: usize,
     scratch_dir: &Path,
     color: bool,
-) -> Result<(bool, String), String> {
+    client_env: Option<&BTreeMap<String, String>>,
+) -> Result<DirectCheckOutput, String> {
     let mut cmd = Command::new(&cap.rustc);
     let mut i = 0;
     while i < cap.args.len() {
         let a = &cap.args[i];
-        if a == "--out-dir" || a == "-o" || a == "--color" {
+        if a == "--out-dir" || a == "-o" || a == "--color" || a == "--emit" {
             i += 2;
             continue;
         }
@@ -648,32 +678,49 @@ fn run_single_captured_rustc(
     }
     let incr_dir = scratch_dir.join("incr").join(format!("{lib_name}_{idx}"));
     let _ = fs::create_dir_all(&incr_dir);
-    cmd.arg("--emit=metadata")
-        .arg(if color {
-            "--color=always"
-        } else {
-            "--color=never"
-        })
-        .arg("-C")
-        .arg(format!("incremental={}", incr_dir.display()))
-        .arg("-o")
-        .arg(scratch_dir.join(format!("lib{lib_name}_{idx}.rmeta")))
-        .current_dir(&cap.cwd)
-        .env_remove("CARNAGE_CAPTURE_DIR")
+    let rmeta_path = scratch_dir.join(format!("lib{lib_name}_{idx}.rmeta"));
+    let dep_path = scratch_dir.join(format!("lib{lib_name}_{idx}.d"));
+    let _ = fs::remove_file(&dep_path);
+    cmd.arg(format!(
+        "--emit=metadata={},dep-info={}",
+        rmeta_path.display(),
+        dep_path.display()
+    ))
+    .arg(if color {
+        "--color=always"
+    } else {
+        "--color=never"
+    })
+    .arg("-C")
+    .arg(format!("incremental={}", incr_dir.display()))
+    .current_dir(&cap.cwd);
+    if let Some(env_map) = client_env {
+        apply_build_env(&mut cmd, env_map);
+    }
+    cmd.env_remove("CARNAGE_CAPTURE_DIR")
         .env_remove("CARGO_MAKEFLAGS");
     for (k, v) in &cap.env {
         if k != "CARGO_MAKEFLAGS" {
             cmd.env(k, v);
         }
     }
-    apply_cached_macos_sdkroot(&mut cmd);
+    if client_env.is_none_or(|m| !m.contains_key("SDKROOT")) {
+        apply_cached_macos_sdkroot(&mut cmd);
+    }
     let out = cmd
         .output()
         .map_err(|e| format!("spawn captured rustc: {e}"))?;
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    ))
+    let ok = out.status.success();
+    let dep_infos = if ok {
+        vec![read_emitted_dep_info(&dep_path, &cap.cwd)]
+    } else {
+        Vec::new()
+    };
+    Ok(DirectCheckOutput {
+        ok,
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        dep_infos,
+    })
 }
 
 pub fn run_direct_rustc_check_with_color_for_files(
@@ -683,19 +730,52 @@ pub fn run_direct_rustc_check_with_color_for_files(
     scratch_dir: &Path,
     color: bool,
 ) -> Result<(bool, String), String> {
+    let out = run_direct_rustc_check_with_dep_info(
+        state,
+        cinfo,
+        edited_files,
+        scratch_dir,
+        color,
+        None,
+    )?;
+    Ok((out.ok, out.stderr))
+}
+
+pub fn run_direct_rustc_check_with_dep_info(
+    state: &WorkspaceState,
+    cinfo: &CrateInfo,
+    edited_files: &[PathBuf],
+    scratch_dir: &Path,
+    color: bool,
+    client_env: Option<&BTreeMap<String, String>>,
+) -> Result<DirectCheckOutput, String> {
     let caps = state.captured_rustc_for_edited_files(cinfo, edited_files);
     if caps.len() == 1 {
-        return run_single_captured_rustc(caps[0], &cinfo.lib_name, 0, scratch_dir, color);
+        return run_single_captured_rustc(
+            caps[0],
+            &cinfo.lib_name,
+            0,
+            scratch_dir,
+            color,
+            client_env,
+        );
     }
     if !caps.is_empty() {
-        let results: Vec<Result<(bool, String), String>> = std::thread::scope(|s| {
+        let results: Vec<Result<DirectCheckOutput, String>> = std::thread::scope(|s| {
             let handles: Vec<_> = caps
                 .into_iter()
                 .enumerate()
                 .map(|(idx, cap)| {
                     let lib_name = cinfo.lib_name.as_str();
                     s.spawn(move || {
-                        run_single_captured_rustc(cap, lib_name, idx, scratch_dir, color)
+                        run_single_captured_rustc(
+                            cap,
+                            lib_name,
+                            idx,
+                            scratch_dir,
+                            color,
+                            client_env,
+                        )
                     })
                 })
                 .collect();
@@ -708,19 +788,29 @@ pub fn run_direct_rustc_check_with_color_for_files(
                 .collect()
         });
         let mut combined_stderr = String::new();
+        let mut dep_infos = Vec::new();
         let mut all_ok = true;
         for res in results {
-            let (ok, stderr) = res?;
-            combined_stderr.push_str(&stderr);
-            if !ok {
+            let item = res?;
+            combined_stderr.push_str(&item.stderr);
+            if item.ok {
+                dep_infos.extend(item.dep_infos);
+            } else {
                 all_ok = false;
             }
         }
-        return Ok((all_ok, combined_stderr));
+        return Ok(DirectCheckOutput {
+            ok: all_ok,
+            stderr: combined_stderr,
+            dep_infos,
+        });
     }
 
     // Fallback simple invocation when no captured args exist
     let deps_dir = state.target_dir.join("debug").join("deps");
+    let rmeta_path = scratch_dir.join(format!("lib{}.rmeta", cinfo.lib_name));
+    let dep_path = scratch_dir.join(format!("lib{}.d", cinfo.lib_name));
+    let _ = fs::remove_file(&dep_path);
     let mut cmd = Command::new("rustc");
     cmd.arg("--crate-name")
         .arg(&cinfo.lib_name)
@@ -729,14 +819,16 @@ pub fn run_direct_rustc_check_with_color_for_files(
         .arg(&cinfo.src_root)
         .arg("--crate-type")
         .arg(if cinfo.is_bin_only { "bin" } else { "lib" })
-        .arg("--emit=metadata")
+        .arg(format!(
+            "--emit=metadata={},dep-info={}",
+            rmeta_path.display(),
+            dep_path.display()
+        ))
         .arg(if color {
             "--color=always"
         } else {
             "--color=never"
-        })
-        .arg("-o")
-        .arg(scratch_dir.join(format!("lib{}.rmeta", cinfo.lib_name)));
+        });
 
     if deps_dir.exists() {
         cmd.arg("-L").arg(format!("dependency={}", deps_dir.display()));
@@ -756,15 +848,27 @@ pub fn run_direct_rustc_check_with_color_for_files(
         }
     }
 
-    apply_cached_macos_sdkroot(&mut cmd);
+    if let Some(env_map) = client_env {
+        apply_build_env(&mut cmd, env_map);
+    }
+    if client_env.is_none_or(|m| !m.contains_key("SDKROOT")) {
+        apply_cached_macos_sdkroot(&mut cmd);
+    }
     let out = cmd
         .current_dir(&state.root)
         .output()
         .map_err(|e| format!("spawn rustc: {e}"))?;
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    ))
+    let ok = out.status.success();
+    let dep_infos = if ok {
+        vec![read_emitted_dep_info(&dep_path, &state.root)]
+    } else {
+        Vec::new()
+    };
+    Ok(DirectCheckOutput {
+        ok,
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        dep_infos,
+    })
 }
 
 fn find_dep_artifact(deps_dir: &Path, lib_name: &str) -> Option<PathBuf> {
