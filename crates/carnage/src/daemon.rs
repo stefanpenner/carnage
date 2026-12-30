@@ -22,7 +22,7 @@ use crate::check::{
 use crate::cranelift_cache::CraneliftCache;
 use crate::driver_client::DriverClient;
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
-use crate::hot_runner::{HotRunner, find_item_fn_in_file};
+use crate::hot_runner::HotRunner;
 use crate::workspace::{
     WorkspaceState, merge_dep_info_into_build_inputs, merge_emitted_dep_infos_into_build_inputs,
     merge_target_dep_info_into_build_inputs,
@@ -2421,7 +2421,7 @@ impl ResidentWorker {
             && self.hot_runner.as_ref().is_some_and(|hr| {
                 changed_fn_details
                     .iter()
-                    .all(|(q, _, _)| hr.patchable_fns.contains(q))
+                    .all(|(q, _, _)| hr.patchable_fns.contains(q) && hr.can_accept_patch(q))
                     && scoped_test_ids.iter().all(|id| {
                         id.target == TestTarget::Lib
                             && hr.registered_tests.contains(&id.edge_key())
@@ -2434,25 +2434,32 @@ impl ResidentWorker {
             let mut compiled_patches = Vec::new();
             let mut clif_ok = true;
             for (qual, path, body_hash) in &changed_fn_details {
-                // Tier 1 (0.41 ms): in-process Cranelift scalar JIT.
-                let tier1 = find_item_fn_in_file(path, qual)
+                let cname = self
+                    .state
+                    .file_to_crate
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_default();
+                // Tier 1 (0.41 ms): in-process Cranelift scalar JIT — resolves via the real
+                // crate module tree and verifies exact `extern "C-unwind"` slot signature.
+                let tier1 = self
+                    .hot_runner
+                    .as_ref()
+                    .ok_or_else(|| "hot_runner unavailable".to_string())
+                    .and_then(|hr| hr.resolve_scalar_patch_fn(&self.state, &cname, qual))
                     .and_then(|item_fn| self.clif.compile_or_get(qual, body_hash, &item_fn))
                     .map(|o| o.entry.ptr);
                 let ptr_res = match tier1 {
                     Ok(ptr) => Ok(ptr),
-                    Err(_) => {
+                    Err(_) if changed_fn_details.len() == 1 => {
                         // Tier 2 (Path B): real rustc / rustc_codegen_cranelift single-crate dylib.
-                        let cname = self
-                            .state
-                            .file_to_crate
-                            .get(path)
-                            .cloned()
-                            .unwrap_or_default();
+                        // Restricted to single-function batches so callees never link stale slots.
                         self.hot_runner
                             .as_mut()
                             .ok_or_else(|| "hot_runner unavailable".to_string())
                             .and_then(|hr| hr.compile_rustc_patch(&self.state, &cname, qual))
                     }
+                    Err(e) => Err(e),
                 };
                 match ptr_res {
                     Ok(ptr) => compiled_patches.push((qual.clone(), ptr)),

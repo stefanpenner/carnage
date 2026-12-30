@@ -1,22 +1,34 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use quote::ToTokens;
-use syn::{FnArg, Item, ItemFn, Pat, ReturnType, Type, Visibility};
+use syn::{FnArg, ItemFn, Pat, ReturnType, Type};
 
-use crate::gate::check_fn_isolation_eligibility;
-use crate::workspace::WorkspaceState;
+mod bridge;
+use bridge::{
+    SlotAbi, apply_byte_edits, build_patch_bridge_edits, instrument_crate_tree,
+    resolve_patch_fn_chain,
+};
+
+use crate::test_purity::CratePurityGraph;
+use crate::workspace::{CapturedRustc, WorkspaceState};
 
 type PatchSlotFn = unsafe extern "C" fn(*const u8, usize, usize) -> i32;
 type RunTestFn = unsafe extern "C" fn(*const u8, usize) -> i32;
+type HasSymbolFn = unsafe extern "C" fn(*const u8, usize) -> i32;
 
 /// Serializes `HotRunner::run_test` calls that temporarily wrap the dynamic `libstd` panic hook
 /// inside `__carnage_harness` so concurrent calls never race on `std::panic::take_hook`/`set_hook`
 /// and the original hook is always restored before `dlclose`.
 static HOT_RUNNER_PANIC_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Process-global monotonic counter so rebuilt `HotRunner` instances never overwrite or reuse
+/// a previously `dlopen`ed patch dylib filename.
+static GLOBAL_PATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Detected `rustc_codegen_cranelift` availability and matching toolchain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -526,11 +538,65 @@ fn rustc_target_libdir(use_nightly: bool) -> Option<PathBuf> {
     has_shared_std.then_some(dir)
 }
 
+fn push_remap_arg(args: &mut Vec<String>, buf: &mut String, from: &str, to: &str) {
+    buf.clear();
+    let _ = write!(buf, "--remap-path-prefix={from}={to}");
+    args.push(buf.clone());
+}
+
+fn shadow_remap_args(state: &WorkspaceState, shadow_root: &Path) -> Vec<String> {
+    let mut args = Vec::with_capacity(state.crates.len() * 3);
+    let mut buf = String::with_capacity(128);
+    let mut from_buf = String::with_capacity(128);
+    let mut to_buf = String::with_capacity(128);
+    let canon_root = fs::canonicalize(&state.root).unwrap_or_else(|_| state.root.clone());
+    let canon_shadow = fs::canonicalize(shadow_root).unwrap_or_else(|_| shadow_root.to_path_buf());
+    for (crate_name, cinfo) in &state.crates {
+        if cinfo.is_bin_only {
+            continue;
+        }
+        let canon_manifest =
+            fs::canonicalize(&cinfo.manifest_dir).unwrap_or_else(|_| cinfo.manifest_dir.clone());
+        let rel_real = canon_manifest
+            .strip_prefix(&canon_root)
+            .or_else(|_| cinfo.manifest_dir.strip_prefix(&state.root))
+            .ok();
+        if let Some(rel) = rel_real {
+            from_buf.clear();
+            to_buf.clear();
+            if rel.as_os_str().is_empty() {
+                let _ = write!(from_buf, "crates/{crate_name}/");
+            } else {
+                let _ = write!(from_buf, "crates/{crate_name}");
+                let _ = write!(to_buf, "{}", rel.display());
+            }
+            push_remap_arg(&mut args, &mut buf, &from_buf, &to_buf);
+        }
+        let abs_shadow = shadow_root.join("crates").join(crate_name);
+        from_buf.clear();
+        to_buf.clear();
+        let _ = write!(from_buf, "{}", abs_shadow.display());
+        let _ = write!(to_buf, "{}", cinfo.manifest_dir.display());
+        push_remap_arg(&mut args, &mut buf, &from_buf, &to_buf);
+
+        let canon_abs_shadow = canon_shadow.join("crates").join(crate_name);
+        if canon_abs_shadow != abs_shadow {
+            from_buf.clear();
+            to_buf.clear();
+            let _ = write!(from_buf, "{}", canon_abs_shadow.display());
+            let _ = write!(to_buf, "{}", canon_manifest.display());
+            push_remap_arg(&mut args, &mut buf, &from_buf, &to_buf);
+        }
+    }
+    args
+}
+
 fn apply_shadow_rustflags(
     cmd: &mut Command,
     workspace_root: &Path,
     use_cranelift: bool,
     use_nightly: bool,
+    extra_args: &[String],
 ) -> Result<(), String> {
     ensure_no_cargo_config_rustflags(workspace_root)?;
     let existing_rf = std::env::var("RUSTFLAGS").ok();
@@ -539,24 +605,40 @@ fn apply_shadow_rustflags(
         "cannot locate shared dynamic libstd in rustc target-libdir; failing closed to cargo test"
             .to_string()
     })?;
+    let rpath_arg = format!("-Wl,-rpath,{}", target_libdir.display());
+    let needs_encoded = rpath_arg.chars().any(char::is_whitespace)
+        || extra_args.iter().any(|a| a.chars().any(char::is_whitespace));
     match build_shadow_rustflags(
         use_cranelift,
         existing_rf.as_deref(),
         existing_enc.as_deref(),
     )? {
         ShadowRustflags::Rustflags(mut flags) => {
-            flags.push_str(&format!(
-                " -C prefer-dynamic -C link-arg=-Wl,-rpath,{}",
-                target_libdir.display()
-            ));
-            cmd.env_remove("CARGO_ENCODED_RUSTFLAGS")
-                .env("RUSTFLAGS", flags);
+            if needs_encoded {
+                let mut parts: Vec<String> = flags.split_whitespace().map(str::to_string).collect();
+                parts.push("-C".into());
+                parts.push("prefer-dynamic".into());
+                parts.push("-C".into());
+                parts.push(format!("link-arg={rpath_arg}"));
+                parts.extend(extra_args.iter().cloned());
+                cmd.env_remove("RUSTFLAGS")
+                    .env("CARGO_ENCODED_RUSTFLAGS", parts.join("\x1f"));
+            } else {
+                flags.push_str(&format!(" -C prefer-dynamic -C link-arg={rpath_arg}"));
+                for arg in extra_args {
+                    flags.push(' ');
+                    flags.push_str(arg);
+                }
+                cmd.env_remove("CARGO_ENCODED_RUSTFLAGS")
+                    .env("RUSTFLAGS", flags);
+            }
         }
         ShadowRustflags::EncodedRustflags(mut flags) => {
-            flags.push_str(&format!(
-                "\x1f-C\x1fprefer-dynamic\x1f-C\x1flink-arg=-Wl,-rpath,{}",
-                target_libdir.display()
-            ));
+            flags.push_str(&format!("\x1f-C\x1fprefer-dynamic\x1f-C\x1flink-arg={rpath_arg}"));
+            for arg in extra_args {
+                flags.push('\x1f');
+                flags.push_str(arg);
+            }
             cmd.env_remove("RUSTFLAGS")
                 .env("CARGO_ENCODED_RUSTFLAGS", flags);
         }
@@ -588,158 +670,20 @@ fn resolve_shadow_wrapper_exe() -> Option<PathBuf> {
     None
 }
 
-/// Check whether an item at module depth `depth` (0 = crate root, 1 = direct child module, ...)
-/// is addressable from the crate root (`lib.rs`).
-fn is_accessible_from_crate_root(vis: &Visibility, depth: usize) -> bool {
-    if depth == 0 {
-        return true;
-    }
-    match vis {
-        Visibility::Public(_) => true,
-        Visibility::Restricted(r) => {
-            r.path.is_ident("crate") || (depth == 1 && r.path.is_ident("super"))
-        }
-        Visibility::Inherited => false,
-    }
-}
-
-/// Resolve a qualified function name (`<crate>::<fn>` or `<crate>::<mod>::...::<fn>`) to a
-/// crate-root-addressable Rust path (`crate::...`), verifying it exists in `lib_src` (or an
-/// out-of-line submodule under `src_dir`), is concrete/isolation-eligible, and is visible from
-/// the crate root. Fails closed cleanly when unaddressable or missing.
-fn resolve_patch_fn_item(
-    crate_name: &str,
-    lib_src: &str,
-    src_dir: &Path,
-    qual_fn: &str,
-) -> Result<(String, ItemFn), String> {
-    let rel_path = qual_fn
-        .strip_prefix(&format!("{crate_name}::"))
-        .ok_or_else(|| format!("function {qual_fn} does not belong to crate {crate_name}"))?;
-    let segs: Vec<&str> = rel_path.split("::").collect();
-    if segs.is_empty()
-        || segs
-            .iter()
-            .any(|s| s.is_empty() || syn::parse_str::<syn::Ident>(s).is_err())
-    {
-        return Err(format!(
-            "unaddressable function path for rustc patch: {qual_fn}"
-        ));
-    }
-
-    let file = syn::parse_file(lib_src).map_err(|e| format!("parse {crate_name} lib.rs: {e}"))?;
-    let item_fn = resolve_in_items(&file.items, &segs, 0, src_dir, qual_fn)?;
-    Ok((format!("crate::{}", segs.join("::")), item_fn))
-}
-
-#[cfg(test)]
-fn resolve_patch_fn_path(
-    crate_name: &str,
-    lib_src: &str,
-    src_dir: &Path,
-    qual_fn: &str,
-) -> Result<String, String> {
-    resolve_patch_fn_item(crate_name, lib_src, src_dir, qual_fn).map(|(p, _)| p)
-}
-
-fn resolve_in_items(
-    items: &[Item],
-    segs: &[&str],
-    depth: usize,
-    mod_dir: &Path,
-    qual_fn: &str,
-) -> Result<ItemFn, String> {
-    if segs.len() == 1 {
-        let target = segs[0];
-        for item in items {
-            if let Item::Fn(f) = item
-                && f.sig.ident == target
-            {
-                if !is_accessible_from_crate_root(&f.vis, depth) {
-                    return Err(format!(
-                        "function {qual_fn} is private inside submodule and not addressable from crate root"
-                    ));
-                }
-                if f.sig.unsafety.is_some() {
-                    return Err(format!(
-                        "function {qual_fn} is unsafe and not patch-eligible"
-                    ));
-                }
-                if f.sig.abi.is_some() {
-                    return Err(format!(
-                        "function {qual_fn} has non-Rust ABI and is not patch-eligible"
-                    ));
-                }
-                if !f.sig.generics.params.is_empty() || f.sig.generics.where_clause.is_some() {
-                    return Err(format!(
-                        "function {qual_fn} has generic or lifetime parameters and is not patch-eligible"
-                    ));
-                }
-                if f.attrs
-                    .iter()
-                    .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
-                {
-                    return Err(format!(
-                        "function {qual_fn} has #[cfg] attribute and is not patch-eligible"
-                    ));
-                }
-                check_fn_isolation_eligibility(f)
-                    .map_err(|r| format!("function {qual_fn} is not patch-eligible: {r}"))?;
-                return Ok(f.clone());
-            }
-        }
-        return Err(format!("function {qual_fn} not found for rustc patch"));
-    }
-
-    let mod_name = segs[0];
-    for item in items {
-        if let Item::Mod(m) = item
-            && m.ident == mod_name
-        {
-            if !is_accessible_from_crate_root(&m.vis, depth) {
-                return Err(format!(
-                    "module {mod_name} in {qual_fn} is private and not addressable from crate root"
-                ));
-            }
-            if let Some((_, sub_items)) = &m.content {
-                let next_dir = mod_dir.join(mod_name);
-                return resolve_in_items(sub_items, &segs[1..], depth + 1, &next_dir, qual_fn);
-            }
-            // Out-of-line module (`mod foo;`): inspect `foo.rs` or `foo/mod.rs`.
-            let file_a = mod_dir.join(format!("{mod_name}.rs"));
-            let file_b = mod_dir.join(mod_name).join("mod.rs");
-            let sub_path = if file_a.is_file() {
-                file_a
-            } else if file_b.is_file() {
-                file_b
-            } else {
-                return Err(format!(
-                    "out-of-line module file for {mod_name} in {qual_fn} not found"
-                ));
-            };
-            let sub_src = fs::read_to_string(&sub_path)
-                .map_err(|e| format!("read {}: {e}", sub_path.display()))?;
-            let sub_file = syn::parse_file(&sub_src)
-                .map_err(|e| format!("parse {}: {e}", sub_path.display()))?;
-            let next_dir = mod_dir.join(mod_name);
-            return resolve_in_items(&sub_file.items, &segs[1..], depth + 1, &next_dir, qual_fn);
-        }
-    }
-
-    Err(format!(
-        "module {mod_name} in {qual_fn} not found or not addressable from crate root"
-    ))
-}
-
 /// Warm resident dlopen'd test runner dylib supporting atomic in-place function patching
 /// and call-graph-scoped test execution on darwin_arm64 / Linux.
 pub struct HotRunner {
     handle: *mut libc::c_void,
     patch_handles: Vec<*mut libc::c_void>,
-    patch_seq: u64,
     cranelift_backend: CraneliftBackend,
     patch_slot: PatchSlotFn,
     run_test: RunTestFn,
+    shadow_captures: BTreeMap<String, CapturedRustc>,
+    crate_upstream_impure: BTreeMap<String, BTreeSet<String>>,
+    patchable_abis: BTreeMap<String, SlotAbi>,
+    active_patched_fns: std::sync::Mutex<BTreeSet<String>>,
+    path_b_ptrs: std::sync::Mutex<BTreeSet<usize>>,
+    active_path_b_fn: std::sync::Mutex<Option<String>>,
     pub patchable_fns: BTreeSet<String>,
     pub registered_tests: BTreeSet<String>,
 }
@@ -1249,12 +1193,25 @@ impl HotRunner {
 
         let mut member_paths = Vec::new();
         let mut harness_deps = Vec::new();
-        let mut patch_arms = Vec::new();
-        let mut test_arms = Vec::new();
+        let mut harness_patch_dispatches = Vec::new();
+        let mut harness_has_patch_dispatches = Vec::new();
+        let mut harness_test_dispatches = Vec::new();
+        let mut harness_has_test_dispatches = Vec::new();
+        let mut harness_expect_panic_dispatches = Vec::new();
         let mut patchable_fns = BTreeSet::new();
+        let mut patchable_abis = BTreeMap::new();
         let mut registered_tests = BTreeSet::new();
 
-        for (crate_name, cinfo) in &state.crates {
+        // Compute workspace crate purity graphs in topological order (deps before dependents)
+        // so upstream workspace impure symbols propagate soundly across crate boundaries.
+        let ordered_crates = topo_order_crates(state);
+        let mut crate_purities: BTreeMap<String, CratePurityGraph> = BTreeMap::new();
+        let mut crate_upstream_impure: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        for crate_name in &ordered_crates {
+            let Some(cinfo) = state.crates.get(crate_name) else {
+                continue;
+            };
             if cinfo.is_bin_only {
                 continue;
             }
@@ -1300,7 +1257,6 @@ impl HotRunner {
 
             let is_non_linkable_lib = manifest_is_proc_macro_or_non_rust_lib(&raw_toml);
 
-            // Copy & instrument crate lib root (preserving custom `[lib] path = "..."` when set).
             let lib_rel = cinfo
                 .src_root
                 .strip_prefix(&cinfo.manifest_dir)
@@ -1309,48 +1265,87 @@ impl HotRunner {
             if let Some(parent) = dst_lib_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let lib_src = fs::read_to_string(&cinfo.src_root)
-                .map_err(|e| format!("read {}: {e}", cinfo.src_root.display()))?;
-            let sibling_impure = cinfo.rs_files.iter().any(|rs| {
-                rs != &cinfo.src_root
-                    && fs::read_to_string(rs)
-                        .ok()
-                        .and_then(|s| syn::parse_file(&s).ok())
-                        .is_some_and(|f| crate::test_purity::file_root_impurity(&f).is_some())
-            });
-            let transformed = if is_non_linkable_lib {
-                lib_src
-            } else {
-                transform_crate_lib(
-                    crate_name,
-                    &cinfo.lib_name,
-                    &lib_src,
-                    &mut patch_arms,
-                    &mut test_arms,
-                    &mut patchable_fns,
-                    &mut registered_tests,
-                    !sibling_impure,
-                )?
-            };
-            fs::write(&dst_lib_path, transformed)
-                .map_err(|e| format!("write shadow {}: {e}", dst_lib_path.display()))?;
-
-            // Copy any other .rs files verbatim, preserving nested module subdirectory layout.
             let src_dir = cinfo.src_root.parent().unwrap_or(&cinfo.manifest_dir);
             let dst_lib_dir = dst_lib_path.parent().unwrap_or(&dst_src_dir);
-            for rs in &cinfo.rs_files {
-                if rs != &cinfo.src_root {
-                    if let Ok(rel) = rs.strip_prefix(src_dir) {
-                        let dst_file = dst_lib_dir.join(rel);
-                        if let Some(parent) = dst_file.parent() {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        let _ = fs::copy(rs, dst_file);
-                    } else if let Some(fname) = rs.file_name() {
-                        let _ = fs::copy(rs, dst_lib_dir.join(fname));
-                    }
+
+            let mut upstream_impure = BTreeSet::new();
+            for dep in &cinfo.deps {
+                if let Some(dep_g) = crate_purities.get(dep) {
+                    upstream_impure.extend(dep_g.impure_symbols().iter().cloned());
                 }
             }
+            crate_upstream_impure.insert(crate_name.clone(), upstream_impure.clone());
+            let parsed_files = load_and_parse_crate_files(cinfo)?;
+            let parsed_refs: Vec<(PathBuf, &syn::File)> = parsed_files
+                .iter()
+                .map(|(p, _, f)| (p.clone(), f))
+                .collect();
+            let purity = CratePurityGraph::analyze(&parsed_refs, &upstream_impure);
+
+            if is_non_linkable_lib {
+                let lib_src = fs::read_to_string(&cinfo.src_root)
+                    .map_err(|e| format!("read {}: {e}", cinfo.src_root.display()))?;
+                fs::write(&dst_lib_path, lib_src)
+                    .map_err(|e| format!("write shadow {}: {e}", dst_lib_path.display()))?;
+                for rs in &cinfo.rs_files {
+                    if rs != &cinfo.src_root {
+                        write_shadow_rs_file(rs, src_dir, dst_lib_dir, None)?;
+                    }
+                }
+            } else {
+                let canon_root =
+                    fs::canonicalize(&cinfo.src_root).unwrap_or_else(|_| cinfo.src_root.clone());
+                let instrumented = instrument_crate_tree(
+                    crate_name,
+                    &canon_root,
+                    &parsed_files,
+                    &purity,
+                    &mut patchable_fns,
+                    &mut patchable_abis,
+                    &mut registered_tests,
+                )?;
+                let root_out = instrumented
+                    .files
+                    .get(&canon_root)
+                    .ok_or_else(|| format!("missing instrumented root for {crate_name}"))?;
+                fs::write(&dst_lib_path, root_out)
+                    .map_err(|e| format!("write shadow {}: {e}", dst_lib_path.display()))?;
+
+                for rs in &cinfo.rs_files {
+                    if rs == &cinfo.src_root {
+                        continue;
+                    }
+                    let canon_rs = fs::canonicalize(rs).unwrap_or_else(|_| rs.clone());
+                    if let Some(transformed_sub) = instrumented.files.get(&canon_rs) {
+                        write_shadow_rs_file(rs, src_dir, dst_lib_dir, Some(transformed_sub))?;
+                    } else {
+                        write_shadow_rs_file(rs, src_dir, dst_lib_dir, None)?;
+                    }
+                }
+
+                let lib_ident = &cinfo.lib_name;
+                if instrumented.has_patches {
+                    harness_patch_dispatches.push(format!(
+                        "    if name.starts_with(\"{crate_name}::\") {{ return {lib_ident}::__carnage_patch_crate(name, fn_ptr); }}"
+                    ));
+                    harness_has_patch_dispatches.push(format!(
+                        "    if name.starts_with(\"{crate_name}::\") {{ return i32::from({lib_ident}::__carnage_has_patch_crate(name)); }}"
+                    ));
+                }
+                if instrumented.has_tests {
+                    harness_test_dispatches.push(format!(
+                        "        if name.starts_with(\"{crate_name}::\") {{ return {lib_ident}::__carnage_run_crate_test(name); }}"
+                    ));
+                    harness_has_test_dispatches.push(format!(
+                        "    if name.starts_with(\"{crate_name}::\") {{ return i32::from({lib_ident}::__carnage_has_test_crate(name)); }}"
+                    ));
+                    harness_expect_panic_dispatches.push(format!(
+                        "    if name.starts_with(\"{crate_name}::\") {{ return {lib_ident}::__carnage_test_expect_panic_crate(name); }}"
+                    ));
+                }
+            }
+            crate_purities.insert(crate_name.clone(), purity);
+
             // Copy non-.rs assets (e.g. JSON/TOML/data files used by `include_str!` / `include_bytes!`).
             copy_src_assets(src_dir, dst_lib_dir);
 
@@ -1381,7 +1376,6 @@ impl HotRunner {
             r#"use std::cell::Cell;
 use std::panic::PanicHookInfo;
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
 
 type BoxedPanicHook = Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
 
@@ -1427,31 +1421,64 @@ impl Drop for SuppressPanicHookGuard {{
 #[no_mangle]
 pub extern "C" fn carnage_patch_slot(name_ptr: *const u8, name_len: usize, fn_ptr: usize) -> i32 {{
     let name = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) }};
-    match name {{
-{patch_cases}
-        _ => -1,
-    }}
+    let _ = (name, fn_ptr);
+{patch_dispatches}
+    -1
+}}
+
+#[no_mangle]
+pub extern "C" fn carnage_has_patch(name_ptr: *const u8, name_len: usize) -> i32 {{
+    let name = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) }};
+    let _ = name;
+{has_patch_dispatches}
+    0
+}}
+
+#[no_mangle]
+pub extern "C" fn carnage_has_test(name_ptr: *const u8, name_len: usize) -> i32 {{
+    let name = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) }};
+    let _ = name;
+{has_test_dispatches}
+    0
+}}
+
+fn expected_panic_for(name: &str) -> Option<Option<&'static str>> {{
+    let _ = name;
+{expect_panic_dispatches}
+    None
 }}
 
 #[no_mangle]
 pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
     let name = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) }};
+    let expected_panic = expected_panic_for(name);
     let _suppress = SuppressPanicHookGuard::enter();
     let res = std::panic::catch_unwind(|| {{
-        match name {{
-{test_cases}
-            _ => return -1,
-        }}
-        0
+        let _ = name;
+{test_dispatches}
+        -1
     }});
-    match res {{
-        Ok(code) => code,
-        Err(_) => 1,
+    match (expected_panic, res) {{
+        (None, Ok(code)) => code,
+        (None, Err(_)) => 1,
+        (Some(_), Ok(-1)) => -1,
+        (Some(_), Ok(_)) => 1,
+        (Some(None), Err(_)) => 0,
+        (Some(Some(substr)), Err(payload)) => {{
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            if msg.is_some_and(|m| m.contains(substr)) {{ 0 }} else {{ 1 }}
+        }}
     }}
 }}
 "#,
-            patch_cases = patch_arms.join("\n"),
-            test_cases = test_arms.join("\n"),
+            patch_dispatches = harness_patch_dispatches.join("\n"),
+            has_patch_dispatches = harness_has_patch_dispatches.join("\n"),
+            has_test_dispatches = harness_has_test_dispatches.join("\n"),
+            expect_panic_dispatches = harness_expect_panic_dispatches.join("\n"),
+            test_dispatches = harness_test_dispatches.join("\n"),
         );
         fs::write(harness_src.join("lib.rs"), harness_lib)
             .map_err(|e| format!("write harness lib.rs: {e}"))?;
@@ -1481,7 +1508,14 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         // the harness, fall back cleanly to default stable `cargo` with `CraneliftBackend::None`.
         let mut cranelift_backend = detect_cranelift_backend();
         let wrapper_exe = resolve_shadow_wrapper_exe();
+        let remap_args = shadow_remap_args(state, &shadow_root);
+        let backend_tag = |b: CraneliftBackend| match b {
+            CraneliftBackend::None => "llvm",
+            CraneliftBackend::DefaultRustc => "cranelift_default",
+            CraneliftBackend::NightlyToolchain => "cranelift_nightly",
+        };
         let run_harness_build = |backend: CraneliftBackend| {
+            let shadow_capture_dir = shadow_root.join(format!("captures_{}", backend_tag(backend)));
             let mut build_cmd = Command::new("cargo");
             if backend == CraneliftBackend::NightlyToolchain {
                 build_cmd.arg("+nightly");
@@ -1507,8 +1541,12 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 &state.root,
                 backend != CraneliftBackend::None,
                 backend == CraneliftBackend::NightlyToolchain,
+                &remap_args,
             )?;
             let shadow_target = shadow_root.join("target");
+            if !shadow_target.exists() {
+                let _ = fs::remove_dir_all(&shadow_capture_dir);
+            }
             let _ = crate::seed::try_seed_if_empty(&state.root, &shadow_target, "debug");
             build_cmd
                 .env("CARGO_TARGET_DIR", &shadow_target)
@@ -1517,7 +1555,8 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             if let Some(exe) = &wrapper_exe {
                 build_cmd
                     .env("RUSTC_WORKSPACE_WRAPPER", exe)
-                    .env("CARNAGE_SHADOW_CFG_TEST", "1");
+                    .env("CARNAGE_SHADOW_CFG_TEST", "1")
+                    .env("CARNAGE_SHADOW_CAPTURE_DIR", &shadow_capture_dir);
             } else {
                 build_cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
             }
@@ -1530,6 +1569,9 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         if !out.status.success() && cranelift_backend != CraneliftBackend::None {
             // Cranelift/nightly failed to build the shadow harness: fall back soundly to stable LLVM.
             let _ = fs::remove_dir_all(shadow_root.join("target"));
+            let _ = fs::remove_dir_all(
+                shadow_root.join(format!("captures_{}", backend_tag(cranelift_backend))),
+            );
             cranelift_backend = CraneliftBackend::None;
             out = run_harness_build(CraneliftBackend::None)?;
         }
@@ -1538,6 +1580,9 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             if stderr.contains("no such file or directory") && stderr.contains(".rlib") {
                 // Recover from a stale/interrupted shadow target/debug/deps directory.
                 let _ = fs::remove_dir_all(shadow_root.join("target"));
+                let _ = fs::remove_dir_all(
+                    shadow_root.join(format!("captures_{}", backend_tag(cranelift_backend))),
+                );
                 out = run_harness_build(cranelift_backend)?;
             }
         }
@@ -1578,98 +1623,182 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
 
         let sym_patch = CString::new("carnage_patch_slot").unwrap();
         let sym_test = CString::new("carnage_run_test").unwrap();
+        let sym_has_patch = CString::new("carnage_has_patch").unwrap();
+        let sym_has_test = CString::new("carnage_has_test").unwrap();
         let patch_raw = unsafe { libc::dlsym(handle, sym_patch.as_ptr()) };
         let test_raw = unsafe { libc::dlsym(handle, sym_test.as_ptr()) };
-        if patch_raw.is_null() || test_raw.is_null() {
+        let has_patch_raw = unsafe { libc::dlsym(handle, sym_has_patch.as_ptr()) };
+        let has_test_raw = unsafe { libc::dlsym(handle, sym_has_test.as_ptr()) };
+        if patch_raw.is_null()
+            || test_raw.is_null()
+            || has_patch_raw.is_null()
+            || has_test_raw.is_null()
+        {
             unsafe { libc::dlclose(handle) };
-            return Err("dlsym failed for carnage_patch_slot or carnage_run_test".into());
+            return Err("dlsym failed for carnage harness entrypoints".into());
         }
 
+        let shadow_capture_dir =
+            shadow_root.join(format!("captures_{}", backend_tag(cranelift_backend)));
+        let shadow_captures = load_shadow_captures(&shadow_capture_dir);
         let patch_slot: PatchSlotFn = unsafe { std::mem::transmute(patch_raw) };
         let run_test: RunTestFn = unsafe { std::mem::transmute(test_raw) };
+        let has_patch_fn: HasSymbolFn = unsafe { std::mem::transmute(has_patch_raw) };
+        let has_test_fn: HasSymbolFn = unsafe { std::mem::transmute(has_test_raw) };
+
+        // Retain ONLY symbols that `rustc` actually compiled into the dylib under active `#[cfg]`s.
+        patchable_fns.retain(|k| unsafe { has_patch_fn(k.as_ptr(), k.len()) == 1 });
+        patchable_abis.retain(|k, _| patchable_fns.contains(k));
+        registered_tests.retain(|k| unsafe { has_test_fn(k.as_ptr(), k.len()) == 1 });
 
         Ok(Self {
             handle,
             patch_handles: Vec::new(),
-            patch_seq: 0,
             cranelift_backend,
             patch_slot,
             run_test,
+            shadow_captures,
+            crate_upstream_impure,
+            patchable_abis,
+            active_patched_fns: std::sync::Mutex::new(BTreeSet::new()),
+            path_b_ptrs: std::sync::Mutex::new(BTreeSet::new()),
+            active_path_b_fn: std::sync::Mutex::new(None),
             patchable_fns,
             registered_tests,
         })
     }
 
-    /// Path B: Compile an arbitrary concrete function (e.g. `&str`, `Result`, structs) with real
-    /// `rustc` (using `-Z codegen-backend=cranelift` when available and ABI-compatible) into a
-    /// tiny single-crate patch dylib, `dlopen` it, and return the exact `rustc`-ABI function
-    /// pointer as `usize`.
+    /// Path B: Compile an arbitrary concrete function (e.g. `&str`, `Result`, structs, or private
+    /// submodule functions) with real `rustc` (using `-Z codegen-backend=cranelift` when available
+    /// and ABI-compatible) into a tiny single-crate patch dylib, `dlopen` it, and return the exact
+    /// `rustc`-ABI function pointer as `usize`.
     pub fn compile_rustc_patch(
         &mut self,
         state: &WorkspaceState,
         crate_name: &str,
         qual_fn: &str,
     ) -> Result<usize, String> {
+        // Soundness guard (P0): a Path B cdylib compiles an un-instrumented crate and links
+        // pre-edit dependency `.rlib`s with zeroed slots. If a DIFFERENT function is already
+        // hot-patched in memory, fail closed to `cargo test` so callees are never stale.
+        {
+            let active = self
+                .active_patched_fns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active.iter().any(|f| f != qual_fn) {
+                return Err(format!(
+                    "cannot combine Path B patch for {qual_fn} with another active hot-patched function; failing closed to cargo test"
+                ));
+            }
+        }
+        let expected_slot_abi = self.patchable_abis.get(qual_fn).cloned().ok_or_else(|| {
+            format!("function {qual_fn} has no recorded trampoline slot ABI; failing closed")
+        })?;
+
         let cinfo = state
             .crates
             .get(crate_name)
             .ok_or_else(|| format!("unknown crate {crate_name}"))?;
         let src_dir = cinfo.src_root.parent().unwrap_or(&cinfo.manifest_dir);
-        let lib_src = fs::read_to_string(&cinfo.src_root)
-            .map_err(|e| format!("read {}: {e}", cinfo.src_root.display()))?;
-        let (fn_path, item_fn) = resolve_patch_fn_item(crate_name, &lib_src, src_dir, qual_fn)?;
-        let parsed_lib = syn::parse_file(&lib_src)
-            .map_err(|e| format!("parse {}: {e}", cinfo.src_root.display()))?;
-        if let Some(imp) = crate::test_purity::patch_fn_impurity(&parsed_lib, &item_fn) {
+        let parsed_files = load_and_parse_crate_files(cinfo)?;
+        let empty_upstream = BTreeSet::new();
+        let upstream_impure = self
+            .crate_upstream_impure
+            .get(crate_name)
+            .unwrap_or(&empty_upstream);
+        let parsed_refs: Vec<(PathBuf, &syn::File)> = parsed_files
+            .iter()
+            .map(|(p, _, f)| (p.clone(), f))
+            .collect();
+        let purity = CratePurityGraph::analyze(&parsed_refs, upstream_impure);
+
+        let canon_root =
+            fs::canonicalize(&cinfo.src_root).unwrap_or_else(|_| cinfo.src_root.clone());
+        let resolved = resolve_patch_fn_chain(crate_name, &canon_root, &parsed_files, qual_fn)?;
+        if !purity.patch_fn_is_pure(&resolved.scope_files, &resolved.item_fn) {
             return Err(format!(
-                "patched fn {qual_fn} has host effect ({}); failing closed to cargo test",
-                imp.as_str()
+                "patched fn {qual_fn} has host effect; failing closed to cargo test"
             ));
         }
-        let shadows_scalar = crate::test_purity::file_shadows_scalar_primitives(&parsed_lib)
-            || crate::test_purity::block_shadows_scalar_primitives(&item_fn.block);
+
+        let target_parsed = parsed_files
+            .iter()
+            .find(|(p, _, _)| p == &resolved.target_file)
+            .map(|(_, _, f)| f)
+            .ok_or_else(|| format!("missing parsed file for {qual_fn}"))?;
+        let shadows_scalar = crate::test_purity::file_shadows_scalar_primitives(target_parsed)
+            || crate::test_purity::block_shadows_scalar_primitives(&resolved.item_fn.block);
 
         let shadow_root = crate::workspace::ensure_cache_dir(&state.root)?.join("hot_runner");
         let dst_crate_dir = shadow_root.join("crates").join(crate_name);
         let dst_src_dir = dst_crate_dir.join("src");
         fs::create_dir_all(&dst_src_dir).map_err(|e| format!("create patch src: {e}"))?;
 
-        self.patch_seq += 1;
-        let seq = self.patch_seq;
-        let sym_name = format!("__carnage_patch_addr_{seq}");
-
-        // Match the exact ABI expected by `transform_crate_lib`:
-        // - Scalar functions use `extern "C" fn` slots -> emit an `extern "C"` forwarding shim.
-        // - Non-scalar functions use native `extern "Rust" fn` slots -> export fn pointer directly.
-        // Rust Edition 2024+ requires `#[unsafe(no_mangle)]` instead of `#[no_mangle]`.
+        let seq = GLOBAL_PATCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Fixed symbol and bridge names preserve incremental HIR/MIR across edits to the same
+        // function; each patch outputs a process-unique dylib filename loaded with RTLD_LOCAL.
+        let sym_name = "__carnage_patch_addr";
+        let bridge_mod = "__carnage_patch_bridge";
         let no_mangle_attr = if cinfo.edition.parse::<u32>().unwrap_or(2021) >= 2024 {
             "#[unsafe(no_mangle)]"
         } else {
             "#[no_mangle]"
         };
-        let getter_block = if !shadows_scalar
-            && let Some((param_names, param_types, ret_ty)) = scalar_fn_sig(&item_fn)
-        {
-            let shim_name = format!("__carnage_patch_c_shim_{seq}");
-            let params_decl: Vec<String> = param_names
-                .iter()
-                .zip(param_types.iter())
-                .map(|(n, t)| format!("{n}: {t}"))
-                .collect();
-            let call_args = param_names.join(", ");
-            format!(
-                "#[doc(hidden)]\n#[allow(unsafe_code, missing_docs, non_snake_case, dead_code, unused)]\nextern \"C-unwind\" fn {shim_name}({}) -> {ret_ty} {{\n    {fn_path}({call_args})\n}}\n\n#[doc(hidden)]\n#[allow(unsafe_code, missing_docs, non_snake_case, dead_code, unused)]\n{no_mangle_attr}\npub extern \"C\" fn {sym_name}() -> usize {{\n    {shim_name} as *const () as usize\n}}",
-                params_decl.join(", ")
-            )
-        } else {
-            format!(
-                "#[doc(hidden)]\n#[allow(unsafe_code, missing_docs, non_snake_case, dead_code, unused)]\n{no_mangle_attr}\npub extern \"C\" fn {sym_name}() -> usize {{\n    {fn_path} as *const () as usize\n}}"
-            )
+
+        let leaf_fn_ident = resolved.item_fn.sig.ident.to_string();
+        let leaf_getter_body = match &expected_slot_abi {
+            SlotAbi::CUnwindScalar {
+                params: expected_params,
+                ret: expected_ret,
+            } => {
+                if shadows_scalar {
+                    return Err(format!(
+                        "edited fn {qual_fn} now shadows scalar primitives, mismatching C-unwind slot ABI"
+                    ));
+                }
+                let Some((param_names, param_types, ret_ty)) = scalar_fn_sig(&resolved.item_fn)
+                else {
+                    return Err(format!(
+                        "edited fn {qual_fn} no longer matches C-unwind scalar slot ABI"
+                    ));
+                };
+                if param_types.len() != expected_params.len()
+                    || !param_types
+                        .iter()
+                        .zip(expected_params.iter())
+                        .all(|(a, b)| a == b)
+                    || ret_ty != expected_ret
+                {
+                    return Err(format!(
+                        "edited fn {qual_fn} signature changed, mismatching C-unwind slot ABI"
+                    ));
+                }
+                let params_decl: Vec<String> = param_names
+                    .iter()
+                    .zip(param_types.iter())
+                    .map(|(n, t)| format!("{n}: {t}"))
+                    .collect();
+                let call_args = param_names.join(", ");
+                format!(
+                    "#[doc(hidden)] #[allow(unsafe_code, missing_docs, non_snake_case, dead_code, unused)] extern \"C-unwind\" fn __carnage_patch_c_shim({}) -> {ret_ty} {{ super::{leaf_fn_ident}({call_args}) }} #[doc(hidden)] #[allow(unsafe_code, missing_docs, non_snake_case, dead_code, unused)] pub(crate) fn get() -> usize {{ __carnage_patch_c_shim as *const () as usize }}",
+                    params_decl.join(", ")
+                )
+            }
+            SlotAbi::NativeRust => format!(
+                "#[doc(hidden)] #[allow(unsafe_code, missing_docs, non_snake_case, dead_code, unused)] pub(crate) fn get() -> usize {{ super::{leaf_fn_ident} as *const () as usize }}"
+            ),
         };
 
-        // Write the un-instrumented edited crate root plus the ABI-matched getter returning the fn ptr.
-        // Shadow builds pass `--cap-lints=allow`, so `#![forbid(unsafe_code)]`, module `#[forbid]`,
-        // `[workspace.lints.*]`, `missing_docs`, and unused test-item lints never block compilation.
+        let (mut per_file_edits, mut per_file_append) = build_patch_bridge_edits(
+            &canon_root,
+            &resolved.steps,
+            bridge_mod,
+            sym_name,
+            no_mangle_attr,
+            &leaf_getter_body,
+        );
+
         let lib_rel = cinfo
             .src_root
             .strip_prefix(&cinfo.manifest_dir)
@@ -1678,62 +1807,88 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         if let Some(parent) = dst_lib_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let patched_lib = format!("{lib_src}\n\n{getter_block}\n");
-        fs::write(&dst_lib_path, patched_lib)
-            .map_err(|e| format!("write patch {}: {e}", dst_lib_path.display()))?;
-
-        // Copy any sibling .rs files so multi-file crates stay in sync.
         let dst_lib_dir = dst_lib_path.parent().unwrap_or(&dst_src_dir);
-        for rs in &cinfo.rs_files {
-            if rs != &cinfo.src_root
-                && let Ok(rel) = rs.strip_prefix(src_dir)
-            {
-                let dst_file = dst_lib_dir.join(rel);
-                if let Some(parent) = dst_file.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::copy(rs, dst_file);
+
+        // Sync `.rs` files into the shadow crate only when contents change so `rustc`
+        // preserves incremental green CGUs for every unchanged submodule. Shadow builds
+        // pass `--cap-lints=allow`, so `#![forbid(unsafe_code)]`, `[workspace.lints.*]`,
+        // `missing_docs`, and unused test-item lints never block compilation.
+        for (canon_path, raw_src, _parsed) in &parsed_files {
+            let edits = per_file_edits.remove(canon_path).unwrap_or_default();
+            let mut patched = apply_byte_edits(raw_src, edits)
+                .map_err(|e| format!("splice patch {}: {e}", canon_path.display()))?;
+            if let Some(extra) = per_file_append.remove(canon_path) {
+                patched.push_str(&extra);
+            }
+            if *canon_path == canon_root {
+                write_if_changed(&dst_lib_path, &patched)?;
+            } else {
+                write_shadow_rs_file(canon_path, src_dir, dst_lib_dir, Some(&patched))?;
             }
         }
 
-        // Write a minimal cdylib wrapper crate `__carnage_patch` depending only on `crate_name`.
-        let patch_crate_dir = shadow_root.join("crates").join("__carnage_patch");
-        let patch_src_dir = patch_crate_dir.join("src");
-        fs::create_dir_all(&patch_src_dir).map_err(|e| format!("create __carnage_patch: {e}"))?;
-        let patch_toml = format!(
-            "[package]\nname = \"__carnage_patch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[lints]\n\n[dependencies]\n{crate_name} = {{ path = \"../{crate_name}\" }}\n"
-        );
-        fs::write(patch_crate_dir.join("Cargo.toml"), patch_toml)
-            .map_err(|e| format!("write __carnage_patch Cargo.toml: {e}"))?;
-        fs::write(
-            patch_src_dir.join("lib.rs"),
-            format!("pub use {}::{sym_name};\n", cinfo.lib_name),
-        )
-        .map_err(|e| format!("write __carnage_patch lib.rs: {e}"))?;
+        let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+        let pid = std::process::id();
+        let unique_path = shadow_root
+            .join("target")
+            .join("debug")
+            .join(format!("lib__carnage_patch_{pid}_{seq}.{ext}"));
 
-        // Ensure `__carnage_patch` is listed in shadow workspace members with `opt-level = 0`.
-        let ws_toml_path = shadow_root.join("Cargo.toml");
-        let ws_toml = fs::read_to_string(&ws_toml_path)
-            .map_err(|e| format!("read shadow Cargo.toml: {e}"))?;
-        if !ws_toml.contains("\"crates/__carnage_patch\"") {
-            let mut updated = ws_toml.replace(
-                "\"crates/__carnage_harness\",",
-                "\"crates/__carnage_harness\",\n    \"crates/__carnage_patch\",",
+        // Fast path: invoke the captured `rustc` directly as `--crate-type cdylib` with
+        // `-C opt-level=0 -C debuginfo=0 -C codegen-units=256` and a backend-keyed persistent
+        // incremental cache directory, bypassing Cargo startup and the `__carnage_patch` wrapper.
+        let backend_key = match self.cranelift_backend {
+            CraneliftBackend::None => "llvm",
+            CraneliftBackend::DefaultRustc => "cranelift_default",
+            CraneliftBackend::NightlyToolchain => "cranelift_nightly",
+        };
+        let direct_ok = self
+            .shadow_captures
+            .get(&cinfo.lib_name)
+            .is_some_and(|cap| {
+                compile_direct_rustc_patch(cap, &shadow_root, backend_key, crate_name, &unique_path)
+                    .is_ok()
+            });
+
+        if !direct_ok {
+            // Fallback when no shadow rustc capture is available (e.g. unit test without
+            // sibling `carnage` wrapper binary): build via `__carnage_patch` Cargo wrapper.
+            let patch_crate_dir = shadow_root.join("crates").join("__carnage_patch");
+            let patch_src_dir = patch_crate_dir.join("src");
+            fs::create_dir_all(&patch_src_dir)
+                .map_err(|e| format!("create __carnage_patch: {e}"))?;
+            let patch_toml = format!(
+                "[package]\nname = \"__carnage_patch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[lints]\n\n[dependencies]\n{crate_name} = {{ path = \"../{crate_name}\" }}\n"
             );
-            if !updated.contains("[profile.dev.package.__carnage_patch]") {
-                updated.push_str("\n[profile.dev.package.__carnage_patch]\nopt-level = 0\n");
-            }
-            fs::write(&ws_toml_path, updated)
-                .map_err(|e| format!("update shadow Cargo.toml: {e}"))?;
-        }
+            write_if_changed(&patch_crate_dir.join("Cargo.toml"), &patch_toml)?;
+            write_if_changed(
+                &patch_src_dir.join("lib.rs"),
+                &format!("pub use {}::{sym_name};\n", cinfo.lib_name),
+            )?;
 
-        let wrapper_exe = resolve_shadow_wrapper_exe();
-        let run_patch_build = |use_cranelift: bool| {
+            let ws_toml_path = shadow_root.join("Cargo.toml");
+            let ws_toml = fs::read_to_string(&ws_toml_path)
+                .map_err(|e| format!("read shadow Cargo.toml: {e}"))?;
+            if !ws_toml.contains("\"crates/__carnage_patch\"") {
+                let mut updated = ws_toml.replace(
+                    "\"crates/__carnage_harness\",",
+                    "\"crates/__carnage_harness\",\n    \"crates/__carnage_patch\",",
+                );
+                if !updated.contains("[profile.dev.package.__carnage_patch]") {
+                    updated.push_str("\n[profile.dev.package.__carnage_patch]\nopt-level = 0\n");
+                }
+                fs::write(&ws_toml_path, updated)
+                    .map_err(|e| format!("update shadow Cargo.toml: {e}"))?;
+            }
+
+            let wrapper_exe = resolve_shadow_wrapper_exe();
+            let remap_args = shadow_remap_args(state, &shadow_root);
+            let patch_opt0_cfg = format!("profile.dev.package.\"{crate_name}\".opt-level=0");
             let mut cmd = Command::new("cargo");
             if self.cranelift_backend == CraneliftBackend::NightlyToolchain {
                 cmd.arg("+nightly");
             }
-            cmd.args(["build", "-p", "__carnage_patch"]);
+            cmd.args(["build", "-p", "__carnage_patch", "--config", &patch_opt0_cfg]);
             for flag in crate::check::cargo_lock_offline_flags(&state.root) {
                 if flag != "--locked" {
                     cmd.arg(flag);
@@ -1750,8 +1905,9 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             apply_shadow_rustflags(
                 &mut cmd,
                 &state.root,
-                use_cranelift && self.cranelift_backend != CraneliftBackend::None,
+                self.cranelift_backend != CraneliftBackend::None,
                 self.cranelift_backend == CraneliftBackend::NightlyToolchain,
+                &remap_args,
             )?;
             cmd.env("CARGO_TARGET_DIR", shadow_root.join("target"))
                 .env("RUSTC_WRAPPER", "")
@@ -1762,33 +1918,23 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             } else {
                 cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
             }
-            cmd.current_dir(&shadow_root)
+            let out = cmd
+                .current_dir(&shadow_root)
                 .output()
-                .map_err(|e| format!("build __carnage_patch: {e}"))
-        };
-
-        // Always build the patch dylib with the EXACT same codegen backend as the harness.
-        // Mixing a Cranelift harness with an LLVM patch dylib across `extern "Rust" fn` pointers
-        // is ABI-unsound; fail closed to `cargo test` instead.
-        let out = run_patch_build(self.cranelift_backend != CraneliftBackend::None)?;
-        if !out.status.success() {
-            return Err(format!(
-                "__carnage_patch build failed:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
+                .map_err(|e| format!("build __carnage_patch: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "__carnage_patch build failed:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            let built_path = shadow_root
+                .join("target")
+                .join("debug")
+                .join(format!("lib__carnage_patch.{ext}"));
+            fs::copy(&built_path, &unique_path)
+                .map_err(|e| format!("copy patch dylib: {e}"))?;
         }
-
-        let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
-        let built_path = shadow_root
-            .join("target")
-            .join("debug")
-            .join(format!("lib__carnage_patch.{ext}"));
-        let unique_path = shadow_root
-            .join("target")
-            .join("debug")
-            .join(format!("lib__carnage_patch_{seq}.{ext}"));
-        fs::copy(&built_path, &unique_path)
-            .map_err(|e| format!("copy patch dylib: {e}"))?;
 
         let cpath = CString::new(unique_path.to_string_lossy().as_bytes())
             .map_err(|e| format!("patch dylib cstr: {e}"))?;
@@ -1798,19 +1944,135 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         }
         self.patch_handles.push(handle);
 
-        let csym = CString::new(sym_name.as_str()).map_err(|e| format!("csym: {e}"))?;
+        let csym = CString::new(sym_name).map_err(|e| format!("csym: {e}"))?;
         let sym = unsafe { libc::dlsym(handle, csym.as_ptr()) };
         if sym.is_null() {
             return Err(format!("missing symbol {sym_name} in __carnage_patch"));
         }
         let getter: extern "C" fn() -> usize = unsafe { std::mem::transmute(sym) };
-        Ok(getter())
+        let addr = getter();
+        self.path_b_ptrs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(addr);
+        Ok(addr)
     }
 
-    /// Atomically patch a function slot in-place with a Cranelift native function pointer.
+    /// Returns `true` iff `qual_fn_name` was instrumented with the `extern "C-unwind"` scalar
+    /// trampoline slot ABI (safe for Tier-1 Cranelift JIT pointers).
+    pub fn is_c_unwind_scalar_slot(&self, qual_fn_name: &str) -> bool {
+        matches!(
+            self.patchable_abis.get(qual_fn_name),
+            Some(SlotAbi::CUnwindScalar { .. })
+        )
+    }
+
+    /// Returns `true` iff patching `qual_fn_name` will not conflict with an already active
+    /// Path B patch for a different function.
+    pub fn can_accept_patch(&self, qual_fn_name: &str) -> bool {
+        let active_path_b = self
+            .active_path_b_fn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active_path_b
+            .as_deref()
+            .is_none_or(|existing| existing == qual_fn_name)
+    }
+
+    /// Resolve a Tier-1 scalar patch target via the real crate module tree (handling `#[path]`
+    /// and repeated module names) and verify its exact scalar signature against the live
+    /// `extern "C-unwind"` trampoline slot before Cranelift compiles it.
+    pub fn resolve_scalar_patch_fn(
+        &self,
+        state: &WorkspaceState,
+        crate_name: &str,
+        qual_fn: &str,
+    ) -> Result<ItemFn, String> {
+        if !self.can_accept_patch(qual_fn) {
+            return Err(format!(
+                "cannot apply Tier-1 patch for {qual_fn} while a different Path B patch is active; failing closed"
+            ));
+        }
+        let Some(SlotAbi::CUnwindScalar {
+            params: expected_params,
+            ret: expected_ret,
+        }) = self.patchable_abis.get(qual_fn)
+        else {
+            return Err(format!("slot {qual_fn} does not use C-unwind scalar ABI"));
+        };
+        let cinfo = state
+            .crates
+            .get(crate_name)
+            .ok_or_else(|| format!("unknown crate {crate_name}"))?;
+        let parsed_files = load_and_parse_crate_files(cinfo)?;
+        let canon_root =
+            fs::canonicalize(&cinfo.src_root).unwrap_or_else(|_| cinfo.src_root.clone());
+        let resolved = resolve_patch_fn_chain(crate_name, &canon_root, &parsed_files, qual_fn)?;
+        let target_parsed = parsed_files
+            .iter()
+            .find(|(p, _, _)| p == &resolved.target_file)
+            .map(|(_, _, f)| f)
+            .ok_or_else(|| format!("missing parsed file for {qual_fn}"))?;
+        if crate::test_purity::file_shadows_scalar_primitives(target_parsed)
+            || crate::test_purity::block_shadows_scalar_primitives(&resolved.item_fn.block)
+        {
+            return Err(format!(
+                "edited fn {qual_fn} shadows scalar primitives; failing closed"
+            ));
+        }
+        let Some((_, param_types, ret_ty)) = scalar_fn_sig(&resolved.item_fn) else {
+            return Err(format!(
+                "edited fn {qual_fn} no longer matches C-unwind scalar slot ABI"
+            ));
+        };
+        if param_types.len() != expected_params.len()
+            || !param_types
+                .iter()
+                .zip(expected_params.iter())
+                .all(|(a, b)| a == b)
+            || ret_ty != expected_ret
+        {
+            return Err(format!(
+                "edited fn {qual_fn} scalar signature changed; failing closed"
+            ));
+        }
+        Ok(resolved.item_fn)
+    }
+
+    /// Atomically patch a function slot in-place with a Cranelift or Path B native function pointer.
     pub fn patch(&self, qual_fn_name: &str, ptr: usize) -> Result<(), String> {
+        let is_path_b = self
+            .path_b_ptrs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&ptr);
+        let mut active_path_b = self
+            .active_path_b_fn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active_path_b
+            .as_deref()
+            .is_some_and(|existing| existing != qual_fn_name)
+        {
+            return Err(format!(
+                "cannot patch {qual_fn_name} while a different Path B patch is active; failing closed"
+            ));
+        }
+        let mut active = self
+            .active_patched_fns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if is_path_b && active.iter().any(|f| f != qual_fn_name) {
+            return Err(format!(
+                "cannot activate Path B patch for {qual_fn_name} with another active hot-patched function; failing closed"
+            ));
+        }
         let code = unsafe { (self.patch_slot)(qual_fn_name.as_ptr(), qual_fn_name.len(), ptr) };
         if code == 0 {
+            active.insert(qual_fn_name.to_string());
+            if is_path_b {
+                *active_path_b = Some(qual_fn_name.to_string());
+            }
             Ok(())
         } else {
             Err(format!("unknown patch slot: {qual_fn_name}"))
@@ -1900,10 +2162,10 @@ fn scalar_fn_sig(item_fn: &ItemFn) -> Option<(Vec<String>, Vec<&'static str>, &'
 }
 
 /// Extract `(param_names, param_type_tokens, ret_type_tokens)` for any concrete non-scalar
-/// top-level function (e.g. `&str`, `Result`, structs) so `HotRunner` can hot-patch it via
+/// function (e.g. `&str`, `Result`, structs) so `HotRunner` can hot-patch it via
 /// Path B (real `rustc` / `rustc_codegen_cranelift` dylib) using native Rust `fn(...) -> ...` ABI.
 fn arbitrary_fn_sig(item_fn: &ItemFn) -> Option<(Vec<String>, Vec<String>, String)> {
-    if fn_has_cfg_or_generics(item_fn) {
+    if fn_has_cfg_or_generics(item_fn) || item_fn.sig.variadic.is_some() {
         return None;
     }
     let ret_ty = match &item_fn.sig.output {
@@ -1932,13 +2194,260 @@ fn arbitrary_fn_sig(item_fn: &ItemFn) -> Option<(Vec<String>, Vec<String>, Strin
             _ => return None,
         }
     }
+    // Avoid ambiguous anonymous lifetime elision inside `fn(...) -> ...` pointer casts.
+    if ret_ty.contains("'_")
+        && types
+            .iter()
+            .filter(|t| t.contains('&') || t.contains("'_"))
+            .count()
+            > 1
+    {
+        return None;
+    }
     Some((names, types, ret_ty))
 }
 
+
+fn topo_order_crates(state: &WorkspaceState) -> Vec<String> {
+    let mut order = Vec::with_capacity(state.crates.len());
+    let mut visited = BTreeSet::new();
+    fn visit(
+        name: &str,
+        state: &WorkspaceState,
+        visited: &mut BTreeSet<String>,
+        visiting: &mut BTreeSet<String>,
+        order: &mut Vec<String>,
+    ) {
+        if visited.contains(name) || !visiting.insert(name.to_string()) {
+            return;
+        }
+        if let Some(info) = state.crates.get(name) {
+            for dep in &info.deps {
+                if state.crates.contains_key(dep) {
+                    visit(dep, state, visited, visiting, order);
+                }
+            }
+        }
+        visiting.remove(name);
+        visited.insert(name.to_string());
+        order.push(name.to_string());
+    }
+    let mut visiting = BTreeSet::new();
+    for name in state.crates.keys() {
+        visit(name, state, &mut visited, &mut visiting, &mut order);
+    }
+    order
+}
+
+fn load_and_parse_crate_files(
+    cinfo: &crate::workspace::CrateInfo,
+) -> Result<Vec<(PathBuf, String, syn::File)>, String> {
+    let mut out = Vec::with_capacity(cinfo.rs_files.len());
+    let mut seen = BTreeSet::new();
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(cinfo.rs_files.len() + 1);
+    paths.push(cinfo.src_root.clone());
+    for rs in &cinfo.rs_files {
+        if !cinfo.is_integration_test_file(rs) {
+            paths.push(rs.clone());
+        }
+    }
+    for p in paths {
+        let canon = fs::canonicalize(&p).unwrap_or(p);
+        if !seen.insert(canon.clone()) {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(&canon) else {
+            continue;
+        };
+        if let Ok(parsed) = syn::parse_file(&src) {
+            out.push((canon, src, parsed));
+        }
+    }
+    Ok(out)
+}
+
+fn load_shadow_captures(capture_dir: &Path) -> BTreeMap<String, CapturedRustc> {
+    let mut out = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(capture_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Ok(bytes) = fs::read(&p)
+            && let Ok(cap) = serde_json::from_slice::<CapturedRustc>(&bytes)
+        {
+            out.insert(stem.to_string(), cap);
+        }
+    }
+    out
+}
+
+fn compile_direct_rustc_patch(
+    cap: &CapturedRustc,
+    shadow_root: &Path,
+    backend_key: &str,
+    crate_name: &str,
+    out_dylib: &Path,
+) -> Result<(), String> {
+    let inc_dir = shadow_root
+        .join("target")
+        .join(format!("patch_inc_{backend_key}"))
+        .join(crate_name);
+    fs::create_dir_all(&inc_dir).map_err(|e| format!("create patch_inc dir: {e}"))?;
+    if let Some(parent) = out_dylib.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create patch out dir: {e}"))?;
+    }
+
+    let mut args = Vec::with_capacity(cap.args.len() + 12);
+    let mut i = 0usize;
+    let mut ext_buf = String::with_capacity(128);
+    while i < cap.args.len() {
+        let a = &cap.args[i];
+        if matches!(
+            a.as_str(),
+            "--crate-type" | "--emit" | "-o" | "--out-dir" | "--error-format" | "--json"
+        ) {
+            i += 2;
+            continue;
+        }
+        if a == "-C"
+            && let Some(next) = cap.args.get(i + 1)
+            && (next.starts_with("incremental=")
+                || next.starts_with("opt-level=")
+                || next.starts_with("debuginfo=")
+                || next.starts_with("codegen-units=")
+                || next.starts_with("extra-filename=")
+                || next.starts_with("metadata="))
+        {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--emit=")
+            || a.starts_with("-Cincremental=")
+            || a.starts_with("-Copt-level=")
+            || a.starts_with("-Cdebuginfo=")
+            || a.starts_with("-Ccodegen-units=")
+            || a.starts_with("-Cextra-filename=")
+            || a.starts_with("-Cmetadata=")
+        {
+            i += 1;
+            continue;
+        }
+        if a == "--extern"
+            && let Some(ext) = cap.args.get(i + 1)
+        {
+            args.push("--extern".to_string());
+            if let Some((k, p)) = ext.split_once('=')
+                && let Some(stem) = p.strip_suffix(".rmeta")
+            {
+                ext_buf.clear();
+                ext_buf.push_str(stem);
+                ext_buf.push_str(".rlib");
+                let abs_cand = if Path::new(&ext_buf).is_absolute() {
+                    PathBuf::from(&ext_buf)
+                } else {
+                    cap.cwd.join(&ext_buf)
+                };
+                if abs_cand.is_file() {
+                    let mut rep = String::with_capacity(k.len() + 1 + ext_buf.len());
+                    rep.push_str(k);
+                    rep.push('=');
+                    rep.push_str(&ext_buf);
+                    args.push(rep);
+                    i += 2;
+                    continue;
+                }
+            }
+            args.push(ext.clone());
+            i += 2;
+            continue;
+        }
+        args.push(a.clone());
+        i += 1;
+    }
+
+    args.push("--crate-type".into());
+    args.push("cdylib".into());
+    args.push("--emit=link".into());
+    args.push("-C".into());
+    args.push("opt-level=0".into());
+    args.push("-C".into());
+    args.push("debuginfo=0".into());
+    args.push("-C".into());
+    args.push("codegen-units=256".into());
+    args.push("-C".into());
+    args.push(format!("incremental={}", inc_dir.display()));
+    args.push("-o".into());
+    args.push(out_dylib.display().to_string());
+
+    let mut cmd = Command::new(&cap.rustc);
+    cmd.args(&args).current_dir(&cap.cwd).env_clear();
+    for (k, v) in &cap.env {
+        cmd.env(k, v);
+    }
+    crate::check::apply_cached_macos_sdkroot(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("spawn direct rustc patch: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "direct rustc patch failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn write_if_changed(dst: &Path, contents: &str) -> Result<(), String> {
+    if fs::read_to_string(dst).ok().as_deref() == Some(contents) {
+        return Ok(());
+    }
+    fs::write(dst, contents).map_err(|e| format!("write {}: {e}", dst.display()))
+}
+
+fn write_shadow_rs_file(
+    rs: &Path,
+    src_dir: &Path,
+    dst_lib_dir: &Path,
+    override_contents: Option<&str>,
+) -> Result<(), String> {
+    let canon_src_dir = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
+    let rel_opt = rs
+        .strip_prefix(src_dir)
+        .or_else(|_| rs.strip_prefix(&canon_src_dir))
+        .ok();
+    let dst_file = if let Some(rel) = rel_opt {
+        dst_lib_dir.join(rel)
+    } else if let Some(fname) = rs.file_name() {
+        dst_lib_dir.join(fname)
+    } else {
+        return Ok(());
+    };
+    if let Some(parent) = dst_file.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create shadow dir: {e}"))?;
+    }
+    if let Some(contents) = override_contents {
+        write_if_changed(&dst_file, contents)
+    } else if let Ok(raw) = fs::read_to_string(rs) {
+        write_if_changed(&dst_file, &raw)
+    } else {
+        fs::copy(rs, &dst_file)
+            .map(|_| ())
+            .map_err(|e| format!("copy shadow {}: {e}", dst_file.display()))
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn transform_crate_lib(
     crate_name: &str,
-    lib_name: &str,
+    _lib_name: &str,
     source: &str,
     patch_arms: &mut Vec<String>,
     test_arms: &mut Vec<String>,
@@ -1947,225 +2456,45 @@ fn transform_crate_lib(
     register_tests: bool,
 ) -> Result<String, String> {
     let file = syn::parse_file(source).map_err(|e| format!("parse {crate_name}: {e}"))?;
-    let shadows_scalar = crate::test_purity::file_shadows_scalar_primitives(&file);
-    let mut out = String::new();
-
-    // Count top-level function occurrences by bare name so duplicate `#[cfg]`-gated names
-    // never emit colliding `CARNAGE_SLOT_*` statics or match arms.
-    let mut fn_name_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    for item in &file.items {
-        if let Item::Fn(f) = item {
-            *fn_name_counts.entry(f.sig.ident.to_string()).or_insert(0) += 1;
-        }
-    }
-
-    for attr in &file.attrs {
-        out.push_str(&attr.to_token_stream().to_string());
-        out.push('\n');
-    }
-
-    let mut test_mod_idx = 0usize;
-
-    for item in &file.items {
-        match item {
-            Item::Fn(item_fn)
-                if item_fn.sig.unsafety.is_none()
-                    && item_fn.sig.abi.is_none()
-                    && fn_name_counts.get(&item_fn.sig.ident.to_string()).copied() == Some(1)
-                    && check_fn_isolation_eligibility(item_fn).is_ok() =>
-            {
-                let fn_slot_spec = if !shadows_scalar
-                    && let Some((params, param_types, ret_ty)) = scalar_fn_sig(item_fn)
-                {
-                    Some((
-                        params,
-                        param_types.into_iter().map(str::to_string).collect::<Vec<_>>(),
-                        ret_ty.to_string(),
-                        "extern \"C-unwind\" fn",
-                    ))
-                } else if let Some((params, param_types, ret_ty)) = arbitrary_fn_sig(item_fn) {
-                    Some((params, param_types, ret_ty, "fn"))
-                } else {
-                    None
-                };
-                if let Some((params, param_types, ret_ty, fn_abi)) = fn_slot_spec {
-                    let fn_name = item_fn.sig.ident.to_string();
-                    let slot_ident = format!("CARNAGE_SLOT_{}__{}", lib_name, fn_name);
-                    let qual_key = format!("{crate_name}::{fn_name}");
-                    patchable_fns.insert(qual_key.clone());
-
-                    let arg_types = param_types.join(", ");
-                    let arg_names = params.join(", ");
-
-                    out.push_str(&format!(
-                        "#[doc(hidden)]\n#[allow(non_upper_case_globals, missing_docs, dead_code)]\npub static {slot_ident}: ::core::sync::atomic::AtomicUsize = ::core::sync::atomic::AtomicUsize::new(0);\n"
-                    ));
-                    let has_inline_attr = item_fn.attrs.iter().any(|a| a.path().is_ident("inline"));
-                    if !has_inline_attr {
-                        out.push_str("#[inline(never)]\n");
-                    }
-                    for attr in &item_fn.attrs {
-                        out.push_str(&attr.to_token_stream().to_string());
-                        out.push('\n');
-                    }
-                    let vis_str = item_fn.vis.to_token_stream().to_string();
-                    let sig_str = item_fn.sig.to_token_stream().to_string();
-                    let body_stmts: String = item_fn
-                        .block
-                        .stmts
-                        .iter()
-                        .map(|s| s.to_token_stream().to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-
-                    out.push_str(&format!(
-                        "{vis_str} {sig_str} {{\n    let __carnage_p = {slot_ident}.load(::core::sync::atomic::Ordering::Relaxed);\n    if __carnage_p != 0 {{\n        #[allow(unsafe_code)]\n        let __carnage_f: {fn_abi}({arg_types}) -> {ret_ty} = unsafe {{ ::core::mem::transmute(__carnage_p) }};\n        return __carnage_f({arg_names});\n    }}\n    {body_stmts}\n}}\n"
-                    ));
-
-                    patch_arms.push(format!(
-                        "        \"{qual_key}\" => {{ {lib_name}::{slot_ident}.store(fn_ptr, Ordering::Release); 0 }}"
-                    ));
-                    continue;
-                }
-                out.push_str(&item.to_token_stream().to_string());
-                out.push('\n');
-            }
-            Item::Mod(item_mod)
-                if register_tests && crate::test_purity::mod_impurity(&file, item_mod).is_none() =>
-            {
-                // Expose each pure inline #[cfg(test)] mod as a uniquely named pub mod __carnage_tests_<idx>.
-                let mod_name = item_mod.ident.to_string();
-                let carnage_mod = format!("__carnage_tests_{test_mod_idx}");
-                test_mod_idx += 1;
-                if let Some((_, sub_items)) = &item_mod.content {
-                    out.push_str("#[doc(hidden)]\n#[allow(missing_docs, dead_code, unused_imports, unused_macros, unused_variables)]\n");
-                    for attr in &item_mod.attrs {
-                        if !crate::test_purity::is_cfg_test_attr(attr) {
-                            out.push_str(&attr.to_token_stream().to_string());
-                            out.push('\n');
-                        }
-                    }
-                    out.push_str(&format!("pub mod {carnage_mod} {{\n"));
-                    for sub in sub_items {
-                        if let Item::Fn(tf) = sub
-                            && crate::test_purity::test_fn_body_impurity(tf).is_none()
-                        {
-                            let tname = tf.sig.ident.to_string();
-                            let qual_test = format!("{crate_name}::{mod_name}::{tname}");
-                            registered_tests.insert(qual_test.clone());
-                            test_arms.push(format!(
-                                "            \"{qual_test}\" => {{ {lib_name}::{carnage_mod}::{tname}(); }}"
-                            ));
-                            out.push_str("    #[doc(hidden)]\n    #[allow(missing_docs, dead_code)]\n");
-                            for attr in &tf.attrs {
-                                if !attr.path().is_ident("test") {
-                                    out.push_str("    ");
-                                    out.push_str(&attr.to_token_stream().to_string());
-                                    out.push('\n');
-                                }
-                            }
-                            let sig_str = tf.sig.to_token_stream().to_string();
-                            let blk_str = tf.block.to_token_stream().to_string();
-                            out.push_str(&format!("    pub {sig_str} {blk_str}\n"));
-                            continue;
-                        }
-                        out.push_str("    ");
-                        out.push_str(&sub.to_token_stream().to_string());
-                        out.push('\n');
-                    }
-                    out.push_str("}\n");
-                }
-            }
-            Item::Mod(item_mod) if item_mod.attrs.iter().any(crate::test_purity::is_cfg_test_attr) => {
-                out.push_str("#[allow(dead_code, unused_imports, unused_macros, unused_variables, missing_docs)]\n");
-                out.push_str(&item_mod.to_token_stream().to_string());
-                out.push('\n');
-            }
-            Item::Fn(item_fn)
-                if item_fn.attrs.iter().any(|a| {
-                    a.path().is_ident("test") || crate::test_purity::is_cfg_test_attr(a)
-                }) =>
-            {
-                out.push_str("#[allow(dead_code, unused_variables, missing_docs)]\n");
-                out.push_str(&item_fn.to_token_stream().to_string());
-                out.push('\n');
-            }
-            other => {
-                out.push_str(&other.to_token_stream().to_string());
-                out.push('\n');
-            }
-        }
-    }
-
-    Ok(out)
-}
-
-fn has_cfg_attr_guard(attrs: &[syn::Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
-}
-
-fn search_fn_in_items(items: &[Item], mod_segs: &[&str], bare: &str) -> Result<ItemFn, String> {
-    if mod_segs.is_empty() {
-        let mut found: Option<ItemFn> = None;
-        for item in items {
-            if let Item::Fn(f) = item
-                && f.sig.ident == bare
-            {
-                if has_cfg_attr_guard(&f.attrs) {
-                    return Err(format!("fn {bare} is #[cfg]-gated"));
-                }
-                if found.is_some() {
-                    return Err(format!("ambiguous duplicate fn {bare}"));
-                }
-                found = Some(f.clone());
-            }
-        }
-        return found.ok_or_else(|| format!("fn {bare} not found"));
-    }
-    let mut matched_mod: Option<&[Item]> = None;
-    for item in items {
-        if let Item::Mod(m) = item
-            && m.ident == mod_segs[0]
-        {
-            if has_cfg_attr_guard(&m.attrs) {
-                return Err(format!("mod {} is #[cfg]-gated", mod_segs[0]));
-            }
-            let Some((_, sub)) = &m.content else {
-                return Err(format!("mod {} is out-of-line", mod_segs[0]));
-            };
-            if matched_mod.is_some() {
-                return Err(format!("ambiguous duplicate mod {}", mod_segs[0]));
-            }
-            matched_mod = Some(sub.as_slice());
-        }
-    }
-    let sub = matched_mod.ok_or_else(|| format!("mod {} not found", mod_segs[0]))?;
-    search_fn_in_items(sub, &mod_segs[1..], bare)
-}
-
-pub fn find_item_fn_in_file(path: &Path, target_fn_name: &str) -> Result<ItemFn, String> {
-    let src = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let file = syn::parse_file(&src).map_err(|e| format!("parse {}: {e}", path.display()))?;
-    if crate::test_purity::file_shadows_scalar_primitives(&file) {
-        return Err("file shadows primitive scalar type name".into());
-    }
-    let segs: Vec<&str> = target_fn_name.split("::").collect();
-    let Some((&bare, prefix)) = segs.split_last() else {
-        return Err(format!("empty target fn name: {target_fn_name}"));
+    let virtual_root = PathBuf::from("__carnage_virtual__/src/lib.rs");
+    let purity = if register_tests {
+        CratePurityGraph::analyze(&[(virtual_root.clone(), &file)], &BTreeSet::new())
+    } else {
+        // Force test rejection when caller requests `register_tests = false`.
+        let mut forced = BTreeSet::new();
+        forced.insert("__forced_impure__".to_string());
+        CratePurityGraph::analyze(&[], &forced)
     };
-    if prefix.len() <= 1 {
-        return search_fn_in_items(&file.items, &[], bare);
+    let parsed_files = vec![(virtual_root.clone(), source.to_string(), file)];
+    let before_p = patchable_fns.len();
+    let before_t = registered_tests.len();
+    let mut local_tests = BTreeSet::new();
+    let mut local_abis = BTreeMap::new();
+    let res = instrument_crate_tree(
+        crate_name,
+        &virtual_root,
+        &parsed_files,
+        &purity,
+        patchable_fns,
+        &mut local_abis,
+        if register_tests {
+            registered_tests
+        } else {
+            &mut local_tests
+        },
+    )?;
+    if patchable_fns.len() > before_p {
+        patch_arms.push(format!("{crate_name}::__carnage_patch_crate"));
     }
-    let after_crate = &prefix[1..];
-    let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let is_submod_file = !matches!(file_stem, "lib" | "main" | "mod" | "");
-    if is_submod_file && after_crate.last().copied() == Some(file_stem) {
-        return search_fn_in_items(&file.items, &[], bare);
+    if register_tests && registered_tests.len() > before_t {
+        for t in registered_tests.iter() {
+            test_arms.push(t.clone());
+        }
     }
-    search_fn_in_items(&file.items, after_crate, bare)
+    res.files
+        .get(&virtual_root)
+        .cloned()
+        .ok_or_else(|| format!("missing transformed output for {crate_name}"))
 }
 
 /// Symlink non-member top-level workspace directories (e.g. `third_party/`) into the shadow
@@ -2201,1257 +2530,4 @@ fn symlink_root_assets(ws_root: &Path, shadow_root: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sanitize_member_manifest_strips_non_lib_targets() {
-        let raw = r#"[package]
-name = "exec"
-version = "0.1.0"
-edition = "2021"
-
-[[example]]
-name = "digests"
-path = "examples/digests.rs"
-
-[[bench]]
-name = "perf"
-
-[[bin]]
-name = "exec-cli"
-
-[[test]]
-name = "integration"
-
-[dependencies]
-label = { path = "../label" }
-"#;
-        let out = sanitize_member_manifest(raw);
-        assert!(out.contains("autobins = false"));
-        assert!(out.contains("autoexamples = false"));
-        assert!(out.contains("autotests = false"));
-        assert!(out.contains("autobenches = false"));
-        assert!(!out.contains("[[example]]"));
-        assert!(!out.contains("digests"));
-        assert!(!out.contains("[[bench]]"));
-        assert!(!out.contains("[[bin]]"));
-        assert!(!out.contains("[[test]]"));
-        assert!(out.contains("[dependencies]"));
-        assert!(out.contains("label = { path = \"../label\" }"));
-    }
-
-    #[test]
-    fn sanitize_member_manifest_strips_root_workspace_and_default_run() {
-        let raw = r#"[workspace]
-members = [".", "fast-jpeg"]
-resolver = "2"
-
-[package]
-name = "spacetime"
-version = "0.1.0"
-edition = "2021"
-default-run = "spacetime"
-
-[dependencies]
-serde = "1"
-
-[profile.release]
-debug = "line-tables-only"
-
-[patch.crates-io]
-block = { path = "third_party/block" }
-"#;
-        let out = sanitize_member_manifest(raw);
-        assert!(out.contains("autobins = false"));
-        assert!(!out.contains("[workspace]"));
-        assert!(!out.contains("default-run"));
-        assert!(!out.contains("[profile.release]"));
-        assert!(!out.contains("[patch.crates-io]"));
-        assert!(out.contains("serde = \"1\""));
-    }
-
-    #[test]
-    fn copy_src_assets_preserves_nested_json_files() {
-        let base = std::env::temp_dir().join(format!("carnage_assets_{}", std::process::id()));
-        let src = base.join("src");
-        let dst = base.join("dst");
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(src.join("nested")).unwrap();
-        fs::create_dir_all(&dst).unwrap();
-        fs::write(src.join("flags.json"), "{}").unwrap();
-        fs::write(src.join("nested/data.txt"), "hello").unwrap();
-        fs::write(src.join("lib.rs"), "pub fn f() {}").unwrap();
-
-        copy_src_assets(&src, &dst);
-
-        assert!(dst.join("flags.json").exists());
-        assert!(dst.join("nested/data.txt").exists());
-        assert!(!dst.join("lib.rs").exists());
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn transform_instruments_u64_i32_bool_and_preserves_pub_vis() {
-        let src = "pub fn is_valid(x: u64, y: i32) -> bool { x > 0 && y >= 0 }\n";
-        let mut patch_arms = Vec::new();
-        let mut test_arms = Vec::new();
-        let mut patchable = BTreeSet::new();
-        let mut tests = BTreeSet::new();
-        let out = transform_crate_lib(
-            "demo",
-            "demo",
-            src,
-            &mut patch_arms,
-            &mut test_arms,
-            &mut patchable,
-            &mut tests,
-            true,
-        )
-        .unwrap();
-        assert!(patchable.contains("demo::is_valid"));
-        assert!(out.contains("pub fn is_valid"));
-        assert!(out.contains("extern \"C-unwind\" fn(u64, i32) -> bool"));
-        assert!(out.contains("Ordering::Relaxed"));
-        assert!(patch_arms[0].contains("Ordering::Release"));
-    }
-
-    #[test]
-    fn transform_preserves_cfg_test_struct_fields_for_workspace_wrapper() {
-        let src = r#"
-pub struct Waits {
-    #[cfg(test)]
-    pub lane_locks: usize,
-}
-/// Symlink non-member top-level workspace directories (e.g. `third_party/`) into the shadow
-/// workspace root so `include_dir!("$CARGO_MANIFEST_DIR/../../...")` resolves cleanly.
-fn symlink_root_assets(ws_root: &Path, shadow_root: &Path) {
-    let Ok(entries) = fs::read_dir(ws_root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if matches!(
-            name_str.as_ref(),
-            "target" | ".git" | ".carnage" | "local" | "Cargo.toml" | "Cargo.lock"
-        ) {
-            continue;
-        }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() {
-            continue;
-        }
-        let dst = shadow_root.join(&name);
-        if dst.symlink_metadata().is_ok() {
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            let _ = std::os::unix::fs::symlink(entry.path(), &dst);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn reads_cfg_test_field() {
-        let w = Waits { lane_locks: 1 };
-        assert_eq!(w.lane_locks, 1);
-    }
-}
-"#;
-        let mut patch_arms = Vec::new();
-        let mut test_arms = Vec::new();
-        let mut patchable = BTreeSet::new();
-        let mut tests = BTreeSet::new();
-        let out = transform_crate_lib(
-            "engine",
-            "engine",
-            src,
-            &mut patch_arms,
-            &mut test_arms,
-            &mut patchable,
-            &mut tests,
-            true,
-        )
-        .unwrap();
-        assert!(out.contains("lane_locks"));
-        assert!(tests.contains("engine::tests::reads_cfg_test_field"));
-    }
-
-    #[test]
-    fn symlink_root_assets_links_third_party_and_skips_excluded() {
-        let base = std::env::temp_dir().join(format!(
-            "carnage_symlink_assets_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let ws = base.join("ws");
-        let shadow = base.join("shadow");
-        fs::create_dir_all(ws.join("third_party/builtins_bzl")).unwrap();
-        fs::write(ws.join("third_party/builtins_bzl/a.bzl"), "# bzl").unwrap();
-        for excluded in ["target", ".git", ".carnage", "local"] {
-            fs::create_dir_all(ws.join(excluded)).unwrap();
-        }
-        fs::create_dir_all(ws.join("crates")).unwrap();
-        fs::write(ws.join("Cargo.toml"), "[workspace]\n").unwrap();
-        fs::write(ws.join("Cargo.lock"), "").unwrap();
-
-        fs::create_dir_all(shadow.join("crates")).unwrap();
-        fs::write(shadow.join("Cargo.toml"), "[workspace]\n").unwrap();
-
-        symlink_root_assets(&ws, &shadow);
-
-        assert!(shadow.join("third_party/builtins_bzl/a.bzl").exists());
-        assert!(!shadow.join("target").exists());
-        assert!(!shadow.join(".git").exists());
-        assert!(!shadow.join(".carnage").exists());
-        assert!(!shadow.join("local").exists());
-        assert!(!shadow.join("Cargo.lock").exists());
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn sanitize_member_manifest_merges_non_cyclic_dev_deps_and_skips_cycles() {
-        let raw = r#"[package]
-name = "analysis"
-version = "0.1.0"
-
-[dependencies]
-label = { path = "../label" }
-
-[dev-dependencies]
-modules = { path = "../modules" }
-label = { path = "../label" }
-cyclic_parent = { path = "../cyclic_parent" }
-"#;
-        let mut cyclic = BTreeSet::new();
-        cyclic.insert("analysis".to_string());
-        cyclic.insert("cyclic_parent".to_string());
-
-        let out = sanitize_member_manifest_with_dev_deps(raw, &cyclic);
-        assert!(out.contains("modules = { path = \"../modules\" }"));
-        assert!(!out.contains("[dev-dependencies]"));
-        assert!(!out.contains("cyclic_parent"));
-        // `label` must not be duplicated
-        assert_eq!(out.matches("label =").count(), 1);
-    }
-
-    #[test]
-    fn transform_instruments_str_and_result_with_native_rust_fn_abi() {
-        let src = "pub fn check_target_name(name: &str) -> Result<(), String> { if name.is_empty() { Err(\"empty\".into()) } else { Ok(()) } }\n";
-        let mut patch_arms = Vec::new();
-        let mut test_arms = Vec::new();
-        let mut patchable = BTreeSet::new();
-        let mut tests = BTreeSet::new();
-        let out = transform_crate_lib(
-            "label",
-            "label",
-            src,
-            &mut patch_arms,
-            &mut test_arms,
-            &mut patchable,
-            &mut tests,
-            true,
-        )
-        .unwrap();
-        assert!(patchable.contains("label::check_target_name"));
-        assert!(out.contains("#[inline(never)]"));
-        assert!(out.contains("CARNAGE_SLOT_label__check_target_name"));
-        assert!(out.contains("let __carnage_f: fn(& str) -> Result < () , String >"));
-        assert!(out.contains("Ordering::Relaxed"));
-    }
-
-    #[test]
-    fn transform_does_not_duplicate_inline_never() {
-        let src = "#[inline(never)]\npub fn keep_once(x: i64) -> i64 { x + 1 }\n";
-        let mut patch_arms = Vec::new();
-        let mut test_arms = Vec::new();
-        let mut patchable = BTreeSet::new();
-        let mut tests = BTreeSet::new();
-        let out = transform_crate_lib(
-            "demo",
-            "demo",
-            src,
-            &mut patch_arms,
-            &mut test_arms,
-            &mut patchable,
-            &mut tests,
-            true,
-        )
-        .unwrap();
-        assert_eq!(out.matches("inline").count(), 1);
-    }
-
-    #[test]
-    fn transform_preserves_crate_attrs_and_dedups_multiple_cfg_test_mods() {
-        let src = r#"
-#![forbid(unsafe_code)]
-pub fn add(a: i64, b: i64) -> i64 { a + b }
-#[cfg(test)]
-mod tests_a {
-    #[test]
-    fn t1() {}
-}
-#[cfg(test)]
-mod tests_b {
-    #[test]
-    fn t2() {}
-}
-"#;
-        let mut patch_arms = Vec::new();
-        let mut test_arms = Vec::new();
-        let mut patchable = BTreeSet::new();
-        let mut tests = BTreeSet::new();
-        let out = transform_crate_lib(
-            "label",
-            "label",
-            src,
-            &mut patch_arms,
-            &mut test_arms,
-            &mut patchable,
-            &mut tests,
-            true,
-        )
-        .unwrap();
-        assert!(out.contains("forbid"));
-        assert!(out.contains("pub mod __carnage_tests_0"));
-        assert!(out.contains("pub mod __carnage_tests_1"));
-        assert!(tests.contains("label::tests_a::t1"));
-        assert!(tests.contains("label::tests_b::t2"));
-    }
-
-    #[test]
-    fn resolve_patch_fn_path_supports_submodules_and_fails_closed_on_private() {
-        let base = std::env::temp_dir().join(format!(
-            "carnage_resolve_patch_path_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        fs::write(
-            base.join("ext.rs"),
-            "pub fn parse_len(s: &str) -> usize { s.len() }\nfn hidden_ext() -> usize { 0 }\n",
-        )
-        .unwrap();
-
-        let lib_src = r#"
-fn root_fn(s: &str) -> usize { s.len() }
-mod sub {
-    pub fn public_sub(s: &str) -> usize { s.len() }
-    pub(crate) fn crate_sub(s: &str) -> usize { s.len() }
-    pub(super) fn super_sub(s: &str) -> usize { s.len() }
-    fn private_sub(s: &str) -> usize { s.len() }
-    pub mod nested {
-        pub fn deep_pub(s: &str) -> usize { s.len() }
-    }
-    mod private_nested {
-        pub fn unreachable(s: &str) -> usize { s.len() }
-    }
-}
-mod ext;
-"#;
-
-        assert_eq!(
-            resolve_patch_fn_path("demo", lib_src, &base, "demo::root_fn").unwrap(),
-            "crate::root_fn"
-        );
-        assert_eq!(
-            resolve_patch_fn_path("demo", lib_src, &base, "demo::sub::public_sub").unwrap(),
-            "crate::sub::public_sub"
-        );
-        assert_eq!(
-            resolve_patch_fn_path("demo", lib_src, &base, "demo::sub::crate_sub").unwrap(),
-            "crate::sub::crate_sub"
-        );
-        assert_eq!(
-            resolve_patch_fn_path("demo", lib_src, &base, "demo::sub::super_sub").unwrap(),
-            "crate::sub::super_sub"
-        );
-        assert_eq!(
-            resolve_patch_fn_path("demo", lib_src, &base, "demo::sub::nested::deep_pub").unwrap(),
-            "crate::sub::nested::deep_pub"
-        );
-        assert_eq!(
-            resolve_patch_fn_path("demo", lib_src, &base, "demo::ext::parse_len").unwrap(),
-            "crate::ext::parse_len"
-        );
-
-        // Private submodule fns, private intermediate mods, and wrong-crate paths must fail closed.
-        assert!(resolve_patch_fn_path("demo", lib_src, &base, "demo::sub::private_sub").is_err());
-        assert!(
-            resolve_patch_fn_path("demo", lib_src, &base, "demo::sub::private_nested::unreachable")
-                .is_err()
-        );
-        assert!(resolve_patch_fn_path("demo", lib_src, &base, "demo::ext::hidden_ext").is_err());
-        assert!(resolve_patch_fn_path("demo", lib_src, &base, "other::root_fn").is_err());
-        assert!(resolve_patch_fn_path("demo", lib_src, &base, "demo::missing").is_err());
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn compile_rustc_patch_compiles_str_fn_and_submodule_fn_into_callable_pointers() {
-        let base = std::env::temp_dir().join(format!(
-            "carnage_rustc_patch_e2e_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let crate_src = base.join("crates/patch_demo/src");
-        fs::create_dir_all(&crate_src).unwrap();
-
-        fs::write(
-            base.join("Cargo.toml"),
-            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/patch_demo\"]\n",
-        )
-        .unwrap();
-        fs::write(
-            base.join("crates/patch_demo/Cargo.toml"),
-            "[package]\nname = \"patch_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        )
-        .unwrap();
-        let initial_lib = r#"
-pub fn count_chars(s: &str) -> usize {
-    s.len()
-}
-
-pub mod sub {
-    pub fn trimmed_len(s: &str) -> usize {
-        s.trim().len()
-    }
-    #[allow(dead_code)]
-    fn private_helper(s: &str) -> usize {
-        s.len()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn check_count() {
-        assert_eq!(count_chars("hello"), 5);
-    }
-}
-"#;
-        fs::write(crate_src.join("lib.rs"), initial_lib).unwrap();
-
-        let state = WorkspaceState::discover(&base).unwrap();
-        let mut hr = HotRunner::build_and_load(&state).unwrap();
-        assert!(hr.patchable_fns.contains("patch_demo::count_chars"));
-        assert!(hr.run_test("patch_demo::tests::check_count").unwrap());
-
-        // Verify shadow workspace Cargo.toml applies `-O1` harness + `-O2` deps profile split.
-        let shadow_toml_path = crate::workspace::ensure_cache_dir(&state.root)
-            .unwrap()
-            .join("hot_runner")
-            .join("Cargo.toml");
-        let shadow_toml = fs::read_to_string(&shadow_toml_path).unwrap();
-        assert!(shadow_toml.contains("[profile.dev]\nopt-level = 1"));
-        assert!(shadow_toml.contains("[profile.dev.package.\"*\"]\nopt-level = 2"));
-        assert!(!shadow_toml.contains("__brs_"));
-
-        // Edit root `&str -> usize` body and hot-patch via `compile_rustc_patch`.
-        let edited_lib = initial_lib.replace("s.len()", "s.len() + 10");
-        fs::write(crate_src.join("lib.rs"), edited_lib).unwrap();
-
-        let ptr = hr
-            .compile_rustc_patch(&state, "patch_demo", "patch_demo::count_chars")
-            .unwrap();
-        assert_ne!(ptr, 0);
-        let shadow_toml_after_patch = fs::read_to_string(&shadow_toml_path).unwrap();
-        assert!(
-            shadow_toml_after_patch
-                .contains("[profile.dev.package.__carnage_patch]\nopt-level = 0")
-        );
-        let patched_fn: fn(&str) -> usize = unsafe { std::mem::transmute(ptr) };
-        assert_eq!(patched_fn("hello"), 15);
-
-        // Patching the live slot makes the warm test observe the new implementation immediately.
-        hr.patch("patch_demo::count_chars", ptr).unwrap();
-        assert!(!hr.run_test("patch_demo::tests::check_count").unwrap());
-
-        // Also verify concrete function inside a submodule compiles and returns a callable pointer.
-        let sub_ptr = hr
-            .compile_rustc_patch(&state, "patch_demo", "patch_demo::sub::trimmed_len")
-            .unwrap();
-        assert_ne!(sub_ptr, 0);
-        let sub_fn: fn(&str) -> usize = unsafe { std::mem::transmute(sub_ptr) };
-        assert_eq!(sub_fn("  hi  "), 2);
-
-        // Private submodule function must fail closed cleanly.
-        assert!(
-            hr.compile_rustc_patch(&state, "patch_demo", "patch_demo::sub::private_helper")
-                .is_err()
-        );
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn hot_runner_rustflags_disables_bitcode_and_caps_lints_on_dev_builds() {
-        assert_eq!(
-            hot_runner_rustflags(false),
-            "-C embed-bitcode=no --cap-lints=allow"
-        );
-        assert_eq!(
-            hot_runner_rustflags(true),
-            "-Z codegen-backend=cranelift -C embed-bitcode=no --cap-lints=allow"
-        );
-    }
-
-    #[test]
-    fn transform_rejects_result_should_panic_ignore_async_and_unsafe_tests() {
-        let src = r#"
-pub fn f() -> u64 { 1 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plain_ok() {
-        assert_eq!(f(), 1);
-    }
-
-    #[test]
-    fn returns_result() -> Result<(), &'static str> {
-        if f() == 1 { Ok(()) } else { Err("wrong") }
-    }
-
-    #[test]
-    #[should_panic]
-    fn expects_panic() {
-        panic!("boom");
-    }
-
-    #[test]
-    #[ignore]
-    fn ignored_test() {
-        assert_eq!(f(), 1);
-    }
-
-    #[test]
-    async fn async_test() {
-        assert_eq!(f(), 1);
-    }
-
-    #[test]
-    unsafe fn unsafe_test() {
-        assert_eq!(f(), 1);
-    }
-}
-"#;
-        let mut patch_arms = Vec::new();
-        let mut test_arms = Vec::new();
-        let mut patchable = BTreeSet::new();
-        let mut tests = BTreeSet::new();
-        let _out = transform_crate_lib(
-            "demo",
-            "demo",
-            src,
-            &mut patch_arms,
-            &mut test_arms,
-            &mut patchable,
-            &mut tests,
-            true,
-        )
-        .unwrap();
-        assert_eq!(
-            tests,
-            BTreeSet::from(["demo::tests::plain_ok".to_string()]),
-            "only plain synchronous unit-returning #[test] fns may register in HotRunner: {tests:?}"
-        );
-        assert_eq!(test_arms.len(), 1);
-    }
-
-    #[test]
-    fn build_shadow_rustflags_preserves_user_flags_and_fails_closed_on_conflicts() {
-        assert_eq!(
-            build_shadow_rustflags(false, None, None).unwrap(),
-            ShadowRustflags::Rustflags("-C embed-bitcode=no --cap-lints=allow".into())
-        );
-        assert_eq!(
-            build_shadow_rustflags(false, Some("--cfg audit"), None).unwrap(),
-            ShadowRustflags::Rustflags("--cfg audit -C embed-bitcode=no --cap-lints=allow".into())
-        );
-        assert_eq!(
-            build_shadow_rustflags(false, Some("-D warnings -F unsafe_code"), None).unwrap(),
-            ShadowRustflags::Rustflags(
-                "-D warnings -F unsafe_code -C embed-bitcode=no --cap-lints=allow".into()
-            )
-        );
-        assert_eq!(
-            build_shadow_rustflags(true, Some("--cfg audit"), None).unwrap(),
-            ShadowRustflags::Rustflags(
-                "--cfg audit -Z codegen-backend=cranelift -C embed-bitcode=no --cap-lints=allow"
-                    .into()
-            )
-        );
-        assert_eq!(
-            build_shadow_rustflags(false, Some("--ignored"), Some("--cfg\x1faudit")).unwrap(),
-            ShadowRustflags::EncodedRustflags(
-                "--cfg\x1faudit\x1f-C\x1fembed-bitcode=no\x1f--cap-lints=allow".into()
-            )
-        );
-        assert!(
-            build_shadow_rustflags(false, None, Some("--cfg\x1faudit\x1f-Cembed-bitcode=yes"))
-                .is_err()
-        );
-        assert!(
-            build_shadow_rustflags(false, None, Some("-Z\x1fcodegen-backend=llvm")).is_err()
-        );
-        assert!(build_shadow_rustflags(false, Some("-C lto=fat"), None).is_err());
-        assert!(build_shadow_rustflags(false, Some("-C panic=abort"), None).is_err());
-        assert!(build_shadow_rustflags(false, Some("-Cpanic=abort"), None).is_err());
-        assert!(
-            build_shadow_rustflags(false, None, Some("-C\x1fpanic=abort")).is_err()
-        );
-        assert!(build_shadow_rustflags(false, Some("--cap-lints=deny"), None).is_err());
-        assert!(toml_sets_dev_panic_abort("[profile.dev]\npanic = \"abort\"\n"));
-        assert!(toml_sets_dev_panic_abort("profile.dev.panic = \"abort\"\n"));
-        assert!(toml_sets_dev_panic_abort("profile.test.panic = 'abort'\n"));
-        assert!(!toml_sets_dev_panic_abort("[profile.release]\npanic = \"abort\"\n"));
-    }
-
-    #[test]
-    fn cargo_config_rustflags_fails_closed_for_shadow_builds() {
-        #[allow(clippy::disallowed_types)]
-        let uniq = format!(
-            "carnage_cfg_rustflags_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let ws = std::env::temp_dir().join(&uniq);
-        fs::create_dir_all(ws.join(".cargo")).unwrap();
-        fs::create_dir_all(ws.join("src")).unwrap();
-        fs::write(
-            ws.join("Cargo.toml"),
-            "[package]\nname = \"cfg_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        )
-        .unwrap();
-        fs::write(ws.join("src/lib.rs"), "pub fn f() -> u64 { 1 }\n").unwrap();
-
-        // 1. `[build] rustflags` in `.cargo/config.toml` must fail closed.
-        let cfg_path = ws.join(".cargo/config.toml");
-        fs::write(&cfg_path, "[build]\nrustflags = [\"--cfg\", \"audit\"]\n").unwrap();
-        assert_eq!(
-            find_cargo_config_rustflags(&ws).as_deref(),
-            Some(fs::canonicalize(&cfg_path).unwrap().as_path())
-        );
-        let state = WorkspaceState::discover(&ws).unwrap();
-        let err = HotRunner::build_and_load(&state)
-            .err()
-            .expect("HotRunner must fail closed when .cargo/config.toml sets [build] rustflags");
-        assert!(
-            err.contains("cargo config rustflags"),
-            "unexpected error: {err}"
-        );
-
-        // 2. `[target.*] rustflags` in ancestor `.cargo/config` must also fail closed.
-        fs::remove_file(&cfg_path).unwrap();
-        let legacy_cfg = ws.join(".cargo/config");
-        fs::write(
-            &legacy_cfg,
-            "[target.'cfg(all())']\nrustflags = [\"--cfg\", \"audit\"]\n",
-        )
-        .unwrap();
-        assert!(find_cargo_config_rustflags(&ws.join("src")).is_some());
-        assert!(ensure_no_cargo_config_rustflags(&ws).is_err());
-
-        // 3. Quoted TOML keys (`"rustflags"`, `'rustflags'`, `["build"]`, dotted & inline tables)
-        // must also fail closed.
-        for cfg_src in [
-            "[build]\n\"rustflags\" = [\"--cfg\", \"audit\"]\n",
-            "[\"build\"]\n'rustflags' = [\"--cfg\", \"audit\"]\n",
-            "[target.'cfg(target_os = \"macos\")']\n\"rustflags\" = [\"--cfg\", \"audit\"]\n",
-            "target.'cfg(target_os = \"macos\")'.\"rustflags\" = [\"--cfg\", \"audit\"]\n",
-            "build = { \"rustflags\" = [\"--cfg\", \"audit\"] }\n",
-        ] {
-            fs::write(&legacy_cfg, cfg_src).unwrap();
-            assert!(
-                find_cargo_config_rustflags(&ws).is_some(),
-                "quoted TOML rustflags must be detected: {cfg_src}"
-            );
-            assert!(ensure_no_cargo_config_rustflags(&ws).is_err());
-        }
-
-        // 4. Config without rustflags (e.g., jobs / linker only) must NOT trip.
-        fs::write(&legacy_cfg, "[build]\njobs = 4\n# rustflags = [\"--cfg\"]\n").unwrap();
-        assert!(find_cargo_config_rustflags(&ws).is_none());
-
-        let _ = fs::remove_dir_all(&ws);
-    }
-
-    #[test]
-    fn transform_handles_no_std_missing_docs_cfg_dups_by_ref_lifetimes_and_manifest_dir() {
-        let src = r#"
-#![no_std]
-#![deny(missing_docs)]
-#![deny(non_upper_case_globals)]
-
-/// Plain concrete fn must use `::core::` (never `std::`) and carry `#[allow(missing_docs)]`.
-pub fn ok_fn(x: i64) -> i64 { x.wrapping_add(1) }
-
-/// Duplicate `#[cfg]`-gated names must NOT emit duplicate `CARNAGE_SLOT_*` statics.
-#[cfg(unix)]
-pub fn plat() -> i64 { 1 }
-#[cfg(not(unix))]
-pub fn plat() -> i64 { 2 }
-
-/// Early-bound lifetime generics must NOT emit invalid fn-pointer transmutation.
-pub fn lifetime_bound<'a, 'b: 'a>(x: &'a str, _y: &'b str) -> &'a str { x }
-
-/// By-ref parameter must NOT emit mismatched trampoline call.
-pub fn by_ref_param(ref x: i64) -> i64 { *x }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pure_test() {
-        assert_eq!(ok_fn(1), 2);
-    }
-
-    #[test]
-    fn manifest_dir_test() {
-        let _d = env!("CARGO_MANIFEST_DIR");
-    }
-}
-"#;
-        let mut patch_arms = Vec::new();
-        let mut test_arms = Vec::new();
-        let mut patchable = BTreeSet::new();
-        let mut tests = BTreeSet::new();
-        let out = transform_crate_lib(
-            "nostd_demo",
-            "nostd_demo",
-            src,
-            &mut patch_arms,
-            &mut test_arms,
-            &mut patchable,
-            &mut tests,
-            true,
-        )
-        .unwrap();
-
-        assert!(patchable.contains("nostd_demo::ok_fn"));
-        assert!(!patchable.contains("nostd_demo::plat"));
-        assert!(!patchable.contains("nostd_demo::lifetime_bound"));
-        assert!(!patchable.contains("nostd_demo::by_ref_param"));
-        assert!(out.contains("::core::sync::atomic::AtomicUsize"));
-        assert!(out.contains("::core::mem::transmute"));
-        assert!(!out.contains("std::sync::atomic"));
-        assert!(!out.contains("std::mem::transmute"));
-        assert!(out.contains("#[allow(non_upper_case_globals, missing_docs, dead_code)]"));
-        // Pure test registers; CARGO_MANIFEST_DIR test fails closed to `cargo test`.
-        assert!(tests.contains("nostd_demo::tests::pure_test"));
-        assert!(
-            !tests.contains("nostd_demo::tests::manifest_dir_test"),
-            "CARGO_MANIFEST_DIR test must skip hot test registration: {tests:?}"
-        );
-        syn::parse_file(&out).expect("transformed shadow source must parse as valid Rust");
-    }
-
-    #[test]
-    fn sanitize_manifest_preserves_multiline_dev_deps_and_detects_proc_macro() {
-        let raw = r#"[package]
-name = "multi"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-serde = "1"
-
-[dev-dependencies]
-proptest = {
-    version = "1",
-    default-features = false,
-}
-
-[target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
-"#;
-        let out = sanitize_member_manifest(raw);
-        assert!(out.contains("proptest = {"), "{out}");
-        assert!(out.contains("default-features = false,"), "{out}");
-        assert!(!out.contains("[dev-dependencies]"), "{out}");
-        assert!(!out.contains("[target.'cfg(unix)'.dev-dependencies]"), "{out}");
-
-        assert!(manifest_is_proc_macro_or_non_rust_lib(
-            "[package]\nname = \"pm\"\n[lib]\nproc-macro = true\n"
-        ));
-        assert!(manifest_is_proc_macro_or_non_rust_lib(
-            "[package]\nname = \"c\"\n[lib]\ncrate-type = [\"cdylib\"]\n"
-        ));
-        assert!(!manifest_is_proc_macro_or_non_rust_lib(
-            "[package]\nname = \"r\"\n[lib]\ncrate-type = [\"rlib\", \"cdylib\"]\n"
-        ));
-    }
-
-    #[test]
-    fn compile_rustc_patch_supports_edition_2024_with_forbid_unsafe_and_deny_missing_docs() {
-        let base = std::env::temp_dir().join(format!(
-            "carnage_ed2024_patch_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let crate_src = base.join("crates/ed24/src");
-        fs::create_dir_all(&crate_src).unwrap();
-
-        fs::write(
-            base.join("Cargo.toml"),
-            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/ed24\"]\n\n[workspace.lints.rust]\nmissing_docs = \"deny\"\n",
-        )
-        .unwrap();
-        fs::write(
-            base.join("crates/ed24/Cargo.toml"),
-            "[package]\nname = \"ed24\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n",
-        )
-        .unwrap();
-        let initial_lib = r#"//! Edition 2024 crate.
-#![forbid(unsafe_code)]
-
-/// Double a string length.
-pub fn doubled_len(s: &str) -> usize {
-    s.len() * 2
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn check_doubled() {
-        assert_eq!(doubled_len("abc"), 6);
-    }
-}
-"#;
-        fs::write(crate_src.join("lib.rs"), initial_lib).unwrap();
-
-        let state = WorkspaceState::discover(&base).unwrap();
-        let mut hr = HotRunner::build_and_load(&state).unwrap();
-        assert!(hr.patchable_fns.contains("ed24::doubled_len"));
-        assert!(hr.run_test("ed24::tests::check_doubled").unwrap());
-
-        let edited_lib = initial_lib.replace("s.len() * 2", "s.len() * 3");
-        fs::write(crate_src.join("lib.rs"), edited_lib).unwrap();
-        let ptr = hr
-            .compile_rustc_patch(&state, "ed24", "ed24::doubled_len")
-            .expect("Edition 2024 + forbid(unsafe_code) + deny(missing_docs) must patch cleanly");
-        hr.patch("ed24::doubled_len", ptr).unwrap();
-        assert!(!hr.run_test("ed24::tests::check_doubled").unwrap());
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn issue5_hot_runner_builds_with_workspace_lints_forbid_unsafe_edition_2024() {
-        #[allow(clippy::disallowed_types)]
-        let uniq = format!(
-            "carnage_issue5_ws_lints_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let ws = std::env::temp_dir().join(&uniq);
-        fs::create_dir_all(ws.join("crates/core_lib/src")).unwrap();
-
-        fs::write(
-            ws.join("Cargo.toml"),
-            r#"[workspace]
-resolver = "3"
-members = ["crates/core_lib"]
-
-[workspace.lints.rust]
-unsafe_code = "forbid"
-"#,
-        )
-        .unwrap();
-        fs::write(
-            ws.join("crates/core_lib/Cargo.toml"),
-            r#"[package]
-name = "core_lib"
-version = "0.1.0"
-edition = "2024"
-
-[lints]
-workspace = true
-"#,
-        )
-        .unwrap();
-        let initial_lib = r#"pub fn compute(x: i64) -> i64 {
-    x + 1
-}
-
-pub fn label(s: &str) -> usize {
-    s.len()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn check_compute() {
-        assert_eq!(compute(41), 42);
-    }
-
-    #[test]
-    fn check_label() {
-        assert_eq!(label("abc"), 3);
-    }
-}
-"#;
-        fs::write(ws.join("crates/core_lib/src/lib.rs"), initial_lib).unwrap();
-
-        let state = WorkspaceState::discover(&ws).unwrap();
-        let mut hr = HotRunner::build_and_load(&state)
-            .expect("HotRunner must build when workspace forbids unsafe_code and member inherits [lints] workspace = true");
-        assert!(hr.patchable_fns.contains("core_lib::compute"));
-        assert!(hr.patchable_fns.contains("core_lib::label"));
-        assert!(hr.run_test("core_lib::tests::check_compute").unwrap());
-        assert!(hr.run_test("core_lib::tests::check_label").unwrap());
-
-        // Path B rustc patch on Edition 2024 + workspace lints must also compile and patch cleanly.
-        let edited_lib = initial_lib.replace("s.len()", "s.len() + 7");
-        fs::write(ws.join("crates/core_lib/src/lib.rs"), &edited_lib).unwrap();
-        let ptr = hr
-            .compile_rustc_patch(&state, "core_lib", "core_lib::label")
-            .expect("compile_rustc_patch must succeed under edition 2024 + workspace unsafe_code forbid");
-        hr.patch("core_lib::label", ptr).unwrap();
-        assert!(!hr.run_test("core_lib::tests::check_label").unwrap());
-
-        // Real workspace must still enforce `unsafe_code = "forbid"`!
-        let unsafe_edit = format!("{initial_lib}\npub fn bad() {{ unsafe {{}} }}\n");
-        fs::write(ws.join("crates/core_lib/src/lib.rs"), unsafe_edit).unwrap();
-        let real_check = Command::new("cargo")
-            .args(["check", "--offline"])
-            .current_dir(&ws)
-            .output()
-            .unwrap();
-        assert!(
-            !real_check.status.success(),
-            "real workspace cargo check must still forbid unsafe_code"
-        );
-        let stderr = String::from_utf8_lossy(&real_check.stderr);
-        assert!(
-            stderr.contains("unsafe_code") || stderr.contains("unsafe"),
-            "expected unsafe_code forbid error, got: {stderr}"
-        );
-
-        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
-        let _ = fs::remove_dir_all(&ws);
-    }
-
-    #[test]
-    fn issue5_sibling1_member_lints_forbid_and_crate_attr_forbid_unsafe() {
-        #[allow(clippy::disallowed_types)]
-        let uniq = format!(
-            "carnage_issue5_sib1_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let ws = std::env::temp_dir().join(&uniq);
-        fs::create_dir_all(ws.join("src")).unwrap();
-        fs::write(
-            ws.join("Cargo.toml"),
-            r#"[package]
-name = "member_forbid"
-version = "0.1.0"
-edition = "2024"
-
-[lints.rust]
-unsafe_code = "forbid"
-"#,
-        )
-        .unwrap();
-        let lib_src = r#"#![forbid(unsafe_code)]
-
-pub fn greet(name: &str) -> usize {
-    name.len()
-}
-
-#[forbid(unsafe_code)]
-pub mod strict_mod {
-    pub fn loud(name: &str) -> usize {
-        name.len() * 2
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn check_greet() {
-        assert_eq!(greet("hi"), 2);
-        assert_eq!(strict_mod::loud("hi"), 4);
-    }
-}
-"#;
-        fs::write(ws.join("src/lib.rs"), lib_src).unwrap();
-
-        let state = WorkspaceState::discover(&ws).unwrap();
-        let mut hr = HotRunner::build_and_load(&state)
-            .expect("HotRunner must build with member [lints.rust], #![forbid], and module #[forbid]");
-        assert!(hr.run_test("member_forbid::tests::check_greet").unwrap());
-
-        fs::write(
-            ws.join("src/lib.rs"),
-            lib_src.replace("name.len()", "name.len() + 1"),
-        )
-        .unwrap();
-        let ptr = hr
-            .compile_rustc_patch(&state, "member_forbid", "member_forbid::greet")
-            .expect("compile_rustc_patch must succeed under #![forbid(unsafe_code)] via --cap-lints=allow");
-        hr.patch("member_forbid::greet", ptr).unwrap();
-        assert!(!hr.run_test("member_forbid::tests::check_greet").unwrap());
-
-        let mod_ptr = hr
-            .compile_rustc_patch(&state, "member_forbid", "member_forbid::strict_mod::loud")
-            .expect("compile_rustc_patch must succeed for module-level #[forbid(unsafe_code)]");
-        assert_ne!(mod_ptr, 0);
-
-        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
-        let _ = fs::remove_dir_all(&ws);
-    }
-
-    #[test]
-    fn issue5_sibling2_inline_table_and_subtable_forbid_unsafe() {
-        #[allow(clippy::disallowed_types)]
-        let uniq = format!(
-            "carnage_issue5_sib2_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let ws = std::env::temp_dir().join(&uniq);
-        fs::create_dir_all(ws.join("crates/inline_crate/src")).unwrap();
-        fs::create_dir_all(ws.join("crates/subtable_crate/src")).unwrap();
-
-        fs::write(
-            ws.join("Cargo.toml"),
-            r#"[workspace]
-resolver = "3"
-members = ["crates/inline_crate", "crates/subtable_crate"]
-
-[workspace.lints.rust]
-unsafe_code = { level = "forbid", priority = -1 }
-"#,
-        )
-        .unwrap();
-        fs::write(
-            ws.join("crates/inline_crate/Cargo.toml"),
-            r#"[package]
-name = "inline_crate"
-version = "0.1.0"
-edition = "2024"
-
-[lints]
-workspace = true
-"#,
-        )
-        .unwrap();
-        fs::write(
-            ws.join("crates/inline_crate/src/lib.rs"),
-            "pub fn f(x: i64) -> i64 { x * 2 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok() { assert_eq!(f(3), 6); }\n}\n",
-        )
-        .unwrap();
-
-        fs::write(
-            ws.join("crates/subtable_crate/Cargo.toml"),
-            r#"[package]
-name = "subtable_crate"
-version = "0.1.0"
-edition = "2021"
-
-[lints.rust.unsafe_code]
-level = "forbid"
-priority = -1
-"#,
-        )
-        .unwrap();
-        fs::write(
-            ws.join("crates/subtable_crate/src/lib.rs"),
-            "pub fn g(x: i64) -> i64 { x + 5 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok() { assert_eq!(g(1), 6); }\n}\n",
-        )
-        .unwrap();
-
-        let state = WorkspaceState::discover(&ws).unwrap();
-        let hr = HotRunner::build_and_load(&state)
-            .expect("HotRunner must build with inline-table and sub-table unsafe_code = forbid");
-        assert!(hr.run_test("inline_crate::tests::ok").unwrap());
-        assert!(hr.run_test("subtable_crate::tests::ok").unwrap());
-
-        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
-        let _ = fs::remove_dir_all(&ws);
-    }
-
-    #[test]
-    fn issue5_sibling3_workspace_dependencies_subtable_inheritance() {
-        #[allow(clippy::disallowed_types)]
-        let uniq = format!(
-            "carnage_issue5_sib3_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let ws = std::env::temp_dir().join(&uniq);
-        fs::create_dir_all(ws.join("crates/dep_foo/src")).unwrap();
-        fs::create_dir_all(ws.join("crates/app/src")).unwrap();
-
-        fs::write(
-            ws.join("Cargo.toml"),
-            r#"[workspace]
-resolver = "3"
-members = ["crates/dep_foo", "crates/app"]
-
-[workspace.dependencies.dep_foo]
-path = "crates/dep_foo"
-
-[workspace.lints.rust]
-unsafe_code = "forbid"
-"#,
-        )
-        .unwrap();
-        fs::write(
-            ws.join("crates/dep_foo/Cargo.toml"),
-            r#"[package]
-name = "dep_foo"
-version = "0.1.0"
-edition = "2024"
-
-[lints]
-workspace = true
-"#,
-        )
-        .unwrap();
-        fs::write(
-            ws.join("crates/dep_foo/src/lib.rs"),
-            "pub fn base(x: i64) -> i64 { x + 10 }\n",
-        )
-        .unwrap();
-
-        fs::write(
-            ws.join("crates/app/Cargo.toml"),
-            r#"[package]
-name = "app"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-dep_foo.workspace = true
-
-[lints]
-workspace = true
-"#,
-        )
-        .unwrap();
-        fs::write(
-            ws.join("crates/app/src/lib.rs"),
-            "pub fn run(x: i64) -> i64 { dep_foo::base(x) * 2 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn check_run() { assert_eq!(run(5), 30); }\n}\n",
-        )
-        .unwrap();
-
-        let state = WorkspaceState::discover(&ws).unwrap();
-        let hr = HotRunner::build_and_load(&state)
-            .expect("HotRunner must preserve [workspace.dependencies.<name>] sub-tables");
-        assert!(hr.run_test("app::tests::check_run").unwrap());
-
-        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
-        let _ = fs::remove_dir_all(&ws);
-    }
-
-    #[test]
-    fn issue5_multiline_inline_table_and_kebab_case_unsafe_code_build() {
-        #[allow(clippy::disallowed_types)]
-        let uniq = format!(
-            "carnage_issue5_multiline_kebab_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let ws = std::env::temp_dir().join(&uniq);
-        fs::create_dir_all(ws.join("crates/ml_crate/src")).unwrap();
-        fs::create_dir_all(ws.join("crates/kebab_crate/src")).unwrap();
-
-        fs::write(
-            ws.join("Cargo.toml"),
-            r#"[workspace]
-resolver = "3"
-members = ["crates/ml_crate", "crates/kebab_crate"]
-
-[workspace.lints.rust]
-unsafe_code = {
-    # multi-line TOML-1.1 inline table
-    level = "forbid",
-    priority = -1,
-}
-"#,
-        )
-        .unwrap();
-        fs::write(
-            ws.join("crates/ml_crate/Cargo.toml"),
-            r#"[package]
-name = "ml_crate"
-version = "0.1.0"
-edition = "2024"
-
-[lints]
-workspace = true
-"#,
-        )
-        .unwrap();
-        fs::write(
-            ws.join("crates/ml_crate/src/lib.rs"),
-            "pub fn f(x: i64) -> i64 { x + 1 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok() { assert_eq!(f(1), 2); }\n}\n",
-        )
-        .unwrap();
-
-        fs::write(
-            ws.join("crates/kebab_crate/Cargo.toml"),
-            r#"[package]
-name = "kebab_crate"
-version = "0.1.0"
-edition = "2024"
-
-[lints.rust]
-unsafe-code = "forbid"
-"#,
-        )
-        .unwrap();
-        fs::write(
-            ws.join("crates/kebab_crate/src/lib.rs"),
-            "pub fn g(x: i64) -> i64 { x + 2 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok() { assert_eq!(g(1), 3); }\n}\n",
-        )
-        .unwrap();
-
-        let state = WorkspaceState::discover(&ws).unwrap();
-        let hr = HotRunner::build_and_load(&state)
-            .expect("HotRunner must build with multi-line TOML-1.1 inline table and kebab-case unsafe-code = forbid");
-        assert!(hr.run_test("ml_crate::tests::ok").unwrap());
-        assert!(hr.run_test("kebab_crate::tests::ok").unwrap());
-
-        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
-        let _ = fs::remove_dir_all(&ws);
-    }
-}
+mod tests;
