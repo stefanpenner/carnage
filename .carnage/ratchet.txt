@@ -95,7 +95,6 @@ panic crates/carnage/src/cranelift_cache.rs::define_var
 panic crates/carnage/src/daemon.rs::handle_test
 panic crates/carnage/src/daemon.rs::serve
 panic crates/carnage/src/header.rs::compute_tree_interface_svh_hex_with_args
-panic crates/carnage/src/hot_runner.rs::build_and_load
 panic examples/src/bin/oss_bench.rs::bench_oss
 panic examples/src/bin/oss_bench.rs::ensure_clone
 panic examples/src/concurrency.rs::first_ok
@@ -117,10 +116,8 @@ perf crates/carnage/src/daemon.rs::scan_changes_for::alloc_in_loop
 perf crates/carnage/src/daemon.rs::serve::alloc_in_loop
 perf crates/carnage/src/gate.rs::hash_items::alloc_in_loop
 perf crates/carnage/src/hot_runner.rs::build_and_load::alloc_in_loop
-perf crates/carnage/src/hot_runner.rs::resolve_in_items::alloc_in_loop
 perf crates/carnage/src/hot_runner.rs::rewrite_member_dep_paths::alloc_in_loop
 perf crates/carnage/src/hot_runner.rs::sanitize_member_manifest_with_dev_deps::alloc_in_loop
-perf crates/carnage/src/hot_runner.rs::transform_crate_lib::alloc_in_loop
 perf crates/carnage/src/profile.rs::format_profile_card::alloc_in_loop
 perf crates/carnage/src/profile.rs::match_symbol_to_crate::alloc_in_loop
 perf crates/carnage/src/promises.rs::audit_workspace_promises::alloc_in_loop
@@ -147,12 +144,13 @@ pub_fanout carnage
 unbounded_channel examples/src/bin/claims_bench/cases_trust.rs::run_claim_11
 unsafe crates/carnage/src/app.rs::run
 unsafe crates/carnage/src/daemon.rs::current_rss_mb
-unsafe crates/carnage/src/hot_runner.rs
-unsafe crates/carnage/src/hot_runner.rs::build_and_load
-unsafe crates/carnage/src/hot_runner.rs::compile_rustc_patch
-unsafe crates/carnage/src/hot_runner.rs::drop
-unsafe crates/carnage/src/hot_runner.rs::patch
-unsafe crates/carnage/src/hot_runner.rs::run_test
+unsafe crates/carnage/src/hot_runner/worker.rs::apply_os_sandbox
+unsafe crates/carnage/src/hot_runner/worker.rs::drop
+unsafe crates/carnage/src/hot_runner/worker.rs::load
+unsafe crates/carnage/src/hot_runner/worker.rs::patch_dylib
+unsafe crates/carnage/src/hot_runner/worker.rs::patch_scalar
+unsafe crates/carnage/src/hot_runner/worker.rs::run_batch_cow_sandboxed
+unsafe crates/carnage/src/hot_runner/worker.rs::run_worker_loop
 unsafe crates/carnage/src/seed/os.rs::clone_tree_impl
 unsafe examples/src/effects_and_simd.rs::has_byte
 velocity crates/carnage/src/bin/carnage_header.rs::mod gate

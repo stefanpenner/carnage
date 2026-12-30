@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,18 +12,12 @@ use bridge::{
     SlotAbi, apply_byte_edits, build_patch_bridge_edits, instrument_crate_tree,
     resolve_patch_fn_chain,
 };
+mod worker;
+use worker::HotWorkerClient;
+pub use worker::{BatchOutcome, TestRunResult, maybe_run_hot_worker};
 
 use crate::test_purity::CratePurityGraph;
 use crate::workspace::{CapturedRustc, WorkspaceState};
-
-type PatchSlotFn = unsafe extern "C" fn(*const u8, usize, usize) -> i32;
-type RunTestFn = unsafe extern "C" fn(*const u8, usize) -> i32;
-type HasSymbolFn = unsafe extern "C" fn(*const u8, usize) -> i32;
-
-/// Serializes `HotRunner::run_test` calls that temporarily wrap the dynamic `libstd` panic hook
-/// inside `__carnage_harness` so concurrent calls never race on `std::panic::take_hook`/`set_hook`
-/// and the original hook is always restored before `dlclose`.
-static HOT_RUNNER_PANIC_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Process-global monotonic counter so rebuilt `HotRunner` instances never overwrite or reuse
 /// a previously `dlopen`ed patch dylib filename.
@@ -649,46 +642,42 @@ fn apply_shadow_rustflags(
 /// Locate the `carnage` binary to use as `RUSTC_WORKSPACE_WRAPPER` for shadow `--cfg test`
 /// builds. Returns `None` under `cargo test` if no sibling `carnage` binary exists.
 fn resolve_shadow_wrapper_exe() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if stem == "carnage" {
-            return Some(exe);
-        }
-        if let Some(profile_dir) = exe.parent().and_then(|p| p.parent()) {
-            let candidate = profile_dir.join("carnage");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
     if let Some(bin) = std::env::var_os("CARGO_BIN_EXE_carnage") {
         let p = PathBuf::from(bin);
         if p.is_file() {
             return Some(p);
         }
     }
+    if let Ok(exe) = std::env::current_exe() {
+        let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if stem == "carnage" {
+            return Some(exe);
+        }
+        // Walk up ancestors to handle both classic `target/debug/deps/<test>` and
+        // Cargo's `target/debug/build/<pkg>/<hash>/out/<test>` layout.
+        for dir in exe.ancestors().skip(1).take(6) {
+            let candidate = dir.join("carnage");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
     None
 }
 
-/// Warm resident dlopen'd test runner dylib supporting atomic in-place function patching
-/// and call-graph-scoped test execution on darwin_arm64 / Linux.
+/// Warm isolated test runner backed by a single-threaded `carnage __hot-worker` process that
+/// executes every test batch inside a fresh CoW `fork()` child under a kill-on-violation OS sandbox.
 pub struct HotRunner {
-    handle: *mut libc::c_void,
-    patch_handles: Vec<*mut libc::c_void>,
+    worker: std::sync::Mutex<HotWorkerClient>,
     cranelift_backend: CraneliftBackend,
-    patch_slot: PatchSlotFn,
-    run_test: RunTestFn,
     shadow_captures: BTreeMap<String, CapturedRustc>,
     crate_upstream_impure: BTreeMap<String, BTreeSet<String>>,
     patchable_abis: BTreeMap<String, SlotAbi>,
     active_patched_fns: std::sync::Mutex<BTreeSet<String>>,
-    path_b_ptrs: std::sync::Mutex<BTreeSet<usize>>,
     active_path_b_fn: std::sync::Mutex<Option<String>>,
     pub patchable_fns: BTreeSet<String>,
     pub registered_tests: BTreeSet<String>,
 }
-
-unsafe impl Send for HotRunner {}
 
 /// Recursively copy non-`.rs` asset files (e.g. `flags.json` for `include_str!`) from `src_dir`
 /// into `dst_src_dir`, preserving subdirectory structure.
@@ -1087,23 +1076,6 @@ fn extract_root_workspace_sections(root: &Path, state: &WorkspaceState) -> Strin
         }
     }
     out
-}
-
-impl Drop for HotRunner {
-    fn drop(&mut self) {
-        for h in self.patch_handles.drain(..) {
-            if !h.is_null() {
-                unsafe {
-                    libc::dlclose(h);
-                }
-            }
-        }
-        if !self.handle.is_null() {
-            unsafe {
-                libc::dlclose(self.handle);
-            }
-        }
-    }
 }
 
 fn toml_sets_dev_panic_abort(raw: &str) -> bool {
@@ -1606,78 +1578,47 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             return Err(format!("missing hot_runner dylib: {}", dylib_path.display()));
         }
 
-        let cpath = CString::new(dylib_path.to_string_lossy().as_bytes())
-            .map_err(|e| format!("dylib path cstr: {e}"))?;
-        let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            let err = unsafe {
-                let p = libc::dlerror();
-                if p.is_null() {
-                    "unknown dlopen error".to_string()
-                } else {
-                    std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
-                }
-            };
-            return Err(format!("dlopen failed: {err}"));
-        }
-
-        let sym_patch = CString::new("carnage_patch_slot").unwrap();
-        let sym_test = CString::new("carnage_run_test").unwrap();
-        let sym_has_patch = CString::new("carnage_has_patch").unwrap();
-        let sym_has_test = CString::new("carnage_has_test").unwrap();
-        let patch_raw = unsafe { libc::dlsym(handle, sym_patch.as_ptr()) };
-        let test_raw = unsafe { libc::dlsym(handle, sym_test.as_ptr()) };
-        let has_patch_raw = unsafe { libc::dlsym(handle, sym_has_patch.as_ptr()) };
-        let has_test_raw = unsafe { libc::dlsym(handle, sym_has_test.as_ptr()) };
-        if patch_raw.is_null()
-            || test_raw.is_null()
-            || has_patch_raw.is_null()
-            || has_test_raw.is_null()
-        {
-            unsafe { libc::dlclose(handle) };
-            return Err("dlsym failed for carnage harness entrypoints".into());
-        }
+        let worker_exe = wrapper_exe.ok_or_else(|| {
+            "hot_runner requires the carnage worker binary for sandboxed CoW execution; failing closed"
+                .to_string()
+        })?;
+        let mut worker = HotWorkerClient::spawn(&worker_exe, &dylib_path)?;
+        let (verified_patches, verified_tests) = worker.query_symbols(
+            patchable_fns.iter().cloned().collect(),
+            registered_tests.iter().cloned().collect(),
+        )?;
 
         let shadow_capture_dir =
             shadow_root.join(format!("captures_{}", backend_tag(cranelift_backend)));
         let shadow_captures = load_shadow_captures(&shadow_capture_dir);
-        let patch_slot: PatchSlotFn = unsafe { std::mem::transmute(patch_raw) };
-        let run_test: RunTestFn = unsafe { std::mem::transmute(test_raw) };
-        let has_patch_fn: HasSymbolFn = unsafe { std::mem::transmute(has_patch_raw) };
-        let has_test_fn: HasSymbolFn = unsafe { std::mem::transmute(has_test_raw) };
 
         // Retain ONLY symbols that `rustc` actually compiled into the dylib under active `#[cfg]`s.
-        patchable_fns.retain(|k| unsafe { has_patch_fn(k.as_ptr(), k.len()) == 1 });
+        patchable_fns = verified_patches.into_iter().collect();
         patchable_abis.retain(|k, _| patchable_fns.contains(k));
-        registered_tests.retain(|k| unsafe { has_test_fn(k.as_ptr(), k.len()) == 1 });
+        registered_tests = verified_tests.into_iter().collect();
 
         Ok(Self {
-            handle,
-            patch_handles: Vec::new(),
+            worker: std::sync::Mutex::new(worker),
             cranelift_backend,
-            patch_slot,
-            run_test,
             shadow_captures,
             crate_upstream_impure,
             patchable_abis,
             active_patched_fns: std::sync::Mutex::new(BTreeSet::new()),
-            path_b_ptrs: std::sync::Mutex::new(BTreeSet::new()),
             active_path_b_fn: std::sync::Mutex::new(None),
             patchable_fns,
             registered_tests,
         })
     }
 
-    /// Path B: Compile an arbitrary concrete function (e.g. `&str`, `Result`, structs, or private
-    /// submodule functions) with real `rustc` (using `-Z codegen-backend=cranelift` when available
-    /// and ABI-compatible) into a tiny single-crate patch dylib, `dlopen` it, and return the exact
-    /// `rustc`-ABI function pointer as `usize`.
-    pub fn compile_rustc_patch(
+    /// Tier 2 (Path B): Compile an arbitrary concrete function (e.g. `&str`, `Result`, structs,
+    /// or private submodule functions) with real `rustc` into a single-crate patch dylib and
+    /// return its path on disk (without loading it into the parent daemon process).
+    pub fn compile_rustc_patch_dylib(
         &mut self,
         state: &WorkspaceState,
         crate_name: &str,
         qual_fn: &str,
-    ) -> Result<usize, String> {
+    ) -> Result<PathBuf, String> {
         // Soundness guard (P0): a Path B cdylib compiles an un-instrumented crate and links
         // pre-edit dependency `.rlib`s with zeroed slots. If a DIFFERENT function is already
         // hot-patched in memory, fail closed to `cargo test` so callees are never stale.
@@ -1936,26 +1877,87 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 .map_err(|e| format!("copy patch dylib: {e}"))?;
         }
 
-        let cpath = CString::new(unique_path.to_string_lossy().as_bytes())
-            .map_err(|e| format!("patch dylib cstr: {e}"))?;
-        let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if handle.is_null() {
-            return Err("dlopen __carnage_patch failed".into());
-        }
-        self.patch_handles.push(handle);
+        Ok(unique_path)
+    }
 
-        let csym = CString::new(sym_name).map_err(|e| format!("csym: {e}"))?;
-        let sym = unsafe { libc::dlsym(handle, csym.as_ptr()) };
-        if sym.is_null() {
-            return Err(format!("missing symbol {sym_name} in __carnage_patch"));
+    /// Tier 2 (Path B): Load a compiled patch dylib inside the isolated worker and atomically
+    /// patch `qual_fn_name`.
+    pub fn patch_dylib(&self, qual_fn_name: &str, dylib_path: &Path) -> Result<(), String> {
+        let mut active_path_b = self
+            .active_path_b_fn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active_path_b
+            .as_deref()
+            .is_some_and(|existing| existing != qual_fn_name)
+        {
+            return Err(format!(
+                "cannot patch {qual_fn_name} while a different Path B patch is active; failing closed"
+            ));
         }
-        let getter: extern "C" fn() -> usize = unsafe { std::mem::transmute(sym) };
-        let addr = getter();
-        self.path_b_ptrs
+        let mut active = self
+            .active_patched_fns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active.iter().any(|f| f != qual_fn_name) {
+            return Err(format!(
+                "cannot activate Path B patch for {qual_fn_name} with another active hot-patched function; failing closed"
+            ));
+        }
+        self.worker
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(addr);
-        Ok(addr)
+            .patch_dylib(qual_fn_name, dylib_path, "__carnage_patch_addr")?;
+        active.insert(qual_fn_name.to_string());
+        *active_path_b = Some(qual_fn_name.to_string());
+        Ok(())
+    }
+
+    /// Tier 2 convenience wrapper: compile a Path B dylib and patch it inside the worker.
+    pub fn compile_and_patch_rustc(
+        &mut self,
+        state: &WorkspaceState,
+        crate_name: &str,
+        qual_fn: &str,
+    ) -> Result<(), String> {
+        let dylib_path = self.compile_rustc_patch_dylib(state, crate_name, qual_fn)?;
+        self.patch_dylib(qual_fn, &dylib_path)
+    }
+
+    /// Tier 1 (Scalar JIT): Resolve `qual_fn` through the real crate module tree, verify its
+    /// exact `extern "C-unwind"` scalar signature, compile it via Cranelift inside the worker,
+    /// and atomically patch its live slot. Returns `Ok(cache_hit)`.
+    pub fn patch_scalar(
+        &self,
+        state: &WorkspaceState,
+        crate_name: &str,
+        qual_fn: &str,
+        body_hash: &str,
+    ) -> Result<bool, String> {
+        let item_fn = self.resolve_scalar_patch_fn(state, crate_name, qual_fn)?;
+        let fn_source = item_fn.to_token_stream().to_string();
+        let active_path_b = self
+            .active_path_b_fn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active_path_b
+            .as_deref()
+            .is_some_and(|existing| existing != qual_fn)
+        {
+            return Err(format!(
+                "cannot apply Tier-1 patch for {qual_fn} while a different Path B patch is active; failing closed"
+            ));
+        }
+        let cache_hit = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .patch_scalar(qual_fn, body_hash, &fn_source)?;
+        self.active_patched_fns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(qual_fn.to_string());
+        Ok(cache_hit)
     }
 
     /// Returns `true` iff `qual_fn_name` was instrumented with the `extern "C-unwind"` scalar
@@ -2039,59 +2041,29 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         Ok(resolved.item_fn)
     }
 
-    /// Atomically patch a function slot in-place with a Cranelift or Path B native function pointer.
-    pub fn patch(&self, qual_fn_name: &str, ptr: usize) -> Result<(), String> {
-        let is_path_b = self
-            .path_b_ptrs
+    /// Execute a batch of unit tests inside ONE CoW `fork()` child under the OS sandbox.
+    /// Every batch starts from clean CoW memory and any sandbox violation or crash returns
+    /// `BatchOutcome::Violated` without harming the worker or daemon process.
+    pub fn run_batch(&self, tests: &[String]) -> Result<BatchOutcome, String> {
+        self.worker
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&ptr);
-        let mut active_path_b = self
-            .active_path_b_fn
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if active_path_b
-            .as_deref()
-            .is_some_and(|existing| existing != qual_fn_name)
-        {
-            return Err(format!(
-                "cannot patch {qual_fn_name} while a different Path B patch is active; failing closed"
-            ));
-        }
-        let mut active = self
-            .active_patched_fns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if is_path_b && active.iter().any(|f| f != qual_fn_name) {
-            return Err(format!(
-                "cannot activate Path B patch for {qual_fn_name} with another active hot-patched function; failing closed"
-            ));
-        }
-        let code = unsafe { (self.patch_slot)(qual_fn_name.as_ptr(), qual_fn_name.len(), ptr) };
-        if code == 0 {
-            active.insert(qual_fn_name.to_string());
-            if is_path_b {
-                *active_path_b = Some(qual_fn_name.to_string());
-            }
-            Ok(())
-        } else {
-            Err(format!("unknown patch slot: {qual_fn_name}"))
-        }
+            .run_batch(tests)
     }
 
-    /// Execute a single real Rust test function in-process inside the warm runner.
-    /// Returns `Ok(true)` on pass, `Ok(false)` on test failure/panic, `Err` if unknown.
+    /// Execute a single real Rust test inside a sandboxed CoW batch child.
+    /// Returns `Ok(true)` on pass, `Ok(false)` on test failure/panic, `Err` on unknown or
+    /// sandbox/CoW violation.
     pub fn run_test(&self, qualified_test_name: &str) -> Result<bool, String> {
-        let _hook_guard = HOT_RUNNER_PANIC_HOOK_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let code = unsafe {
-            (self.run_test)(qualified_test_name.as_ptr(), qualified_test_name.len())
-        };
-        match code {
-            0 => Ok(true),
-            1 => Ok(false),
-            _ => Err(format!("unknown test in hot runner: {qualified_test_name}")),
+        match self.run_batch(&[qualified_test_name.to_string()])? {
+            BatchOutcome::Completed(res) => match res.first().copied() {
+                Some(TestRunResult::Pass) => Ok(true),
+                Some(TestRunResult::Fail) => Ok(false),
+                _ => Err(format!("unknown test in hot runner: {qualified_test_name}")),
+            },
+            BatchOutcome::Violated(reason) => Err(format!(
+                "sandboxed CoW batch violated for {qualified_test_name}: {reason}"
+            )),
         }
     }
 }

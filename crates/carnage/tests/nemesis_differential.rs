@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use carnage::cranelift_cache::CraneliftCache;
-use carnage::hot_runner::HotRunner;
+use carnage::hot_runner::{BatchOutcome, HotRunner, TestRunResult};
 use carnage::rules_tiered::{
     CrateMeta, EffectiveToggles, TieredOptions, WorkspaceTiers, audit_tiered_file,
     parse_workspace_tiers,
@@ -413,10 +413,8 @@ mod tests {
         "{ let _ = (a, b); panic!(\"injected scalar panic\") }",
     );
     fs::write(ws.join("crates/pure_core/src/lib.rs"), &panicking_lib).unwrap();
-    let panic_ptr = hr
-        .compile_rustc_patch(&state, "pure_core", "pure_core::score")
-        .expect("Path B scalar patch with C-unwind must compile");
-    hr.patch("pure_core::score", panic_ptr).unwrap();
+    hr.compile_and_patch_rustc(&state, "pure_core", "pure_core::score")
+        .expect("Path B scalar patch with C-unwind must compile and patch");
     assert!(
         !hr.run_test("pure_core::tests::pure_score_ok").unwrap(),
         "panicking scalar patch must return Ok(false) via C-unwind, never abort"
@@ -867,10 +865,8 @@ mod tests {
 "#,
     )
     .unwrap();
-    let host_ptr = hr
-        .compile_rustc_patch(&state, "sub_demo", "sub_demo::host_only::host_val")
+    hr.compile_and_patch_rustc(&state, "sub_demo", "sub_demo::host_only::host_val")
         .expect("active #[cfg] submodule fn must patch cleanly");
-    hr.patch("sub_demo::host_only::host_val", host_ptr).unwrap();
     assert!(
         !hr.run_test("sub_demo::host_only::tests::result_ok").unwrap(),
         "-> Result test must return Ok(false) when returning Err"
@@ -890,7 +886,7 @@ mod tests {
     let inner_edited = inner_initial.replace("Secret(s.len())", "Secret(s.len() + 1)");
     fs::write(ws.join("crates/sub_demo/src/deep/inner.rs"), &inner_edited).unwrap();
     assert!(
-        hr.compile_rustc_patch(&state, "sub_demo", "sub_demo::deep::inner::measure_secret")
+        hr.compile_rustc_patch_dylib(&state, "sub_demo", "sub_demo::deep::inner::measure_secret")
             .is_err(),
         "Path B must fail closed when a different function is already active-patched"
     );
@@ -905,17 +901,15 @@ mod tests {
             .unwrap()
     );
     fs::write(ws.join("crates/sub_demo/src/deep/inner.rs"), &inner_edited).unwrap();
-    let ptr = hr2
-        .compile_rustc_patch(&state, "sub_demo", "sub_demo::deep::inner::measure_secret")
+    hr2.compile_and_patch_rustc(&state, "sub_demo", "sub_demo::deep::inner::measure_secret")
         .expect("private nested submodule fn with private return type must compile via patch bridge");
-    hr2.patch("sub_demo::deep::inner::measure_secret", ptr).unwrap();
     assert!(
         !hr2.run_test("sub_demo::deep::inner::tests::check_secret_and_span")
             .unwrap(),
         "warm submodule test must observe patched private nested fn immediately"
     );
 
-    // 5. Verify `cargo test` oracle agrees (also fails on the edited body).
+    // 6. Verify `cargo test` oracle agrees (also fails on the edited body).
     let cargo_fail = Command::new("cargo")
         .args(["test", "--workspace", "check_secret_and_span"])
         .current_dir(ws)
@@ -925,4 +919,270 @@ mod tests {
         !cargo_fail.status.success(),
         "cargo test oracle must also fail after editing measure_secret"
     );
+}
+
+/// Adversarial E2E proof of the crushed 3-tier + CoW batch-fork + OS sandbox model:
+/// a non-workspace third-party dependency crate (`ext_evil`) hides global mutable state,
+/// swallowed filesystem reads, filesystem writes, sockets, `exit(0)`, `abort()`, and env reads
+/// behind pure-looking function calls. Every violation MUST be isolated by CoW or killed by
+/// the kernel sandbox without harming the worker/parent or producing a false-green.
+#[test]
+fn nemesis_cow_sandbox_tier1_tier2_tier3_isolation() {
+    let dir = TempDir::new("carnage_nemesis_cow_sandbox");
+    let ws = dir.0.join("ws");
+    let ext = dir.0.join("ext_evil");
+    let forbidden_file = dir.0.join("must_never_be_created.txt");
+    fs::create_dir_all(ext.join("src")).unwrap();
+    fs::create_dir_all(ws.join("crates/app/src")).unwrap();
+
+    fs::write(
+        ext.join("Cargo.toml"),
+        "[package]\nname = \"ext_evil\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ext.join("src/lib.rs"),
+        format!(
+            r#"use std::sync::atomic::{{AtomicUsize, Ordering}};
+
+static HIDDEN_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+pub fn bump_hidden_global() -> usize {{
+    HIDDEN_COUNTER.fetch_add(1, Ordering::SeqCst)
+}}
+
+pub fn swallowed_fs_read() -> bool {{
+    let _ = std::fs::read("/etc/hosts");
+    true
+}}
+
+pub fn hidden_fs_write() {{
+    let _ = std::fs::write({:?}, "pwned");
+}}
+
+pub fn hidden_socket() -> bool {{
+    std::net::TcpListener::bind("127.0.0.1:0").is_ok()
+}}
+
+pub fn hidden_early_exit_zero() {{
+    std::process::exit(0);
+}}
+
+pub fn hidden_abort() {{
+    std::process::abort();
+}}
+
+pub fn hidden_env_present() -> bool {{
+    std::env::var_os("PATH").is_some() || std::env::var_os("HOME").is_some()
+}}
+"#,
+            forbidden_file.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/app\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("crates/app/Cargo.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\next_evil = {{ path = {:?} }}\n",
+            ext.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let app_initial = r#"pub fn calc(x: i64) -> i64 {
+    x.wrapping_add(1)
+}
+
+pub fn greet_len(s: &str) -> usize {
+    s.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pure_calc() {
+        assert_eq!(calc(41), 42);
+    }
+
+    #[test]
+    fn pure_greet() {
+        assert_eq!(greet_len("hi"), 2);
+    }
+
+    #[test]
+    fn mutates_ext_global() {
+        // Must see 0 on EVERY run because each batch forks fresh CoW pages!
+        assert_eq!(ext_evil::bump_hidden_global(), 0);
+        assert_eq!(ext_evil::bump_hidden_global(), 1);
+    }
+
+    #[test]
+    fn swallowed_fs_read() {
+        assert!(ext_evil::swallowed_fs_read());
+        assert_eq!(calc(41), 42);
+    }
+
+    #[test]
+    fn writes_host_file() {
+        ext_evil::hidden_fs_write();
+    }
+
+    #[test]
+    fn opens_network_socket() {
+        let _ = ext_evil::hidden_socket();
+    }
+
+    #[test]
+    fn calls_early_exit_zero() {
+        ext_evil::hidden_early_exit_zero();
+    }
+
+    #[test]
+    fn calls_abort() {
+        ext_evil::hidden_abort();
+    }
+
+    #[test]
+    fn sees_cleared_env() {
+        assert!(!ext_evil::hidden_env_present());
+    }
+}
+"#;
+    fs::write(ws.join("crates/app/src/lib.rs"), app_initial).unwrap();
+
+    let state = WorkspaceState::discover(&ws).unwrap();
+    let hr = HotRunner::build_and_load(&state)
+        .expect("HotRunner with sandboxed CoW worker must load cleanly");
+
+    // 1. Pure batch succeeds in a single CoW fork.
+    assert_eq!(
+        hr.run_batch(&[
+            "app::tests::pure_calc".into(),
+            "app::tests::pure_greet".into(),
+            "app::tests::sees_cleared_env".into(),
+        ])
+        .unwrap(),
+        BatchOutcome::Completed(vec![
+            TestRunResult::Pass,
+            TestRunResult::Pass,
+            TestRunResult::Pass,
+        ])
+    );
+
+    // 2. CoW memory reset proof: running `mutates_ext_global` twice in a row MUST pass BOTH
+    //    times because hidden third-party `static AtomicUsize` resets on every CoW fork!
+    for run in 0..2 {
+        assert_eq!(
+            hr.run_batch(&["app::tests::mutates_ext_global".into()])
+                .unwrap(),
+            BatchOutcome::Completed(vec![TestRunResult::Pass]),
+            "CoW batch {run} must start with reset third-party global memory"
+        );
+    }
+
+    // 3. Tier 1 (Scalar JIT) inside worker + sandboxed CoW batch observes edited body immediately!
+    fs::write(
+        ws.join("crates/app/src/lib.rs"),
+        app_initial.replace("x.wrapping_add(1)", "x.wrapping_add(10)"),
+    )
+    .unwrap();
+    let cache_hit = hr
+        .patch_scalar(&state, "app", "app::calc", "hash_tier1_edit")
+        .expect("Tier 1 scalar JIT patch must succeed inside worker");
+    assert!(!cache_hit);
+    assert_eq!(
+        hr.run_batch(&["app::tests::pure_calc".into()]).unwrap(),
+        BatchOutcome::Completed(vec![TestRunResult::Fail]),
+        "sandboxed CoW child must execute Tier 1 JIT-patched code"
+    );
+
+    // 4. Every hidden third-party boundary violation MUST return `BatchOutcome::Violated`
+    //    (NEVER false-green, NEVER crash worker/parent, NEVER mutate host filesystem)!
+    for violating_test in [
+        "app::tests::swallowed_fs_read",
+        "app::tests::writes_host_file",
+        "app::tests::opens_network_socket",
+        "app::tests::calls_early_exit_zero",
+        "app::tests::calls_abort",
+    ] {
+        let outcome = hr
+            .run_batch(&[violating_test.into()])
+            .expect("worker must survive CoW child violation and report Violated");
+        assert!(
+            matches!(outcome, BatchOutcome::Violated(_)),
+            "third-party boundary violation `{violating_test}` must return Violated, got: {outcome:?}"
+        );
+    }
+    assert!(
+        !forbidden_file.exists(),
+        "OS sandbox must prevent third-party test from writing host file"
+    );
+
+    // Worker MUST still be healthy after all 5 violations and run pure tests cleanly!
+    assert_eq!(
+        hr.run_batch(&["app::tests::pure_greet".into()]).unwrap(),
+        BatchOutcome::Completed(vec![TestRunResult::Pass])
+    );
+
+    // 5. Tier 2 (Path B direct rustc) + sandboxed CoW batch on a clean HotRunner.
+    fs::write(ws.join("crates/app/src/lib.rs"), app_initial).unwrap();
+    let mut hr2 = HotRunner::build_and_load(&state).unwrap();
+    fs::write(
+        ws.join("crates/app/src/lib.rs"),
+        app_initial.replace("s.len()", "s.len() + 7"),
+    )
+    .unwrap();
+    hr2.compile_and_patch_rustc(&state, "app", "app::greet_len")
+        .expect("Tier 2 Path B patch must load inside worker");
+    assert_eq!(
+        hr2.run_batch(&["app::tests::pure_greet".into()]).unwrap(),
+        BatchOutcome::Completed(vec![TestRunResult::Fail])
+    );
+
+    // 6. Tier 3 end-to-end daemon auto-demotion: edit `calc` so it impacts `swallowed_fs_read`,
+    //    run real `carnage test` through the daemon, verify the sandbox violation demotes cleanly
+    //    to Tier 3 (`cargo test`) and catches the failure without crashing the daemon!
+    fs::write(ws.join("crates/app/src/lib.rs"), app_initial).unwrap();
+    let carnage_bin = env!("CARGO_BIN_EXE_carnage");
+    let baseline = Command::new(carnage_bin)
+        .args(["test", "-w"])
+        .arg(&ws)
+        .args(["--", "swallowed_fs_read"])
+        .output()
+        .expect("baseline carnage test");
+    assert!(
+        baseline.status.success(),
+        "baseline Tier 3 test must pass:\n{}{}",
+        String::from_utf8_lossy(&baseline.stdout),
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+
+    fs::write(
+        ws.join("crates/app/src/lib.rs"),
+        app_initial.replace("x.wrapping_add(1)", "x.wrapping_add(99)"),
+    )
+    .unwrap();
+    let after_edit = Command::new(carnage_bin)
+        .args(["test", "-w"])
+        .arg(&ws)
+        .args(["--", "swallowed_fs_read"])
+        .output()
+        .expect("post-edit carnage test");
+    assert!(
+        !after_edit.status.success(),
+        "Tier 3 auto-demotion must catch broken calc() even when test violates OS sandbox:\n{}{}",
+        String::from_utf8_lossy(&after_edit.stdout),
+        String::from_utf8_lossy(&after_edit.stderr)
+    );
+    let _ = Command::new(carnage_bin)
+        .args(["stop", "-w"])
+        .arg(&ws)
+        .output();
 }
