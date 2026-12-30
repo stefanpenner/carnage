@@ -1,7 +1,7 @@
 //! Pure-Rust SHA-256 and GHCR OCI Distribution v2 client for `CGR1` archives (`#![forbid(unsafe_code)]`).
 //!
 //! Content-addresses every `CGR1` archive in GitHub Container Registry as:
-//!   `ghcr.io/<owner>/<repo>-cgr1:cgr1-<digest16>-<tree_sha>`
+//!   `ghcr.io/<owner>/<repo>/cgr1:cgr1-<digest16>-<tree_sha>`
 //! Uses `curl` (zero new crate dependencies) and verifies SHA-256 + `CGR1` header CRC32 +
 //! `build_digest` + `tree_sha` before admitting any downloaded archive.
 #![forbid(unsafe_code)]
@@ -146,7 +146,7 @@ pub fn local_tree_cache_path(tree_sha: &str, build_digest: &[u8; 32]) -> PathBuf
         .join(format!("{d16}.cgr1"))
 }
 
-/// Resolves GHCR repository (`owner/repo-cgr1`, lowercase) from env vars.
+/// Resolves GHCR repository (`owner/repo/cgr1`, lowercase) from env vars.
 pub fn resolve_ghcr_repo() -> Option<String> {
     if let Ok(explicit) = env::var("CARNAGE_CGR1_GHCR_REPO") {
         let s = explicit.trim();
@@ -157,7 +157,7 @@ pub fn resolve_ghcr_repo() -> Option<String> {
     if let Ok(gh_repo) = env::var("GITHUB_REPOSITORY") {
         let s = gh_repo.trim();
         if !s.is_empty() {
-            return Some(format!("{}-cgr1", s.to_ascii_lowercase()));
+            return Some(format!("{}/cgr1", s.to_ascii_lowercase()));
         }
     }
     None
@@ -248,6 +248,7 @@ fn curl_status_and_body(args: &[String]) -> Result<(u16, Vec<u8>), String> {
 fn curl_start_upload(url: &str, bearer: &str) -> Result<String, String> {
     let seq = OCI_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let hdr_path = env::temp_dir().join(format!("carnage_oci_hdr_{}_{seq}", std::process::id()));
+    let body_path = env::temp_dir().join(format!("carnage_oci_ubody_{}_{seq}", std::process::id()));
     let out = Command::new("curl")
         .args([
             "-sS",
@@ -264,19 +265,28 @@ fn curl_start_upload(url: &str, bearer: &str) -> Result<String, String> {
             "-D",
         ])
         .arg(&hdr_path)
-        .args(["-o", "/dev/null", "-w", "%{http_code}", url])
+        .arg("-o")
+        .arg(&body_path)
+        .args(["-w", "%{http_code}", url])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .map_err(|e| {
             let _ = fs::remove_file(&hdr_path);
+            let _ = fs::remove_file(&body_path);
             format!("spawn curl POST upload: {e}")
         })?;
     let headers = fs::read_to_string(&hdr_path).unwrap_or_default();
+    let body = fs::read_to_string(&body_path).unwrap_or_default();
     let _ = fs::remove_file(&hdr_path);
+    let _ = fs::remove_file(&body_path);
     let code: u16 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0);
     if code != 202 && code != 201 {
-        return Err(format!("GHCR POST upload returned HTTP {code}"));
+        let detail = body.trim();
+        if detail.is_empty() {
+            return Err(format!("GHCR POST upload returned HTTP {code}"));
+        }
+        return Err(format!("GHCR POST upload returned HTTP {code}: {detail}"));
     }
     let location = headers
         .lines()
@@ -471,10 +481,8 @@ pub fn ghcr_push_cgr1(
 
     ghcr_upload_blob_if_missing(&repo_lower, &bearer, &digest_hex, archive_path)?;
 
-    let manifest_json = format!(
-        r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","artifactType":"application/vnd.carnage.cgr1.v1","config":{{"mediaType":"application/vnd.oci.empty.v1+json","digest":"sha256:{EMPTY_CONFIG_SHA256}","size":{}}},"layers":[{{"mediaType":"application/vnd.carnage.cgr1.v1+bin","digest":"sha256:{digest_hex}","size":{nbytes}}}]}}"#,
-        EMPTY_CONFIG_BYTES.len()
-    );
+    let source_url = resolve_oci_source_url(&repo_lower);
+    let manifest_json = build_oci_manifest_json(&digest_hex, nbytes, &source_url);
     let mpath = env::temp_dir().join(format!("carnage_oci_man_{}_{seq}.json", std::process::id()));
     fs::write(&mpath, manifest_json.as_bytes()).map_err(|e| format!("write manifest: {e}"))?;
     let (mcode, mbody) = curl_status_and_body(&[
@@ -502,4 +510,69 @@ pub fn ghcr_push_cgr1(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         skipped_existing: false,
     })
+}
+
+fn resolve_oci_source_url(repo_lower: &str) -> String {
+    let server = env::var("GITHUB_SERVER_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://github.com".to_string());
+    let gh_repo = env::var("GITHUB_REPOSITORY")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let mut parts = repo_lower.split('/');
+            match (parts.next(), parts.next()) {
+                (Some(owner), Some(name)) => {
+                    let clean_name = name.strip_suffix("-cgr1").unwrap_or(name);
+                    format!("{owner}/{clean_name}")
+                }
+                _ => repo_lower.to_string(),
+            }
+        });
+    format!("{server}/{gh_repo}")
+}
+
+fn build_oci_manifest_json(digest_hex: &str, nbytes: usize, source_url: &str) -> String {
+    serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "artifactType": "application/vnd.carnage.cgr1.v1",
+        "config": {
+            "mediaType": "application/vnd.oci.empty.v1+json",
+            "digest": format!("sha256:{EMPTY_CONFIG_SHA256}"),
+            "size": EMPTY_CONFIG_BYTES.len(),
+        },
+        "layers": [{
+            "mediaType": "application/vnd.carnage.cgr1.v1+bin",
+            "digest": format!("sha256:{digest_hex}"),
+            "size": nbytes,
+        }],
+        "annotations": {
+            "org.opencontainers.image.source": source_url,
+        },
+    })
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_includes_oci_source_annotation() {
+        let json = build_oci_manifest_json(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            1234,
+            "https://github.com/stefanpenner/carnage",
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            parsed["annotations"]["org.opencontainers.image.source"],
+            "https://github.com/stefanpenner/carnage"
+        );
+        assert_eq!(parsed["layers"][0]["size"], 1234);
+    }
 }
