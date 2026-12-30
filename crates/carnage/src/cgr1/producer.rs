@@ -5,13 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use crate::build_inputs;
+use crate::cgr1::linker::{CapturesIndex, load_captures_map, write_linker_shim};
 use crate::cgr1::obj_reloc::{
     ObjParseOutcome, ObjRelocGraph, demangle_rust_path, parse_object_or_archive,
 };
@@ -25,23 +26,6 @@ use crate::ci::scope::{WorkspaceGraph, load_workspace_graph};
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub use crate::cgr1::cli::{maybe_run_cgr1_cli, query_cgr1_for_diff};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct LinkCaptureRecord {
-    output_exe: String,
-    #[serde(default)]
-    exe_blake3: Option<String>,
-    complete: bool,
-    had_shared_section: bool,
-    defined_symbols: BTreeMap<String, u32>,
-    reverse_edges: BTreeMap<String, Vec<String>>,
-}
-
-#[derive(Default)]
-struct CapturesIndex {
-    by_path: BTreeMap<PathBuf, LinkCaptureRecord>,
-    by_blake3: BTreeMap<String, LinkCaptureRecord>,
-}
 
 #[derive(Debug, Clone)]
 pub struct Cgr1BuildOptions {
@@ -78,234 +62,6 @@ pub struct Cgr1BuildReport {
     pub total_listed_tests: usize,
     pub incomplete_units: usize,
     pub elapsed_ms: f64,
-}
-
-fn split_response_tokens(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => cur.push(c),
-            None if c == '\'' || c == '"' => quote = Some(c),
-            None if c == '\\' => {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
-            }
-            None if c.is_whitespace() => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            None => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-fn expand_linker_args_inner(args: &[String], depth: u8, out: &mut Vec<String>) -> bool {
-    if depth > 8 {
-        return false;
-    }
-    let mut ok = true;
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = &args[i];
-        if let Some(resp_path) = a.strip_prefix('@').or_else(|| a.strip_prefix("-Wl,@")) {
-            match fs::read_to_string(resp_path) {
-                Ok(text) => {
-                    let toks = split_response_tokens(&text);
-                    ok &= expand_linker_args_inner(&toks, depth + 1, out);
-                }
-                Err(_) => ok = false,
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(flist) = a.strip_prefix("-Wl,-filelist,") {
-            match fs::read_to_string(flist) {
-                Ok(text) => {
-                    for line in text.lines() {
-                        let t = line.trim();
-                        if !t.is_empty() {
-                            out.push(t.to_string());
-                        }
-                    }
-                }
-                Err(_) => ok = false,
-            }
-            i += 1;
-            continue;
-        }
-        if (a == "-filelist" || a == "-Wl,-filelist") && i + 1 < args.len() {
-            match fs::read_to_string(&args[i + 1]) {
-                Ok(text) => {
-                    for line in text.lines() {
-                        let t = line.trim();
-                        if !t.is_empty() {
-                            out.push(t.to_string());
-                        }
-                    }
-                }
-                Err(_) => ok = false,
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(fload) = a.strip_prefix("-Wl,-force_load,") {
-            out.push(fload.to_string());
-            i += 1;
-            continue;
-        }
-        out.push(a.clone());
-        i += 1;
-    }
-    ok
-}
-
-enum LinkInputKind {
-    Parse,
-    Skip,
-    MarkIncomplete,
-}
-
-fn classify_link_input(path: &Path, target_prefix: &str) -> LinkInputKind {
-    if !path.is_file() {
-        return LinkInputKind::Skip;
-    }
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if ext == "o" {
-        // Capture ALL `.o` / `.rcgu.o` files (including `/tmp/rustc*` and `CARGO_TARGET_DIR`)
-        // except system CRT startup objects (`/usr/lib`, `/Library`, `crt*.o`).
-        let s = path.to_string_lossy();
-        if s.starts_with("/usr/lib") || s.starts_with("/Library/") || s.starts_with("/System/") {
-            return LinkInputKind::Skip;
-        }
-        return LinkInputKind::Parse;
-    }
-    // Workspace `.rlib`s are parsed ONCE into dedicated `LibRlib` shards (`<crate>:rlib`)
-    // and bridged via `global_sym_to_nodes` during BFS; skipping `.rlib`s here eliminates N-way
-    // duplication across integration tests and binaries while preserving 100% of cross-crate edges.
-    if ext == "a" && !target_prefix.is_empty() {
-        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if canon.to_string_lossy().starts_with(target_prefix) {
-            return LinkInputKind::MarkIncomplete;
-        }
-    }
-    LinkInputKind::Skip
-}
-
-/// Linker wrapper invoked by `rustc` via `-C linker=<shim>`. Captures `.o` relocation graphs
-/// before `rustc` deletes temp `.rcgu.o` files, invokes the real linker, then hashes the linked
-/// executable so hardlinked `target/debug/<bin>` outputs match their `deps/<bin>-<hash>` capture.
-pub(crate) fn run_link_capture(args: &[String]) -> ExitCode {
-    let real_linker = env::var("CARNAGE_REAL_LINKER").unwrap_or_else(|_| "cc".into());
-    let mut pending_capture: Option<(String, PathBuf, PathBuf, LinkCaptureRecord)> = None;
-
-    if let Ok(cap_dir) = env::var("CARNAGE_LINK_CAPTURE_DIR") {
-        let target_prefix = env::var("CARNAGE_LINK_TARGET_PREFIX").unwrap_or_default();
-        let mut expanded = Vec::with_capacity(args.len());
-        let mut complete = expand_linker_args_inner(args, 0, &mut expanded);
-        let mut out_exe = String::new();
-        let mut i = 0usize;
-        while i < expanded.len() {
-            if expanded[i] == "-o" && i + 1 < expanded.len() {
-                out_exe = expanded[i + 1].clone();
-                i += 2;
-                continue;
-            }
-            if let Some(v) = expanded[i].strip_prefix("-o")
-                && !v.is_empty()
-            {
-                out_exe = v.to_string();
-            }
-            i += 1;
-        }
-        if !out_exe.is_empty() {
-            let out_abs = {
-                let p = Path::new(&out_exe);
-                if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    env::current_dir().unwrap_or_default().join(p)
-                }
-            };
-            let out_canon = out_abs.parent().and_then(|d| fs::canonicalize(d).ok()).map_or(
-                out_abs.clone(),
-                |d| match out_abs.file_name() {
-                    Some(n) => d.join(n),
-                    None => out_abs.clone(),
-                },
-            );
-            let out_key = out_canon.to_string_lossy().into_owned();
-            let mut merged = ObjRelocGraph::default();
-            let mut saw_any = false;
-            for tok in &expanded {
-                let p = Path::new(tok);
-                match classify_link_input(p, &target_prefix) {
-                    LinkInputKind::Skip => continue,
-                    LinkInputKind::MarkIncomplete => {
-                        saw_any = true;
-                        complete = false;
-                    }
-                    LinkInputKind::Parse => {
-                        saw_any = true;
-                        match fs::read(p) {
-                            Ok(bytes) => match parse_object_or_archive(&bytes) {
-                                ObjParseOutcome::Complete(g) => merged.merge(g),
-                                ObjParseOutcome::Incomplete(_) => complete = false,
-                            },
-                            Err(_) => complete = false,
-                        }
-                    }
-                }
-            }
-            if saw_any {
-                let rec = LinkCaptureRecord {
-                    output_exe: out_key.clone(),
-                    exe_blake3: None,
-                    complete,
-                    had_shared_section: merged.had_shared_section,
-                    defined_symbols: merged.defined_symbols,
-                    reverse_edges: merged
-                        .reverse_edges
-                        .into_iter()
-                        .map(|(k, v)| (k, v.into_iter().collect()))
-                        .collect(),
-                };
-                pending_capture = Some((out_key, out_canon, PathBuf::from(cap_dir), rec));
-            }
-        }
-    }
-
-    let status = match Command::new(&real_linker).args(args).status() {
-        Ok(st) => st,
-        Err(e) => {
-            eprintln!("carnage _link: failed spawning `{real_linker}`: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
-    if status.success()
-        && let Some((out_key, out_canon, cap_dir, mut rec)) = pending_capture
-    {
-        if let Ok(exe_bytes) = fs::read(&out_canon) {
-            rec.exe_blake3 = Some(blake3::hash(&exe_bytes).to_hex().to_string());
-        }
-        if let Ok(json) = serde_json::to_vec(&rec) {
-            let h = blake3::hash(out_key.as_bytes()).to_hex();
-            let dst = cap_dir.join(format!("{}.json", &h[..16]));
-            let _ = write_bytes_atomic(&dst, &json);
-        }
-    }
-
-    ExitCode::from(status.code().unwrap_or(1) as u8)
 }
 
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -420,23 +176,6 @@ fn pkg_name_from_id(id: &str) -> String {
         return before_hash.to_string();
     }
     id.split_whitespace().next().unwrap_or(id).to_string()
-}
-
-fn write_linker_shim(dir: &Path, carnage_bin: Option<&Path>) -> Result<PathBuf, String> {
-    let exe = match carnage_bin {
-        Some(p) => p.to_path_buf(),
-        None => env::current_exe().map_err(|e| format!("current_exe: {e}"))?,
-    };
-    let shim = dir.join("carnage-link.sh");
-    let script = format!("#!/bin/sh\nexec '{}' _link \"$@\"\n", exe.display());
-    fs::write(&shim, script).map_err(|e| format!("write linker shim: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod linker shim: {e}"))?;
-    }
-    Ok(shim)
 }
 
 fn manifest_declares_custom_harness(manifest_dir: &Path, target_name: &str) -> bool {
@@ -744,7 +483,7 @@ fn build_shard_from_graph(
         nodes.push(Cgr1Node {
             sym_key: sym.clone(),
             demangled_path: demangled,
-            source_file: String::new(),
+            bridge_id: [0u8; 16],
             flags,
             test_name,
         });
@@ -777,45 +516,61 @@ fn build_shard_from_graph(
     }
 }
 
-fn load_captures_map(cap_dir: &Path) -> CapturesIndex {
-    let mut idx = CapturesIndex::default();
-    let Ok(rd) = fs::read_dir(cap_dir) else {
-        return idx;
-    };
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        if let Ok(bytes) = fs::read(&p)
-            && let Ok(rec) = serde_json::from_slice::<LinkCaptureRecord>(&bytes)
-        {
-            if let Some(b3) = &rec.exe_blake3 {
-                idx.by_blake3.insert(b3.clone(), rec.clone());
-            }
-            let key = fs::canonicalize(&rec.output_exe).unwrap_or_else(|_| PathBuf::from(&rec.output_exe));
-            idx.by_path.insert(key, rec);
+fn cargo_target_linker_env_key(root: &Path) -> Option<String> {
+    let out = Command::new("rustc")
+        .arg("-vV")
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let host = text
+        .lines()
+        .find_map(|l| l.strip_prefix("host:"))
+        .map(str::trim)?;
+    if host.is_empty() {
+        return None;
+    }
+    let mut key = String::from("CARGO_TARGET_");
+    for ch in host.chars() {
+        if ch == '-' {
+            key.push('_');
+        } else {
+            key.push(ch.to_ascii_uppercase());
         }
     }
-    idx
+    key.push_str("_LINKER");
+    Some(key)
 }
 
-/// Builds a complete lazy-sharded `CGR1` archive for `ws_root` using stable `cargo test --no-run`
-/// + linker-intercepted `.o`/`.rlib` relocation capture + `.d` dep-info + `--list --format terse`.
-pub fn build_cgr1_archive(ws_root: &Path, opts: &Cgr1BuildOptions) -> Result<Cgr1BuildReport, String> {
-    let t0 = Instant::now();
-    let root = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
-    let ws_graph = load_workspace_graph(&root, false)?;
-    let baseline_sha = git_rev_parse_head(&root)?;
-    let build_digest = compute_cgr1_build_digest(&root, &opts.profile, &opts.rustflags);
+/// Active linker-capture session for single-pass `CGR1` indexing (automatically cleans up `tmp_dir`).
+pub struct Cgr1LiveCaptureSession {
+    tmp_dir: PathBuf,
+    pub cap_dir: PathBuf,
+    pub shim: PathBuf,
+    pub target_prefix: String,
+    pub linker_env_key: Option<String>,
+}
 
+impl Drop for Cgr1LiveCaptureSession {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.tmp_dir);
+    }
+}
+
+pub fn prepare_live_capture(
+    ws_root: &Path,
+    carnage_bin: Option<&Path>,
+) -> Result<Cgr1LiveCaptureSession, String> {
+    let root = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
     let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = env::temp_dir().join(format!("carnage_cgr1_cap_{}_{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     let cap_dir = tmp_dir.join("caps");
     fs::create_dir_all(&cap_dir).map_err(|e| format!("create capture dir: {e}"))?;
-    let shim = write_linker_shim(&tmp_dir, opts.carnage_bin.as_deref())?;
-
+    let shim = write_linker_shim(&tmp_dir, carnage_bin)?;
     let target_dir = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("target"));
@@ -823,39 +578,32 @@ pub fn build_cgr1_archive(ws_root: &Path, opts: &Cgr1BuildOptions) -> Result<Cgr
         .unwrap_or(target_dir)
         .to_string_lossy()
         .into_owned();
-    let combined_rustflags = if opts.rustflags.trim().is_empty() {
-        format!("-C linker={}", shim.display())
-    } else {
-        format!("{} -C linker={}", opts.rustflags.trim(), shim.display())
-    };
+    let linker_env_key = cargo_target_linker_env_key(&root);
+    Ok(Cgr1LiveCaptureSession {
+        tmp_dir,
+        cap_dir,
+        shim,
+        target_prefix,
+        linker_env_key,
+    })
+}
 
-    let mut cmd = Command::new("cargo");
-    cmd.args(["test", "--no-run", "--workspace", "--message-format=json"])
-        .current_dir(&root)
-        .env("RUSTFLAGS", &combined_rustflags)
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env("CARNAGE_LINK_CAPTURE_DIR", &cap_dir)
-        .env("CARNAGE_LINK_TARGET_PREFIX", &target_prefix)
-        .env("CARGO_INCREMENTAL", "0")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if opts.profile == "release" {
-        cmd.arg("--release");
-    }
-    let out = cmd.output().map_err(|e| format!("spawn cargo test --no-run: {e}"))?;
-    if !out.status.success() {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "cargo test --no-run failed (exit {:?}): {}",
-            out.status.code(),
-            err.trim()
-        ));
-    }
+/// Finalizes a `CGR1` archive from an already-completed `cargo test --no-run --message-format=json` pass.
+pub fn finish_live_capture(
+    session: Cgr1LiveCaptureSession,
+    ws_root: &Path,
+    opts: &Cgr1BuildOptions,
+    cargo_json_stdout: &[u8],
+    t0: Instant,
+) -> Result<Cgr1BuildReport, String> {
+    let root = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+    let ws_graph = load_workspace_graph(&root, false)?;
+    let baseline_sha = git_rev_parse_head(&root)?;
+    let build_digest = compute_cgr1_build_digest(&root, &opts.profile, &opts.rustflags);
 
-    let captures = load_captures_map(&cap_dir);
+    let captures = load_captures_map(&session.cap_dir);
     let (captured_units, has_excluded_local_dep) =
-        collect_captured_units(&root, &ws_graph, &out.stdout);
+        collect_captured_units(&root, &ws_graph, cargo_json_stdout);
     let (dir, shards) = assemble_cgr1(
         &root,
         &ws_graph,
@@ -863,7 +611,7 @@ pub fn build_cgr1_archive(ws_root: &Path, opts: &Cgr1BuildOptions) -> Result<Cgr
         &captures,
         has_excluded_local_dep,
     );
-    let _ = fs::remove_dir_all(&tmp_dir);
+    drop(session);
 
     let total_nodes: usize = shards.iter().map(|s| s.nodes.len()).sum();
     let total_edges: usize = shards.iter().map(|s| s.rev_edges.edges.len()).sum();
@@ -881,7 +629,6 @@ pub fn build_cgr1_archive(ws_root: &Path, opts: &Cgr1BuildOptions) -> Result<Cgr
         .clone()
         .unwrap_or_else(|| root.join("target").join("carnage-cgr1.bin"));
     write_bytes_atomic(&archive_path, &raw_bytes)?;
-
     if opts.publish_mq {
         publish_to_mq_cache(&root, &raw_bytes)?;
     }
@@ -898,6 +645,50 @@ pub fn build_cgr1_archive(ws_root: &Path, opts: &Cgr1BuildOptions) -> Result<Cgr
         incomplete_units,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+/// Builds a `CGR1` archive for `ws_root` using stable `cargo test --no-run` + linker capture.
+pub fn build_cgr1_archive(ws_root: &Path, opts: &Cgr1BuildOptions) -> Result<Cgr1BuildReport, String> {
+    let t0 = Instant::now();
+    let root = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+    let _ = git_rev_parse_head(&root)?;
+    let session = prepare_live_capture(&root, opts.carnage_bin.as_deref())?;
+
+    let mut cmd = Command::new("cargo");
+    cmd.args(["test", "--no-run", "--workspace", "--message-format=json"])
+        .current_dir(&root)
+        .env("CARNAGE_LINK_CAPTURE_DIR", &session.cap_dir)
+        .env("CARNAGE_LINK_TARGET_PREFIX", &session.target_prefix)
+        .env("CARGO_INCREMENTAL", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(env_key) = &session.linker_env_key {
+        if !opts.rustflags.trim().is_empty() {
+            cmd.env("RUSTFLAGS", opts.rustflags.trim());
+        }
+        cmd.env(env_key, &session.shim);
+    } else {
+        let combined = if opts.rustflags.trim().is_empty() {
+            format!("-C linker={}", session.shim.display())
+        } else {
+            format!("{} -C linker={}", opts.rustflags.trim(), session.shim.display())
+        };
+        cmd.env("RUSTFLAGS", &combined)
+            .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    }
+    if opts.profile == "release" {
+        cmd.arg("--release");
+    }
+    let out = cmd.output().map_err(|e| format!("spawn cargo test --no-run: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "cargo test --no-run failed (exit {:?}): {}",
+            out.status.code(),
+            err.trim()
+        ));
+    }
+    finish_live_capture(session, &root, opts, &out.stdout, t0)
 }
 
 fn make_unit_key(cname: &str, kind_tag: &str, tname: Option<&str>) -> String {
@@ -1428,6 +1219,13 @@ fn assemble_cgr1(
             closure.len() < ws_graph.members.len()
                 && ws_graph.has_skipped_feature_unification(&closure)
         });
+
+    let ws_crate_idents: BTreeSet<String> = ws_graph
+        .members
+        .iter()
+        .map(|m| m.replace('-', "_"))
+        .collect();
+    let shards = crate::cgr1::contract::contract_workspace_shards(shards, &ws_crate_idents);
 
     let dir = Cgr1Directory {
         units,

@@ -7,10 +7,20 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::cgr1::wire::{
-    Cgr1Archive, Cgr1InputRole, Cgr1TargetKind, NODE_FLAG_BOUNDARY, NODE_FLAG_COLLAPSED_SECTION,
-    NODE_FLAG_INIT_ROOT, NODE_FLAG_TEST, UNIT_FLAG_BOUNDARY, UNIT_FLAG_INCOMPLETE,
-    UNIT_FLAG_SHARED_SECTION,
+    Cgr1Archive, Cgr1InputRole, Cgr1Node, Cgr1TargetKind, NODE_FLAG_BOUNDARY,
+    NODE_FLAG_COLLAPSED_SECTION, NODE_FLAG_INIT_ROOT, NODE_FLAG_TEST, UNIT_FLAG_BOUNDARY,
+    UNIT_FLAG_INCOMPLETE, UNIT_FLAG_SHARED_SECTION, blake3_bridge_id,
 };
+
+fn effective_bridge_id(node: &Cgr1Node) -> Option<[u8; 16]> {
+    if node.bridge_id != [0u8; 16] {
+        Some(node.bridge_id)
+    } else if !node.sym_key.is_empty() {
+        Some(blake3_bridge_id(&node.sym_key))
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cgr1DiffEntry {
@@ -237,7 +247,7 @@ fn run_lazy_shard_bfs(
     let newly_loaded = archive.loaded_shards_count - before_loaded;
 
     let mut widened: BTreeSet<u32> = BTreeSet::new();
-    let mut global_sym_to_nodes: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
+    let mut global_sym_to_nodes: BTreeMap<[u8; 16], Vec<(u32, u32)>> = BTreeMap::new();
     let mut seed_nodes: Vec<(u32, u32)> = Vec::new();
     let mut matched_edits: BTreeSet<usize> = BTreeSet::new();
 
@@ -255,7 +265,9 @@ fn run_lazy_shard_bfs(
             widened.insert(uid);
         }
         for (nid, node) in shard.nodes.iter().enumerate() {
-            global_sym_to_nodes.entry(node.sym_key.clone()).or_default().push((uid, nid as u32));
+            if let Some(bid) = effective_bridge_id(node) {
+                global_sym_to_nodes.entry(bid).or_default().push((uid, nid as u32));
+            }
             for (ei, edited) in req.edit_summary.edited_symbols.iter().enumerate() {
                 if symbol_matches_edit(&node.demangled_path, &node.sym_key, edited) {
                     matched_edits.insert(ei);
@@ -290,7 +302,8 @@ fn run_lazy_shard_bfs(
             };
         };
         let node = &shard.nodes[nid as usize];
-        let (node_sym, node_flags, node_test) = (node.sym_key.clone(), node.flags, node.test_name.clone());
+        let (node_bridge, node_flags, node_test) =
+            (effective_bridge_id(node), node.flags, node.test_name.clone());
         let listed_has = !node_test.is_empty()
             && shard.listed_tests.binary_search_by(|t| t.as_bytes().cmp(node_test.as_bytes())).is_ok();
         let intra_callers: Vec<u32> = shard.rev_edges.neighbors(nid as usize).to_vec();
@@ -319,9 +332,11 @@ fn run_lazy_shard_bfs(
                 q.push_back((uid, caller_nid));
             }
         }
-        if let Some(peers) = global_sym_to_nodes.get(&node_sym) {
+        if let Some(bid) = node_bridge
+            && let Some(peers) = global_sym_to_nodes.get(&bid)
+        {
             for &(peer_uid, peer_nid) in peers {
-                if peer_uid != uid && visited.insert((peer_uid, peer_nid)) {
+                if visited.insert((peer_uid, peer_nid)) {
                     q.push_back((peer_uid, peer_nid));
                 }
             }

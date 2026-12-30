@@ -404,6 +404,11 @@ fn compile_one_invocation(
     if !cfg.rustflags.is_empty() {
         cmd.env("RUSTFLAGS", cfg.rustflags);
     }
+    if let Some((env_key, shim, cap_dir, target_prefix)) = cfg.cgr1_capture {
+        cmd.env(env_key, shim)
+            .env("CARNAGE_LINK_CAPTURE_DIR", cap_dir)
+            .env("CARNAGE_LINK_TARGET_PREFIX", target_prefix);
+    }
     if cfg.disable_incr {
         cmd.env("CARGO_INCREMENTAL", "0");
     }
@@ -417,6 +422,12 @@ fn compile_one_invocation(
     }
     match cmd.output() {
         Ok(out) => {
+            if let Some(buf) = cfg.cgr1_json_out
+                && let Ok(mut g) = buf.lock()
+            {
+                g.extend_from_slice(&out.stdout);
+                g.push(b'\n');
+            }
             if cfg.gha && !cfg.silent {
                 state.stderr_log.push_str(&String::from_utf8_lossy(&out.stderr));
             }
@@ -757,6 +768,8 @@ pub struct OverlapRunConfig<'a> {
     pub run_ratchet_bin: Option<&'a str>,
     pub silent: bool,
     pub gha: bool,
+    pub cgr1_capture: Option<(&'a str, &'a Path, &'a Path, &'a str)>,
+    pub cgr1_json_out: Option<&'a Mutex<Vec<u8>>>,
 }
 
 fn run_one_clippy(

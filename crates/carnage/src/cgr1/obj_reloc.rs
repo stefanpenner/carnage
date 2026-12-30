@@ -716,7 +716,7 @@ fn demangle_legacy(mut rest: &str) -> Option<String> {
         }
         let len: usize = rest[..digits_end].parse().ok()?;
         rest = &rest[digits_end..];
-        if len > rest.len() {
+        if len > rest.len() || !rest.is_char_boundary(len) {
             return None;
         }
         let seg = &rest[..len];
@@ -785,12 +785,17 @@ fn demangle_v0_path(rest: &str) -> Option<String> {
             if i < bytes.len() && bytes[i] == b'_' {
                 i += 1;
             }
-            if len > 0 && i + len <= bytes.len() {
-                let ident = &rest[i..i + len];
+            if let Some(end) = i.checked_add(len)
+                && len > 0
+                && end <= bytes.len()
+                && rest.is_char_boundary(i)
+                && rest.is_char_boundary(end)
+            {
+                let ident = &rest[i..end];
                 if ident.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
                     segs.push(ident.to_string());
                 }
-                i += len;
+                i = end;
                 continue;
             }
         }

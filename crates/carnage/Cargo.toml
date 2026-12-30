@@ -48,6 +48,7 @@ allow_io = [
     "bin::stress",
     "callgraph",
     "cgr1::cli",
+    "cgr1::linker",
     "cgr1::producer",
     "check",
     "ci",

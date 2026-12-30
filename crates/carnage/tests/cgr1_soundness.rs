@@ -352,21 +352,21 @@ fn cgr1_02_lazy_shard_isolation_corruption_drift_and_all_boundaries() {
                 Cgr1Node {
                     sym_key: "_ZN4core4leafE".into(),
                     demangled_path: "core::leaf".into(),
-                    source_file: String::new(),
+                    bridge_id: [0u8; 16],
                     flags: 0,
                     test_name: String::new(),
                 },
                 Cgr1Node {
                     sym_key: "_ZN3app6t_usesE".into(),
                     demangled_path: "app::t_uses".into(),
-                    source_file: String::new(),
+                    bridge_id: [0u8; 16],
                     flags: NODE_FLAG_TEST,
                     test_name: "t_uses".into(),
                 },
                 Cgr1Node {
                     sym_key: "_ZN3app9t_ignoredE".into(),
                     demangled_path: "app::t_ignored".into(),
-                    source_file: String::new(),
+                    bridge_id: [0u8; 16],
                     flags: NODE_FLAG_TEST,
                     test_name: "t_other".into(),
                 },
@@ -380,7 +380,7 @@ fn cgr1_02_lazy_shard_isolation_corruption_drift_and_all_boundaries() {
             nodes: vec![Cgr1Node {
                 sym_key: "_ZN4core4leafE".into(),
                 demangled_path: "core::leaf".into(),
-                source_file: String::new(),
+                bridge_id: [0u8; 16],
                 flags: 0,
                 test_name: String::new(),
             }],
@@ -393,7 +393,7 @@ fn cgr1_02_lazy_shard_isolation_corruption_drift_and_all_boundaries() {
             nodes: vec![Cgr1Node {
                 sym_key: "_ZN9unrelated1xE".into(),
                 demangled_path: "unrelated::x".into(),
-                source_file: String::new(),
+                bridge_id: [0u8; 16],
                 flags: NODE_FLAG_BOUNDARY,
                 test_name: String::new(),
             }],
@@ -908,7 +908,7 @@ fn cgr1_04_tla_exhaustive_model_check_and_mutation_killers() {
         nodes: vec![Cgr1Node {
             sym_key: "_ZN1a1fE".into(),
             demangled_path: "a::f".into(),
-            source_file: String::new(),
+            bridge_id: [0u8; 16],
             flags: 0,
             test_name: String::new(),
         }],

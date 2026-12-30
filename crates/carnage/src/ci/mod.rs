@@ -801,6 +801,20 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     let run_ratchet_bin = (!opts.skip_ratchet && root.join(".carnage/ratchet.txt").is_file())
         .then_some(carnage_str.as_str());
 
+    let want_cgr1_save =
+        !ratchet_only && opts.save_ws_seed && env_bool("CARNAGE_CGR1_SAVE") && root.join("Cargo.lock").is_file();
+    let live_cgr1_session = if want_cgr1_save && target_plan.full {
+        crate::cgr1::producer::prepare_live_capture(&root, env::current_exe().ok().as_deref()).ok()
+    } else {
+        None
+    };
+    let cgr1_json_buf = std::sync::Mutex::new(Vec::new());
+    let cgr1_capture_arg = live_cgr1_session.as_ref().and_then(|s| {
+        s.linker_env_key
+            .as_deref()
+            .map(|k| (k, s.shim.as_path(), s.cap_dir.as_path(), s.target_prefix.as_str()))
+    });
+
     let overlap_cfg = executor::OverlapRunConfig {
         root: &root,
         plan: &target_plan,
@@ -811,7 +825,10 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
         run_ratchet_bin,
         silent,
         gha,
+        cgr1_capture: cgr1_capture_arg,
+        cgr1_json_out: cgr1_capture_arg.map(|_| &cgr1_json_buf),
     };
+    let used_live_capture = cgr1_capture_arg.is_some();
     let (mut stages, mq_summary, mut all_ok) = executor::execute_overlapped_plan(&overlap_cfg);
     executor::write_mq_summary_if_requested(&mq_summary);
 
@@ -898,6 +915,7 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
         let st = save_ws_seed_after_run(&root, opts, &plan, silent);
         stages.push(st);
         if env_bool("CARNAGE_CGR1_SAVE") {
+            let t_cgr = Instant::now();
             let ws_dir = seed::ws::ws_seed_dir_for(&plan.env_key, &plan.deps_hash);
             let self_exe = env::current_exe().ok();
             let cgr_opts = crate::cgr1::producer::Cgr1BuildOptions {
@@ -908,10 +926,21 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
                 publish_mq: false,
                 quiet: silent,
             };
-            if let Err(e) = crate::cgr1::producer::build_cgr1_archive(&root, &cgr_opts)
-                && !silent
+            let res = if used_live_capture
+                && let Some(session) = live_cgr1_session
             {
-                eprintln!("⚠ CGR1 save failed: {e}");
+                let captured_json = cgr1_json_buf.into_inner().unwrap_or_default();
+                crate::cgr1::producer::finish_live_capture(session, &root, &cgr_opts, &captured_json, t_cgr)
+            } else {
+                crate::cgr1::producer::build_cgr1_archive(&root, &cgr_opts)
+            };
+            match res {
+                Ok(rep) if !silent => println!(
+                    "✓ CGR1 saved ({} B, {} units, {:.1} ms)",
+                    rep.archive_bytes, rep.units, rep.elapsed_ms
+                ),
+                Err(e) if !silent => eprintln!("⚠ CGR1 save failed: {e}"),
+                _ => {}
             }
         }
     }

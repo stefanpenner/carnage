@@ -1,22 +1,73 @@
 //! CLI dispatch for `carnage _link` and `carnage cgr1 build|inspect|query`.
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use crate::cgr1::eval::{
     Cgr1Decision, Cgr1DiffEntry, Cgr1EditSummary, Cgr1EvalRequest, Cgr1EvalResult, evaluate_cgr1,
 };
+use crate::cgr1::linker::run_link_capture;
 use crate::cgr1::producer::{
-    Cgr1BuildOptions, build_cgr1_archive, compute_cgr1_build_digest, run_link_capture,
+    Cgr1BuildOptions, build_cgr1_archive, compute_cgr1_build_digest,
 };
-use crate::cgr1::wire::Cgr1Archive;
+use crate::cgr1::wire::{Cgr1Archive, Cgr1ByteSource};
 use crate::ci::scope::read_pr_diff_entries;
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
-use std::collections::BTreeSet;
-use std::process::Command;
+
+struct Cgr1FileSource {
+    path: PathBuf,
+    len: u64,
+}
+
+impl Cgr1FileSource {
+    fn open(path: &Path) -> Result<Self, String> {
+        let len = fs::metadata(path)
+            .map_err(|e| format!("stat CGR1 {}: {e}", path.display()))?
+            .len();
+        Ok(Self {
+            path: path.to_path_buf(),
+            len,
+        })
+    }
+}
+
+impl Cgr1ByteSource for Cgr1FileSource {
+    fn total_len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or("CGR1 file offset overflow")?;
+        if end > self.len {
+            return Err(format!("CGR1 file read out of bounds ({end} > {})", self.len));
+        }
+        let mut handle = fs::OpenOptions::new()
+            .read(true)
+            .open(&self.path)
+            .map_err(|e| format!("open CGR1 {}: {e}", self.path.display()))?;
+        handle
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek CGR1 to {offset}: {e}"))?;
+        let mut buf = vec![0u8; len];
+        handle
+            .read_exact(&mut buf)
+            .map_err(|e| format!("read CGR1 {len}B at {offset}: {e}"))?;
+        Ok(buf)
+    }
+}
+
+/// Opens an on-disk `CGR1` archive with seek-only lazy I/O (reads ONLY Header + Directory on open).
+pub fn open_cgr1_file(path: &Path) -> Result<Cgr1Archive, String> {
+    let src = Cgr1FileSource::open(path)?;
+    Cgr1Archive::from_source(Box::new(src))
+}
 
 fn git_show_text(root: &Path, rev: &str, rel: &str) -> Option<String> {
     let out = Command::new("git")
@@ -156,9 +207,7 @@ pub fn query_cgr1_for_diff(
     rustflags: &str,
 ) -> Result<Cgr1EvalResult, String> {
     let root = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
-    let raw = fs::read(archive_path)
-        .map_err(|e| format!("read CGR1 {}: {e}", archive_path.display()))?;
-    let mut archive = Cgr1Archive::from_bytes(raw)?;
+    let mut archive = open_cgr1_file(archive_path)?;
 
     let drift_changes = if archive.header.baseline_sha != base_sha {
         read_pr_diff_entries(&root, &archive.header.baseline_sha, base_sha)
@@ -291,14 +340,7 @@ fn run_cgr1_inspect_cli(args: &[String]) -> ExitCode {
             i += 1;
         }
     }
-    let raw = match fs::read(path_str) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("read {path_str}: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let archive = match Cgr1Archive::from_bytes(raw) {
+    let archive = match open_cgr1_file(Path::new(path_str)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("invalid CGR1: {e}");
