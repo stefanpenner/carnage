@@ -165,3 +165,4 @@ velocity examples/src/concurrency.rs::first_ok
 velocity examples/src/concurrency.rs::first_reply
 velocity examples/src/concurrency.rs::sync_all
 velocity examples/src/orbit.rs::run
+# probe v0.4.4
