@@ -25,6 +25,8 @@ Build-input & mtime scan (< 1 ms on unchanged files)
      └─ `carnage test`:
          ├─ Baseline unverified / prior failure? ────▶ Full cargo test fallback
          ├─ #[test]-only body edit ──────────────────▶ Narrowed test filter
+         ├─ Impure unit test (`test_purity.rs`),
+         │   `panic = "abort"`, or missing libstd? ──▶ Scoped/full cargo test fallback
          ├─ Cranelift-eligible body (hot_runner on) ─▶ JIT + atomic slot patch + scoped tests
          └─ Unsupported construct ───────────────────▶ Scoped/full cargo test fallback
 ```
@@ -49,7 +51,7 @@ It does not stub:
 
 ## 4. Verified Fault-Injection Matrix
 
-`cargo test --workspace` (including [nemesis_tests.rs](../crates/carnage/src/nemesis_tests.rs), [stellar_regressions.rs](../crates/carnage/tests/stellar_regressions.rs), and [seed/tests.rs](../crates/carnage/src/seed/tests.rs)), `carnage-driver` tests, and [bench.rs](../examples/src/bin/bench.rs) test these failure classes:
+`cargo test --workspace` (including [nemesis_tests.rs](../crates/carnage/src/nemesis_tests.rs), [nemesis_differential.rs](../crates/carnage/tests/nemesis_differential.rs), [stellar_regressions.rs](../crates/carnage/tests/stellar_regressions.rs), and [seed/tests.rs](../crates/carnage/src/seed/tests.rs)), `carnage-driver` tests, and [bench.rs](../examples/src/bin/bench.rs) test these failure classes:
 
 | Injected Fault | Expected Behavior | Verified |
 |---|---|:---:|
@@ -64,9 +66,13 @@ It does not stub:
 | `Cargo.toml`, `Cargo.lock`, `.cargo/config`, `rust-toolchain`, `build.rs`, new bin/test target, or `RUSTFLAGS` edit | Fails closed to `fallback-full` (`build_inputs.rs`) | Yes |
 | `build.rs` `rerun-if-changed` file, recursive dir, symlink, `>4,096` entries, or `rerun-if-env-changed` edit | Fails closed to `fallback-full` (`workspace/out_dir.rs`, `stellar_regressions.rs`) | Yes |
 | Older-mtime broken worktree or vendored `path` dep after CoW Seed restore | Rejected by `cargo check` (`seed/tests.rs`) | Yes |
+| Cranelift JIT differential fuzz (24 generated scalar fns, parameter-swap cache key, overflow, `r#` raw idents, `unsafe`/`const`/`ref`/turbofish) | Bit-for-bit parity with `rustc` or fails closed without corrupting cache (`nemesis_differential.rs`, `cranelift_cache.rs`) | Yes |
+| `HotRunner` nemesis corpus & unit guards (Edition 2024 `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, `#![no_std]`, cross-cdylib panicking patch, `panic = "abort"`, 5 `test_purity` classes) | Matches `cargo test`, catches patched panics via `C-unwind` + shared dynamic `libstd`, skips impure tests (`nemesis_differential.rs`, `hot_runner.rs`, `test_purity.rs`) | Yes |
+| Mixed `lib` + `bin` same crate name and `Cargo.toml` edit with `Cargo.lock` | Separate capture stems; never forces `--locked` solely from `Cargo.lock` (`stellar_regressions.rs`) | Yes |
 
 ## 5. Current Limits
 
-- **Nightly ABI for `carnage-driver`:** `carnage-driver` links against `rustc_private` and activates only when the workspace toolchain matches the driver nightly. Mismatched toolchains revert to one-shot isolated `rustc --emit=metadata`.
-- **Cranelift lowering scope:** `cranelift_cache.rs` lowers `(i64, ...) -> i64` concrete bodies to native code and reverts to `cargo test` for richer signatures.
+- **Nightly ABI for `carnage-driver`:** `carnage-driver` links against `rustc_private` and activates only when the workspace toolchain matches the driver nightly. Mismatched toolchains revert to one-shot isolated `rustc --emit=metadata`. Shallow HIR skipping is disabled for `proc-macro` crates.
+- **Cranelift lowering scope (`cranelift_cache.rs`):** Lowers pure `(i64 | i32 | u64 | bool, ...) -> i64 | i32 | u64 | bool` concrete bodies using `wrapping_add`/`wrapping_sub`/`wrapping_mul`, `saturating_*`, `min`/`max`, bitwise `&`/`|`/`^`/`!`, non-zero constant `/` and `%`, comparisons, `let` bindings, `if`/`else`, and blocks. Unchecked runtime `+`, `-`, `*`, or `-x`, shifts, loops, ambiguous integer types, shadowed primitive type names, `unsafe`, `const`, `ref`, `where`, turbofish, and richer signatures fail closed to `HotRunner` `dylib` patching or `cargo test`.
+- **HotRunner test purity (`test_purity.rs`):** Only stateless, synchronous, inline `#[test]` unit tests run in-process inside `HotRunner`. Out-of-line test submodules (`mod helpers;`), global state (`static`, `OnceLock`, `LazyLock`, `thread_local!`, `env`), OS I/O or subprocesses, `#[should_panic]`/`#[ignore]`/`Result`/`async`/`unsafe`/`module_path!`, custom macros, sibling files with root global state or process termination, patched bodies introducing host effects, and `panic = "abort"` profiles (in `Cargo.toml`, `.cargo/config.toml`, `$CARGO_HOME/config.toml`, or env vars) fail closed to `cargo test`. Enable `test_impure` in `carnage ratchet` to locate and migrate impure unit tests.
 - **Call-graph source:** On matching nightly, `carnage-driver` enriches call graphs via `tcx` (`query_graph`). On stable, `callgraph.rs` derives edges conservatively from `syn` ASTs.

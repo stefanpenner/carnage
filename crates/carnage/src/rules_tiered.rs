@@ -132,6 +132,7 @@ pub struct TieredOptions {
     pub safe: bool,
     pub live: bool,
     pub verify: bool,
+    pub test_impure: bool,
     pub tcb: bool,
     pub test: bool,
     pub root: bool,
@@ -1285,7 +1286,9 @@ pub fn audit_tiered_file(
     options.safe |= options.tcb;
     options.test |= is_test_attr(&parsed.attrs);
     options.verify &= !options.allow_io && !options.binary;
-    if !options.safe && (options.test || !(options.hot || options.live || options.verify)) {
+    if !options.safe
+        && (options.test || !(options.hot || options.live || options.verify || options.test_impure))
+    {
         return Default::default();
     }
     let mut file_hash_fields = BTreeSet::new();
@@ -1356,6 +1359,9 @@ pub fn audit_tiered_file(
         }
     }
     visitor.visit_file(parsed);
+    if options.test_impure && !options.test && !options.binary {
+        crate::test_purity::collect_impure_unit_tests(rel_file, parsed, &mut visitor.keys);
+    }
     (visitor.findings, visitor.keys)
 }
 

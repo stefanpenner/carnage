@@ -139,3 +139,26 @@ Pair each `.tla` file with a matching `.cfg` file. Reference each model in that 
 
 The legacy `tiers` key still works. The `proven` tier enables the `verify` pack.
 Only the legacy `promises` tier adds workspace promise checks to the `live` pack.
+
+## Test Purity Ratchet (`test_impure`)
+
+`test_impure` is an opt-in rule in the `verify` pack. It uses the exact same AST classifier (`test_purity.rs`) as `HotRunner` so every finding corresponds 1:1 to a library unit test that `HotRunner` skips onto `cargo test`.
+
+Enable it at the workspace or crate level:
+
+```toml
+[workspace.metadata.carnage]
+enable = ["test_impure"]
+```
+
+To forbid new impure unit tests once the count hits zero, add `# lock test_impure=0` to `.carnage/ratchet.txt`.
+
+`carnage analyze` lists impure unit tests with fix hints, and `carnage ratchet --check` prints the same hint under any new regression:
+
+| Reason | Why `HotRunner` routes to `cargo test` | How to make the test fast |
+| --- | --- | --- |
+| `out_of_line_submod` | Out-of-line `mod helpers;` file inside `#[cfg(test)]` | Inline the test module or move shared fixtures to an integration test under `tests/` |
+| `global_state` | `static`, `OnceLock`, `LazyLock`, `thread_local!`, `env::*`, `current_dir`, `CARGO_MANIFEST_DIR`, `CARGO_BIN_EXE_*` | Pass state explicitly instead of reading or mutating process globals |
+| `process_or_io` | Filesystem, network, `Command`, threads, `sleep`, `process::exit`, `process::abort` | Inject `Fs`, `Clock`, or `Net` traits for pure logic and move OS I/O checks to `tests/` |
+| `unsupported_harness` | `#[should_panic]`, `#[ignore]`, `Result` return type, `async`, `unsafe`, `module_path!` | Assert values directly in a plain sync `#[test]` or move harness-bound tests to `tests/` |
+| `unresolved_macro` | Custom macro outside standard `assert*!`, `format*!`, `vec!`, `matches!`, `panic!` | Replace custom test macros with plain `#[test]` and `assert!` macros |

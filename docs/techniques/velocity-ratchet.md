@@ -14,10 +14,10 @@ Fast build tools cannot offset a tangled crate graph forever. Measure the top bo
 
 ## How `carnage` Measures and Locks Improvements
 
-- `carnage analyze` ranks monoliths, `pub`-fanout (`pub_items * rdeps`), `.rmeta` leaks, `build.rs` invalidation traps (`build_script_no_rerun`, `build_script_broad_watch`, `build_dep_shared_crate`, `dynamic_include`), sans-IO violations, and missing fast linkers.
+- `carnage analyze` ranks monoliths, `pub`-fanout (`pub_items * rdeps`), `.rmeta` leaks, `build.rs` invalidation traps (`build_script_no_rerun`, `build_script_broad_watch`, `build_dep_shared_crate`, `dynamic_include`), sans-IO violations, optional impure unit tests (`test_impure`), and missing fast linkers.
 - `carnage init` scaffolds `.cargo/config.toml`, [`clippy.toml`](https://doc.rust-lang.org/clippy/configuration.html), and `CARNAGE.md`.
-- `carnage ratchet` tightens `.carnage/ratchet.txt` automatically. With `--check`, it runs read-only and fails CI on regressions.
-- Configure rule packs (`fast`, `safe`, `live`, `verify`) and per-rule or per-crate `enable`/`disable` toggles in `.carnage/config.toml` or `Cargo.toml`. See [docs/packs.md](../packs.md).
+- `carnage ratchet` tightens `.carnage/ratchet.txt` automatically. With `--check`, it runs read-only and fails CI on regressions (printing inline fix hints for `test_impure` regressions).
+- Configure rule packs (`fast`, `safe`, `live`, `verify`) and per-rule or per-crate `enable`/`disable` toggles (such as `enable = ["test_impure"]`) in `.carnage/config.toml` or `Cargo.toml`. See [docs/packs.md](../packs.md).
 
 ### Code Example
 

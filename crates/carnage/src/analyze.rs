@@ -63,7 +63,7 @@ pub struct BuildConfigGap {
     pub suggestion: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct AnalyzeReport {
     pub workspace_crates: usize,
     pub tcb_crates: Vec<String>,
@@ -1409,8 +1409,9 @@ fn analyze_single_file(
     let run_safe = safe_tier || toggles.activates_safe();
     let run_live = ws_tiers.live || toggles.activates_live();
     let run_verify = ws_tiers.verify || toggles.activates_verify();
+    let run_test_impure = toggles.is_enabled_key("test_impure");
     let run_hot = is_hot || toggles.activates_hot();
-    if run_safe || run_live || run_verify || ctx.meta.tcb || run_hot {
+    if run_safe || run_live || run_verify || run_test_impure || ctx.meta.tcb || run_hot {
         let (hot, safe) = audit_tiered_file(
             ctx.name,
             rel,
@@ -1419,6 +1420,7 @@ fn analyze_single_file(
                 safe: run_safe,
                 live: run_live,
                 verify: run_verify,
+                test_impure: run_test_impure,
                 tcb: ctx.meta.requires_forbid_unsafe(safe_tier),
                 allow_io: ctx.meta.file_allows_io(crate_rel),
                 test: is_test_src,
@@ -1956,7 +1958,10 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         })
         .collect();
     if !ws_tiers.disable.is_empty() {
-        tiered_safe_keys.retain(|k| !ws_tiers.disable.iter().any(|t| rule_matches_key(t, k)));
+        tiered_safe_keys.retain(|k| {
+            k.starts_with("test_impure ")
+                || !ws_tiers.disable.iter().any(|t| rule_matches_key(t, k))
+        });
     }
     // `fast_build_keys` already evaluated per-crate EffectiveToggles (including crate `enable`
     // overriding workspace `disable`).
