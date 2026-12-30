@@ -75,6 +75,33 @@ disable = ["index_in_hot_loop", "core::long_fn"]
 - Rule names accept the short form (`"div_in_nested_loop"`) or the pack-qualified form (`"hot::div_in_nested_loop"`, `"core::long_fn"`, `"mq::carnage_gate"`).
 - Crate-level `enable` overrides workspace-level `disable` for that crate.
 
+## Path-Glob Excludes and Overrides
+
+Root `Cargo.toml` supports workspace path globs (`**`, `*`, `?`) via `exclude` and Cargo-style keyed tables under `[workspace.metadata.carnage.paths."<glob>"]`:
+
+```toml
+[workspace.metadata.carnage]
+packs = ["fast", "safe", "live", "verify"]
+exclude = ["examples/**", "xtask/**"]
+
+[workspace.metadata.carnage.paths."crates/core-*/**"]
+hot = true
+enable = ["test_impure"]
+
+[workspace.metadata.carnage.paths."crates/cli/**"]
+allow_io = true
+disable = ["test_impure", "core::long_fn"]
+
+[workspace.metadata.carnage.paths."crates/legacy/**"]
+packs = ["fast"]
+```
+
+- `exclude` skips matched paths before any rule runs (zero findings, zero ratchet lines).
+- Each `paths."<glob>"` table accepts `packs`, `hot`, `allow_io`, `allow_ffi`, `enable`, and `disable`.
+- Precedence applies top to bottom: workspace defaults, matching `paths."<glob>"` tables in file order, then crate `[package.metadata.carnage]`.
+- An explicit `core = true` crate still rejects `allow_io` and `allow_ffi` path overrides.
+- `.carnage/ratchet.txt` keeps exact per-finding keys (no globs) so every fix tightens the baseline automatically.
+
 ## Core Policy (Pure by Default)
 
 With `safe` enabled, `carnage` treats every library crate as pure `core` by default (zero `unsafe`, zero ambient OS I/O).

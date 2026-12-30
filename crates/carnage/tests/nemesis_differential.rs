@@ -497,3 +497,80 @@ mod t {
     assert_eq!(test_impurity(&single_file, Some(m), fns[1]), Some(TestImpurity::GlobalState));
     assert_eq!(test_impurity(&single_file, Some(m), fns[2]), Some(TestImpurity::Unresolved));
 }
+
+#[test]
+fn workspace_paths_glob_overrides_and_exclude_end_to_end() {
+    let dir = TempDir::new("paths_glob_e2e");
+    let ws = dir.0.as_path();
+
+    fs::create_dir_all(ws.join("crates/core-math/src")).unwrap();
+    fs::create_dir_all(ws.join("crates/legacy/src")).unwrap();
+    fs::create_dir_all(ws.join("examples/demo/src")).unwrap();
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        r#"[workspace]
+resolver = "2"
+members = ["crates/core-math", "crates/legacy", "examples/demo"]
+
+[workspace.metadata.carnage]
+packs = ["fast", "safe"]
+exclude = ["examples/**"]
+
+[workspace.metadata.carnage.paths."crates/core-*/**"]
+enable = ["test_impure"]
+
+[workspace.metadata.carnage.paths."crates/legacy/**"]
+packs = ["fast"]
+"#,
+    )
+    .unwrap();
+
+    for (rel, name) in [
+        ("crates/core-math", "core-math"),
+        ("crates/legacy", "legacy"),
+        ("examples/demo", "demo"),
+    ] {
+        fs::write(
+            ws.join(rel).join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            ws.join(rel).join("src/lib.rs"),
+            r#"pub fn add(a: i64, b: i64) -> i64 {
+    a.wrapping_add(b)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_disk() {
+        let _ = std::fs::read("missing");
+    }
+}
+"#,
+        )
+        .unwrap();
+    }
+
+    let report = carnage::analyze::run_analyze(ws).expect("run_analyze must succeed");
+    let keys = report.ratchet_keys();
+
+    assert!(
+        keys.iter().any(|k| k == "test_impure crates/core-math/src/lib.rs::tests::reads_disk::process_or_io"),
+        "core-math must inherit enable = [\"test_impure\"] from paths glob: {keys:?}"
+    );
+    assert!(
+        keys.iter().all(|k| !k.contains("examples/demo")),
+        "excluded examples/** crate must produce 0 findings: {keys:?}"
+    );
+    assert!(
+        keys.iter().all(|k| !k.contains("crates/legacy") || !k.starts_with("test_impure ")),
+        "legacy crate with packs = [\"fast\"] must not emit test_impure: {keys:?}"
+    );
+    assert!(
+        keys.iter().all(|k| !k.contains("crates/legacy/src/lib.rs::missing_forbid_unsafe")),
+        "legacy crate with packs = [\"fast\"] must not require safe/tcb forbid_unsafe: {keys:?}"
+    );
+}

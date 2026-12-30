@@ -4,7 +4,8 @@
 mod checks;
 mod config;
 pub use config::{
-    CapabilityScope, CrateMeta, WorkspaceTiers, parse_crate_meta, parse_workspace_tiers,
+    CapabilityScope, CrateMeta, PathOverride, WorkspaceTiers, glob_match, parse_crate_meta,
+    parse_workspace_tiers,
 };
 use checks::{
     block_contains_spawn, block_exits, bounded_capacity, expr_initializes_hash_collection,
