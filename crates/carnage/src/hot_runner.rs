@@ -81,12 +81,15 @@ fn detect_cranelift_backend() -> CraneliftBackend {
 }
 
 /// Non-LTO dev `RUSTFLAGS` for shadow hot-runner builds (`-C embed-bitcode=no` cuts dev `.rlib`
-/// size by ~41% and skips LLVM bitcode serialization with zero effect on release/LTO builds).
+/// size by ~41% and skips LLVM bitcode serialization with zero effect on release/LTO builds;
+/// `--cap-lints=allow` lets generated shadow trampolines compile under `#![forbid(unsafe_code)]`,
+/// module `#[forbid]`, `[workspace.lints.*]`, `[lints.*]`, `clippy::*`, and `RUSTFLAGS="-D warnings"`
+/// while still rejecting real compiler errors).
 fn hot_runner_rustflags(use_cranelift: bool) -> &'static str {
     if use_cranelift {
-        "-Z codegen-backend=cranelift -C embed-bitcode=no"
+        "-Z codegen-backend=cranelift -C embed-bitcode=no --cap-lints=allow"
     } else {
-        "-C embed-bitcode=no"
+        "-C embed-bitcode=no --cap-lints=allow"
     }
 }
 
@@ -108,6 +111,8 @@ fn flag_conflicts_with_shadow(flag: &str) -> bool {
         || cg.starts_with("lto=")
         || f.starts_with("codegen-backend=")
         || f.starts_with("-Zcodegen-backend=")
+        || f == "--cap-lints"
+        || f.starts_with("--cap-lints=")
 }
 
 fn build_shadow_rustflags(
@@ -116,9 +121,15 @@ fn build_shadow_rustflags(
     existing_encoded: Option<&str>,
 ) -> Result<ShadowRustflags, String> {
     let extra_parts: &[&str] = if use_cranelift {
-        &["-Z", "codegen-backend=cranelift", "-C", "embed-bitcode=no"]
+        &[
+            "-Z",
+            "codegen-backend=cranelift",
+            "-C",
+            "embed-bitcode=no",
+            "--cap-lints=allow",
+        ]
     } else {
-        &["-C", "embed-bitcode=no"]
+        &["-C", "embed-bitcode=no", "--cap-lints=allow"]
     };
     if let Some(enc) = existing_encoded
         && !enc.is_empty()
@@ -984,10 +995,71 @@ fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<Stri
     out
 }
 
+fn is_inheritable_root_section(line: &str) -> bool {
+    let trimmed = strip_toml_comment(line).trim();
+    if trimmed.starts_with("[[") || !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return false;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let Some(segs) = parse_toml_key_segments(inner) else {
+        return false;
+    };
+    match segs.first().map(String::as_str) {
+        Some("patch") => segs.len() >= 2,
+        Some("workspace") => matches!(
+            segs.get(1).map(String::as_str),
+            Some("package" | "dependencies" | "lints" | "metadata")
+        ),
+        _ => false,
+    }
+}
+
+fn extract_root_workspace_resolver(root: &Path) -> &'static str {
+    let Ok(raw) = fs::read_to_string(root.join("Cargo.toml")) else {
+        return "2";
+    };
+    let mut in_workspace = false;
+    for raw_line in raw.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let inner = line.trim_matches(|c| c == '[' || c == ']').trim();
+            in_workspace = parse_toml_key_segments(inner)
+                .is_some_and(|segs| segs.len() == 1 && segs[0] == "workspace");
+            continue;
+        }
+        if in_workspace
+            && let Some((lhs, rhs)) = split_unquoted_eq(line)
+            && parse_toml_key_segments(lhs)
+                .is_some_and(|segs| segs.len() == 1 && segs[0] == "resolver")
+        {
+            match rhs.trim().trim_matches(|c| c == '"' || c == '\'') {
+                "1" => return "1",
+                "2" => return "2",
+                "3" => return "3",
+                _ => {}
+            }
+        }
+    }
+    "2"
+}
+
 /// Rewrite relative `path = "..."` dependency entries in a shadow member manifest so
 /// workspace members resolve to `../<member>` (even when the real member lives at workspace root)
 /// and external relative paths resolve to their canonical absolute paths.
 fn rewrite_member_dep_paths(raw: &str, manifest_dir: &Path, state: &WorkspaceState) -> String {
+    use std::fmt::Write as _;
+    let member_dirs: Vec<(PathBuf, String)> = state
+        .crates
+        .iter()
+        .map(|(name, info)| {
+            let dir = fs::canonicalize(&info.manifest_dir)
+                .unwrap_or_else(|_| info.manifest_dir.clone());
+            (dir, format!("../{name}"))
+        })
+        .collect();
     let mut out = String::with_capacity(raw.len());
     for line in raw.lines() {
         if let Some(pos) = line.find("path = \"") {
@@ -997,18 +1069,14 @@ fn rewrite_member_dep_paths(raw: &str, manifest_dir: &Path, state: &WorkspaceSta
                 if !Path::new(rel_path).is_absolute() {
                     let resolved = fs::canonicalize(manifest_dir.join(rel_path))
                         .unwrap_or_else(|_| manifest_dir.join(rel_path));
-                    let replacement = state
-                        .crates
-                        .iter()
-                        .find(|(_, info)| {
-                            let info_dir = fs::canonicalize(&info.manifest_dir)
-                                .unwrap_or_else(|_| info.manifest_dir.clone());
-                            info_dir == resolved
-                        })
-                        .map(|(name, _)| format!("../{name}"))
-                        .unwrap_or_else(|| resolved.display().to_string());
                     out.push_str(&line[..start]);
-                    out.push_str(&replacement);
+                    if let Some((_, shadow_rel)) =
+                        member_dirs.iter().find(|(dir, _)| *dir == resolved)
+                    {
+                        out.push_str(shadow_rel);
+                    } else {
+                        let _ = write!(out, "{}", resolved.display());
+                    }
                     out.push_str(&line[start + end_rel..]);
                     out.push('\n');
                     continue;
@@ -1021,22 +1089,32 @@ fn rewrite_member_dep_paths(raw: &str, manifest_dir: &Path, state: &WorkspaceSta
     out
 }
 
-/// Extract `[workspace.package]`, `[workspace.dependencies]`, `[workspace.lints*]`, and `[patch.*]`
-/// sections from the real root `Cargo.toml`, rewriting relative `path = "..."` entries to absolute paths.
-fn extract_root_workspace_sections(root: &Path) -> String {
+/// Extract `[workspace.package]`, `[workspace.dependencies]` (including sub-tables
+/// `[workspace.dependencies.<name>]`), `[workspace.lints]` / `[workspace.lints.*]`,
+/// `[workspace.metadata]` / `[workspace.metadata.*]`, and `[patch.*]` sections from the real
+/// root `Cargo.toml`. Relative `path = "..."` entries pointing to shadow workspace members are
+/// rewritten to `crates/<member>`; external relative paths are rewritten to absolute paths.
+fn extract_root_workspace_sections(root: &Path, state: &WorkspaceState) -> String {
+    use std::fmt::Write as _;
     let Ok(raw) = fs::read_to_string(root.join("Cargo.toml")) else {
         return String::new();
     };
-    let mut out = String::new();
+    let member_dirs: Vec<(PathBuf, String)> = state
+        .crates
+        .iter()
+        .filter(|(_, info)| !info.is_bin_only)
+        .map(|(name, info)| {
+            let dir = fs::canonicalize(&info.manifest_dir)
+                .unwrap_or_else(|_| info.manifest_dir.clone());
+            (dir, format!("crates/{name}"))
+        })
+        .collect();
+    let mut out = String::with_capacity(raw.len());
     let mut keep = false;
     for line in raw.lines() {
-        let trimmed = line.trim();
+        let trimmed = strip_toml_comment(line).trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            keep = trimmed == "[workspace.package]"
-                || trimmed == "[workspace.dependencies]"
-                || trimmed == "[workspace.lints]"
-                || trimmed.starts_with("[workspace.lints.")
-                || trimmed.starts_with("[patch.");
+            keep = is_inheritable_root_section(trimmed);
         }
         if keep {
             if let Some(pos) = line.find("path = \"") {
@@ -1044,9 +1122,16 @@ fn extract_root_workspace_sections(root: &Path) -> String {
                 if let Some(end_rel) = line[start..].find('"') {
                     let rel_path = &line[start..start + end_rel];
                     if !Path::new(rel_path).is_absolute() {
-                        let abs = root.join(rel_path);
+                        let resolved = fs::canonicalize(root.join(rel_path))
+                            .unwrap_or_else(|_| root.join(rel_path));
                         out.push_str(&line[..start]);
-                        out.push_str(&abs.display().to_string());
+                        if let Some((_, shadow_rel)) =
+                            member_dirs.iter().find(|(dir, _)| *dir == resolved)
+                        {
+                            out.push_str(shadow_rel);
+                        } else {
+                            let _ = write!(out, "{}", resolved.display());
+                        }
                         out.push_str(&line[start + end_rel..]);
                         out.push('\n');
                         continue;
@@ -1371,9 +1456,10 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         fs::write(harness_src.join("lib.rs"), harness_lib)
             .map_err(|e| format!("write harness lib.rs: {e}"))?;
 
-        let extra_ws_sections = extract_root_workspace_sections(&state.root);
+        let resolver = extract_root_workspace_resolver(&state.root);
+        let extra_ws_sections = extract_root_workspace_sections(&state.root, state);
         let ws_toml = format!(
-            "[workspace]\nresolver = \"2\"\nmembers = [\n{}\n]\n\n[profile.dev]\nopt-level = 1\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n\n{}",
+            "[workspace]\nresolver = \"{resolver}\"\nmembers = [\n{}\n]\n\n[profile.dev]\nopt-level = 1\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n\n{}",
             member_paths.join("\n"),
             extra_ws_sections
         );
@@ -1572,16 +1658,18 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 .collect();
             let call_args = param_names.join(", ");
             format!(
-                "#[doc(hidden)]\n#[allow(missing_docs, non_snake_case, dead_code, unused)]\nextern \"C-unwind\" fn {shim_name}({}) -> {ret_ty} {{\n    {fn_path}({call_args})\n}}\n\n#[doc(hidden)]\n#[allow(missing_docs, non_snake_case, dead_code, unused)]\n{no_mangle_attr}\npub extern \"C\" fn {sym_name}() -> usize {{\n    {shim_name} as *const () as usize\n}}",
+                "#[doc(hidden)]\n#[allow(unsafe_code, missing_docs, non_snake_case, dead_code, unused)]\nextern \"C-unwind\" fn {shim_name}({}) -> {ret_ty} {{\n    {fn_path}({call_args})\n}}\n\n#[doc(hidden)]\n#[allow(unsafe_code, missing_docs, non_snake_case, dead_code, unused)]\n{no_mangle_attr}\npub extern \"C\" fn {sym_name}() -> usize {{\n    {shim_name} as *const () as usize\n}}",
                 params_decl.join(", ")
             )
         } else {
             format!(
-                "#[doc(hidden)]\n#[allow(missing_docs, non_snake_case, dead_code, unused)]\n{no_mangle_attr}\npub extern \"C\" fn {sym_name}() -> usize {{\n    {fn_path} as *const () as usize\n}}"
+                "#[doc(hidden)]\n#[allow(unsafe_code, missing_docs, non_snake_case, dead_code, unused)]\n{no_mangle_attr}\npub extern \"C\" fn {sym_name}() -> usize {{\n    {fn_path} as *const () as usize\n}}"
             )
         };
 
         // Write the un-instrumented edited crate root plus the ABI-matched getter returning the fn ptr.
+        // Shadow builds pass `--cap-lints=allow`, so `#![forbid(unsafe_code)]`, module `#[forbid]`,
+        // `[workspace.lints.*]`, `missing_docs`, and unused test-item lints never block compilation.
         let lib_rel = cinfo
             .src_root
             .strip_prefix(&cinfo.manifest_dir)
@@ -1590,39 +1678,7 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         if let Some(parent) = dst_lib_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        // Strip `#![forbid(unsafe_code)]` / `#![deny(unsafe_code)]` in the shadow patch copy
-        // ONLY so Edition 2024 `#[unsafe(no_mangle)]` compiles cleanly without mutating real code,
-        // and silence unused lints on `#[cfg(test)]` items (compiled with `--cfg test` without
-        // `--test`, so `#[test]` fns are not test roots in the patch dylib).
-        let mut sanitized_lib_src = String::new();
-        for attr in &parsed_lib.attrs {
-            let attr_str = attr.to_token_stream().to_string();
-            if attr_str.contains("unsafe_code")
-                && (attr_str.contains("forbid") || attr_str.contains("deny"))
-            {
-                continue;
-            }
-            sanitized_lib_src.push_str(&attr_str);
-            sanitized_lib_src.push('\n');
-        }
-        for item in &parsed_lib.items {
-            let is_test_item = match item {
-                Item::Mod(m) => m.attrs.iter().any(crate::test_purity::is_cfg_test_attr),
-                Item::Fn(f) => f
-                    .attrs
-                    .iter()
-                    .any(|a| a.path().is_ident("test") || crate::test_purity::is_cfg_test_attr(a)),
-                _ => false,
-            };
-            if is_test_item {
-                sanitized_lib_src.push_str(
-                    "#[allow(dead_code, unused_imports, unused_macros, unused_variables, missing_docs)]\n",
-                );
-            }
-            sanitized_lib_src.push_str(&item.to_token_stream().to_string());
-            sanitized_lib_src.push('\n');
-        }
-        let patched_lib = format!("{sanitized_lib_src}\n\n{getter_block}\n");
+        let patched_lib = format!("{lib_src}\n\n{getter_block}\n");
         fs::write(&dst_lib_path, patched_lib)
             .map_err(|e| format!("write patch {}: {e}", dst_lib_path.display()))?;
 
@@ -1905,15 +1961,7 @@ fn transform_crate_lib(
     }
 
     for attr in &file.attrs {
-        // Strip `#![forbid(unsafe_code)]` / `#![deny(unsafe_code)]` in the shadow AST ONLY
-        // (never the real crate) so injected atomic trampoline `transmute`s compile.
-        let attr_str = attr.to_token_stream().to_string();
-        if attr_str.contains("unsafe_code")
-            && (attr_str.contains("forbid") || attr_str.contains("deny"))
-        {
-            continue;
-        }
-        out.push_str(&attr_str);
+        out.push_str(&attr.to_token_stream().to_string());
         out.push('\n');
     }
 
@@ -2441,7 +2489,7 @@ cyclic_parent = { path = "../cyclic_parent" }
     }
 
     #[test]
-    fn transform_strips_forbid_unsafe_and_dedups_multiple_cfg_test_mods() {
+    fn transform_preserves_crate_attrs_and_dedups_multiple_cfg_test_mods() {
         let src = r#"
 #![forbid(unsafe_code)]
 pub fn add(a: i64, b: i64) -> i64 { a + b }
@@ -2471,7 +2519,7 @@ mod tests_b {
             true,
         )
         .unwrap();
-        assert!(!out.contains("forbid"));
+        assert!(out.contains("forbid"));
         assert!(out.contains("pub mod __carnage_tests_0"));
         assert!(out.contains("pub mod __carnage_tests_1"));
         assert!(tests.contains("label::tests_a::t1"));
@@ -2646,11 +2694,14 @@ mod tests {
     }
 
     #[test]
-    fn hot_runner_rustflags_disables_bitcode_on_dev_builds() {
-        assert_eq!(hot_runner_rustflags(false), "-C embed-bitcode=no");
+    fn hot_runner_rustflags_disables_bitcode_and_caps_lints_on_dev_builds() {
+        assert_eq!(
+            hot_runner_rustflags(false),
+            "-C embed-bitcode=no --cap-lints=allow"
+        );
         assert_eq!(
             hot_runner_rustflags(true),
-            "-Z codegen-backend=cranelift -C embed-bitcode=no"
+            "-Z codegen-backend=cranelift -C embed-bitcode=no --cap-lints=allow"
         );
     }
 
@@ -2723,21 +2774,30 @@ mod tests {
     fn build_shadow_rustflags_preserves_user_flags_and_fails_closed_on_conflicts() {
         assert_eq!(
             build_shadow_rustflags(false, None, None).unwrap(),
-            ShadowRustflags::Rustflags("-C embed-bitcode=no".into())
+            ShadowRustflags::Rustflags("-C embed-bitcode=no --cap-lints=allow".into())
         );
         assert_eq!(
             build_shadow_rustflags(false, Some("--cfg audit"), None).unwrap(),
-            ShadowRustflags::Rustflags("--cfg audit -C embed-bitcode=no".into())
+            ShadowRustflags::Rustflags("--cfg audit -C embed-bitcode=no --cap-lints=allow".into())
+        );
+        assert_eq!(
+            build_shadow_rustflags(false, Some("-D warnings -F unsafe_code"), None).unwrap(),
+            ShadowRustflags::Rustflags(
+                "-D warnings -F unsafe_code -C embed-bitcode=no --cap-lints=allow".into()
+            )
         );
         assert_eq!(
             build_shadow_rustflags(true, Some("--cfg audit"), None).unwrap(),
             ShadowRustflags::Rustflags(
-                "--cfg audit -Z codegen-backend=cranelift -C embed-bitcode=no".into()
+                "--cfg audit -Z codegen-backend=cranelift -C embed-bitcode=no --cap-lints=allow"
+                    .into()
             )
         );
         assert_eq!(
             build_shadow_rustflags(false, Some("--ignored"), Some("--cfg\x1faudit")).unwrap(),
-            ShadowRustflags::EncodedRustflags("--cfg\x1faudit\x1f-C\x1fembed-bitcode=no".into())
+            ShadowRustflags::EncodedRustflags(
+                "--cfg\x1faudit\x1f-C\x1fembed-bitcode=no\x1f--cap-lints=allow".into()
+            )
         );
         assert!(
             build_shadow_rustflags(false, None, Some("--cfg\x1faudit\x1f-Cembed-bitcode=yes"))
@@ -2752,6 +2812,7 @@ mod tests {
         assert!(
             build_shadow_rustflags(false, None, Some("-C\x1fpanic=abort")).is_err()
         );
+        assert!(build_shadow_rustflags(false, Some("--cap-lints=deny"), None).is_err());
         assert!(toml_sets_dev_panic_abort("[profile.dev]\npanic = \"abort\"\n"));
         assert!(toml_sets_dev_panic_abort("profile.dev.panic = \"abort\"\n"));
         assert!(toml_sets_dev_panic_abort("profile.test.panic = 'abort'\n"));
@@ -2990,5 +3051,407 @@ mod tests {
         assert!(!hr.run_test("ed24::tests::check_doubled").unwrap());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue5_hot_runner_builds_with_workspace_lints_forbid_unsafe_edition_2024() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_issue5_ws_lints_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("crates/core_lib/src")).unwrap();
+
+        fs::write(
+            ws.join("Cargo.toml"),
+            r#"[workspace]
+resolver = "3"
+members = ["crates/core_lib"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/core_lib/Cargo.toml"),
+            r#"[package]
+name = "core_lib"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+"#,
+        )
+        .unwrap();
+        let initial_lib = r#"pub fn compute(x: i64) -> i64 {
+    x + 1
+}
+
+pub fn label(s: &str) -> usize {
+    s.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_compute() {
+        assert_eq!(compute(41), 42);
+    }
+
+    #[test]
+    fn check_label() {
+        assert_eq!(label("abc"), 3);
+    }
+}
+"#;
+        fs::write(ws.join("crates/core_lib/src/lib.rs"), initial_lib).unwrap();
+
+        let state = WorkspaceState::discover(&ws).unwrap();
+        let mut hr = HotRunner::build_and_load(&state)
+            .expect("HotRunner must build when workspace forbids unsafe_code and member inherits [lints] workspace = true");
+        assert!(hr.patchable_fns.contains("core_lib::compute"));
+        assert!(hr.patchable_fns.contains("core_lib::label"));
+        assert!(hr.run_test("core_lib::tests::check_compute").unwrap());
+        assert!(hr.run_test("core_lib::tests::check_label").unwrap());
+
+        // Path B rustc patch on Edition 2024 + workspace lints must also compile and patch cleanly.
+        let edited_lib = initial_lib.replace("s.len()", "s.len() + 7");
+        fs::write(ws.join("crates/core_lib/src/lib.rs"), &edited_lib).unwrap();
+        let ptr = hr
+            .compile_rustc_patch(&state, "core_lib", "core_lib::label")
+            .expect("compile_rustc_patch must succeed under edition 2024 + workspace unsafe_code forbid");
+        hr.patch("core_lib::label", ptr).unwrap();
+        assert!(!hr.run_test("core_lib::tests::check_label").unwrap());
+
+        // Real workspace must still enforce `unsafe_code = "forbid"`!
+        let unsafe_edit = format!("{initial_lib}\npub fn bad() {{ unsafe {{}} }}\n");
+        fs::write(ws.join("crates/core_lib/src/lib.rs"), unsafe_edit).unwrap();
+        let real_check = Command::new("cargo")
+            .args(["check", "--offline"])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(
+            !real_check.status.success(),
+            "real workspace cargo check must still forbid unsafe_code"
+        );
+        let stderr = String::from_utf8_lossy(&real_check.stderr);
+        assert!(
+            stderr.contains("unsafe_code") || stderr.contains("unsafe"),
+            "expected unsafe_code forbid error, got: {stderr}"
+        );
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn issue5_sibling1_member_lints_forbid_and_crate_attr_forbid_unsafe() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_issue5_sib1_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            r#"[package]
+name = "member_forbid"
+version = "0.1.0"
+edition = "2024"
+
+[lints.rust]
+unsafe_code = "forbid"
+"#,
+        )
+        .unwrap();
+        let lib_src = r#"#![forbid(unsafe_code)]
+
+pub fn greet(name: &str) -> usize {
+    name.len()
+}
+
+#[forbid(unsafe_code)]
+pub mod strict_mod {
+    pub fn loud(name: &str) -> usize {
+        name.len() * 2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn check_greet() {
+        assert_eq!(greet("hi"), 2);
+        assert_eq!(strict_mod::loud("hi"), 4);
+    }
+}
+"#;
+        fs::write(ws.join("src/lib.rs"), lib_src).unwrap();
+
+        let state = WorkspaceState::discover(&ws).unwrap();
+        let mut hr = HotRunner::build_and_load(&state)
+            .expect("HotRunner must build with member [lints.rust], #![forbid], and module #[forbid]");
+        assert!(hr.run_test("member_forbid::tests::check_greet").unwrap());
+
+        fs::write(
+            ws.join("src/lib.rs"),
+            lib_src.replace("name.len()", "name.len() + 1"),
+        )
+        .unwrap();
+        let ptr = hr
+            .compile_rustc_patch(&state, "member_forbid", "member_forbid::greet")
+            .expect("compile_rustc_patch must succeed under #![forbid(unsafe_code)] via --cap-lints=allow");
+        hr.patch("member_forbid::greet", ptr).unwrap();
+        assert!(!hr.run_test("member_forbid::tests::check_greet").unwrap());
+
+        let mod_ptr = hr
+            .compile_rustc_patch(&state, "member_forbid", "member_forbid::strict_mod::loud")
+            .expect("compile_rustc_patch must succeed for module-level #[forbid(unsafe_code)]");
+        assert_ne!(mod_ptr, 0);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn issue5_sibling2_inline_table_and_subtable_forbid_unsafe() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_issue5_sib2_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("crates/inline_crate/src")).unwrap();
+        fs::create_dir_all(ws.join("crates/subtable_crate/src")).unwrap();
+
+        fs::write(
+            ws.join("Cargo.toml"),
+            r#"[workspace]
+resolver = "3"
+members = ["crates/inline_crate", "crates/subtable_crate"]
+
+[workspace.lints.rust]
+unsafe_code = { level = "forbid", priority = -1 }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/inline_crate/Cargo.toml"),
+            r#"[package]
+name = "inline_crate"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/inline_crate/src/lib.rs"),
+            "pub fn f(x: i64) -> i64 { x * 2 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok() { assert_eq!(f(3), 6); }\n}\n",
+        )
+        .unwrap();
+
+        fs::write(
+            ws.join("crates/subtable_crate/Cargo.toml"),
+            r#"[package]
+name = "subtable_crate"
+version = "0.1.0"
+edition = "2021"
+
+[lints.rust.unsafe_code]
+level = "forbid"
+priority = -1
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/subtable_crate/src/lib.rs"),
+            "pub fn g(x: i64) -> i64 { x + 5 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok() { assert_eq!(g(1), 6); }\n}\n",
+        )
+        .unwrap();
+
+        let state = WorkspaceState::discover(&ws).unwrap();
+        let hr = HotRunner::build_and_load(&state)
+            .expect("HotRunner must build with inline-table and sub-table unsafe_code = forbid");
+        assert!(hr.run_test("inline_crate::tests::ok").unwrap());
+        assert!(hr.run_test("subtable_crate::tests::ok").unwrap());
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn issue5_sibling3_workspace_dependencies_subtable_inheritance() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_issue5_sib3_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("crates/dep_foo/src")).unwrap();
+        fs::create_dir_all(ws.join("crates/app/src")).unwrap();
+
+        fs::write(
+            ws.join("Cargo.toml"),
+            r#"[workspace]
+resolver = "3"
+members = ["crates/dep_foo", "crates/app"]
+
+[workspace.dependencies.dep_foo]
+path = "crates/dep_foo"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/dep_foo/Cargo.toml"),
+            r#"[package]
+name = "dep_foo"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/dep_foo/src/lib.rs"),
+            "pub fn base(x: i64) -> i64 { x + 10 }\n",
+        )
+        .unwrap();
+
+        fs::write(
+            ws.join("crates/app/Cargo.toml"),
+            r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dep_foo.workspace = true
+
+[lints]
+workspace = true
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/app/src/lib.rs"),
+            "pub fn run(x: i64) -> i64 { dep_foo::base(x) * 2 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn check_run() { assert_eq!(run(5), 30); }\n}\n",
+        )
+        .unwrap();
+
+        let state = WorkspaceState::discover(&ws).unwrap();
+        let hr = HotRunner::build_and_load(&state)
+            .expect("HotRunner must preserve [workspace.dependencies.<name>] sub-tables");
+        assert!(hr.run_test("app::tests::check_run").unwrap());
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn issue5_multiline_inline_table_and_kebab_case_unsafe_code_build() {
+        #[allow(clippy::disallowed_types)]
+        let uniq = format!(
+            "carnage_issue5_multiline_kebab_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let ws = std::env::temp_dir().join(&uniq);
+        fs::create_dir_all(ws.join("crates/ml_crate/src")).unwrap();
+        fs::create_dir_all(ws.join("crates/kebab_crate/src")).unwrap();
+
+        fs::write(
+            ws.join("Cargo.toml"),
+            r#"[workspace]
+resolver = "3"
+members = ["crates/ml_crate", "crates/kebab_crate"]
+
+[workspace.lints.rust]
+unsafe_code = {
+    # multi-line TOML-1.1 inline table
+    level = "forbid",
+    priority = -1,
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/ml_crate/Cargo.toml"),
+            r#"[package]
+name = "ml_crate"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/ml_crate/src/lib.rs"),
+            "pub fn f(x: i64) -> i64 { x + 1 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok() { assert_eq!(f(1), 2); }\n}\n",
+        )
+        .unwrap();
+
+        fs::write(
+            ws.join("crates/kebab_crate/Cargo.toml"),
+            r#"[package]
+name = "kebab_crate"
+version = "0.1.0"
+edition = "2024"
+
+[lints.rust]
+unsafe-code = "forbid"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/kebab_crate/src/lib.rs"),
+            "pub fn g(x: i64) -> i64 { x + 2 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn ok() { assert_eq!(g(1), 3); }\n}\n",
+        )
+        .unwrap();
+
+        let state = WorkspaceState::discover(&ws).unwrap();
+        let hr = HotRunner::build_and_load(&state)
+            .expect("HotRunner must build with multi-line TOML-1.1 inline table and kebab-case unsafe-code = forbid");
+        assert!(hr.run_test("ml_crate::tests::ok").unwrap());
+        assert!(hr.run_test("kebab_crate::tests::ok").unwrap());
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
     }
 }
