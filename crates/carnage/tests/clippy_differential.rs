@@ -17,11 +17,11 @@ use carnage::os_seam::{DriverPolicy, parse_clippy_toml_policy};
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 fn locate_built_driver() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("CARNAGE_DRIVER_BIN") {
+    if let Ok(p) = std::env::var("CARNAGE_DRIVER_BIN")
+        && !p.is_empty()
+    {
         let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
+        return pb.is_file().then_some(pb);
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent()?.parent()?;
@@ -162,18 +162,46 @@ fn run_driver_targeted(
         .unwrap_or_else(|e| panic!("decode driver response failed: {e}\nline={line}"))
 }
 
+fn is_strict_ci() -> bool {
+    std::env::var_os("CI").is_some() || std::env::var_os("CARNAGE_REQUIRE_DRIVER").is_some()
+}
+
+fn require_or_skip<T>(item: Option<T>, strict: bool, reason: &str) -> Option<T> {
+    if item.is_none() && strict {
+        panic!("differential clippy oracle failed in CI: {reason}");
+    }
+    if item.is_none() {
+        eprintln!("skipping differential clippy oracle: {reason}");
+    }
+    item
+}
+
+#[test]
+fn require_or_skip_fails_closed_when_strict_ci() {
+    assert_eq!(require_or_skip(Some(42), true, "unused"), Some(42));
+    assert_eq!(require_or_skip::<u8>(None, false, "local skip"), None);
+    let panicked = std::panic::catch_unwind(|| {
+        let _ = require_or_skip::<u8>(None, true, "carnage-driver missing");
+    })
+    .is_err();
+    assert!(panicked, "strict CI mode must panic instead of skipping");
+}
+
 #[test]
 fn carnage_driver_policy_matches_real_cargo_clippy_oracle() {
-    let Some(driver_bin) = locate_built_driver() else {
-        eprintln!("skipping differential clippy oracle: carnage-driver release binary not built");
+    let strict = is_strict_ci();
+    let Some(driver_bin) = require_or_skip(
+        locate_built_driver(),
+        strict,
+        "carnage-driver release binary not built (build crates/carnage-driver with nightly or set CARNAGE_DRIVER_BIN)",
+    ) else {
         return;
     };
     let has_clippy = Command::new("cargo")
         .args(["clippy", "--version"])
         .output()
         .is_ok_and(|o| o.status.success());
-    if !has_clippy {
-        eprintln!("skipping differential clippy oracle: cargo clippy not available");
+    if require_or_skip(has_clippy.then_some(()), strict, "cargo clippy not available").is_none() {
         return;
     }
 

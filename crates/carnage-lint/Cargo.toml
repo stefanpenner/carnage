@@ -1,0 +1,18 @@
+[package]
+name = "carnage-lint"
+version = "0.4.5"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/stefanpenner/carnage"
+description = "Static workspace analyzer, structural ratchets, and policy lint suite for carnage"
+
+[dependencies]
+blake3 = { version = "1", features = ["pure"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syn = { version = "2", features = ["full", "visit"] }
+
+[package.metadata.carnage]
+allow_io = ["analyze", "analyze::cache", "analyze::fast_build"]

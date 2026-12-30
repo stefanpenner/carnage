@@ -183,21 +183,6 @@ pub(crate) fn load_workspace_graph(root: &Path, no_deps: bool) -> Result<Workspa
 }
 
 impl WorkspaceGraph {
-    pub(crate) fn bfs_strings(seeds: &BTreeSet<String>, adj: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
-        let mut seen = seeds.clone();
-        let mut q: VecDeque<String> = seeds.iter().cloned().collect();
-        while let Some(cur) = q.pop_front() {
-            if let Some(nexts) = adj.get(&cur) {
-                for n in nexts {
-                    if seen.insert(n.clone()) {
-                        q.push_back(n.clone());
-                    }
-                }
-            }
-        }
-        seen
-    }
-
     fn transitive_pkg_ids(&self, names: &BTreeSet<String>) -> BTreeSet<String> {
         let mut seen = BTreeSet::new();
         let mut q = VecDeque::new();
@@ -650,14 +635,9 @@ pub fn classify_ci_diff_for_plan(
     let root_buf = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root = root_buf.as_path();
 
-    if force_full {
-        return full("forced full verification (--full)".into());
-    }
-    if event != "pull_request" {
-        return full(format!("event={event} always runs full workspace"));
-    }
-    let Some(base) = base_sha.filter(|s| !s.is_empty()) else {
-        return full("missing base SHA; failing closed".into());
+    let base = match crate::scope::validate_preflight(event, false, base_sha, force_full) {
+        Ok(b) => b,
+        Err(reason) => return full(reason),
     };
     let entries = match read_pr_diff_entries(root, base, head_sha) {
         Ok(e) => e,
@@ -695,7 +675,7 @@ pub fn classify_ci_diff_for_plan(
     }
 }
 
-/// Fail-closed CI scope classifier backed by `git diff` + `cargo metadata`.
+/// Fail-closed CI scope classifier backed by `git diff` + `cargo metadata` + unified `scope` oracle.
 pub fn classify_ci_diff(
     root: &Path,
     event: &str,
@@ -707,14 +687,9 @@ pub fn classify_ci_diff(
     let root_buf = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root = root_buf.as_path();
 
-    if force_full {
-        return full("forced full verification (--full)".into());
-    }
-    if event != "pull_request" {
-        return full(format!("event={event} always runs full workspace"));
-    }
-    let Some(base) = base_sha.filter(|s| !s.is_empty()) else {
-        return full("missing base SHA; failing closed".into());
+    let base = match crate::scope::validate_preflight(event, false, base_sha, force_full) {
+        Ok(b) => b,
+        Err(reason) => return full(reason),
     };
     let entries = match read_pr_diff_entries(root, base, head_sha) {
         Ok(e) => e,
@@ -745,22 +720,22 @@ pub fn classify_ci_diff(
 
     // Fast fail-closed before calling full `cargo metadata` when any code entry is already a full-run hazard.
     if !all_non_code {
-        for (status, rel) in &entries {
-            if is_non_code_path(rel) {
-                continue;
-            }
-            if status != "M" {
-                return full(format!("file addition/deletion ({status} {rel}) requires full workspace"));
-            }
-            if !rel.ends_with(".rs") {
-                return full(format!("non-Rust build input ({rel}) requires full workspace"));
-            }
-            if fs::symlink_metadata(root.join(rel)).is_ok_and(|m| m.file_type().is_symlink()) {
-                return full(format!("symlink source file ({rel}) requires full workspace"));
-            }
-            if rel.ends_with("/build.rs") || rel == "build.rs" {
-                return full(format!("build script ({rel}) requires full workspace"));
-            }
+        let pre_meta: Vec<crate::scope::DiffEntryMeta> = entries
+            .iter()
+            .map(|(status, rel)| crate::scope::DiffEntryMeta {
+                status: status.clone(),
+                path: rel.clone(),
+                is_doc: is_non_code_path(rel),
+                is_symlink: fs::symlink_metadata(root.join(rel))
+                    .is_ok_and(|m| m.file_type().is_symlink()),
+                is_build_script: rel.ends_with("/build.rs") || rel == "build.rs",
+                owner: Some("_".into()),
+                is_proc_macro: false,
+                is_build_rdep: false,
+            })
+            .collect();
+        if let Err(reason) = crate::scope::validate_rust_entries(&pre_meta, false) {
+            return full(reason);
         }
     }
 
@@ -769,59 +744,82 @@ pub fn classify_ci_diff(
         Err(reason) => return full(reason),
     };
 
-    if !non_code_paths.is_empty() && any_crate_includes_doc_files(root, &graph, &non_code_paths) {
-        return full("changed doc/ratchet file referenced by include_str!/include! macro".into());
-    }
-    if all_non_code {
-        return if has_ratchet {
-            CiScopeMode::RatchetOnly { files: non_code_paths }
-        } else {
-            CiScopeMode::DocsOnly { files: non_code_paths }
-        };
-    }
+    let mut changed_rs = BTreeSet::new();
+    let meta_entries: Vec<crate::scope::DiffEntryMeta> = entries
+        .iter()
+        .map(|(status, rel)| {
+            let is_non_code = is_non_code_path(rel);
+            let abs = root.join(rel);
+            let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+            let owner = if is_non_code {
+                None
+            } else {
+                changed_rs.insert(canon.clone());
+                graph.owner_for_file(&abs)
+            };
+            let is_proc_macro = owner.as_ref().is_some_and(|o| graph.proc_macros.contains(o));
+            let is_build_rdep = owner.as_ref().is_some_and(|o| graph.build_rdeps.contains(o));
+            crate::scope::DiffEntryMeta {
+                status: status.clone(),
+                path: rel.clone(),
+                is_doc: is_non_code,
+                is_symlink: !is_non_code
+                    && fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()),
+                is_build_script: !is_non_code && graph.build_scripts.contains(&canon),
+                owner,
+                is_proc_macro,
+                is_build_rdep,
+            }
+        })
+        .collect();
 
-    let (mut edited_crates, mut changed_files, mut changed_rs) = (BTreeSet::new(), Vec::new(), BTreeSet::new());
-    for (_, rel) in &entries {
-        if is_non_code_path(rel) {
-            continue;
-        }
-        let abs = root.join(rel);
-        let canon = fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
-        if graph.build_scripts.contains(&canon) {
-            return full(format!("build script ({rel}) requires full workspace"));
-        }
-        let Some(owner) = graph.owner_for_file(&abs) else {
-            return full(format!("unowned Rust file ({rel}) requires full workspace"));
-        };
-        if graph.proc_macros.contains(&owner) {
-            return full(format!("proc-macro crate ({owner}) requires full workspace"));
-        }
-        if graph.build_rdeps.contains(&owner) {
-            return full(format!("build-dependency crate ({owner}) requires full workspace"));
-        }
-        edited_crates.insert(owner);
-        changed_files.push(rel.clone());
-        changed_rs.insert(canon);
-    }
+    let doc_referenced =
+        !non_code_paths.is_empty() && any_crate_includes_doc_files(root, &graph, &non_code_paths);
+    let validated = if all_non_code {
+        None
+    } else {
+        crate::scope::validate_rust_entries(&meta_entries, false).ok()
+    };
+    let cross_crate_source_shared = !all_non_code
+        && validated.is_some()
+        && any_cross_crate_source_consumer(root, &graph, &changed_rs);
+    let has_skipped_feature_unification = validated.as_ref().is_some_and(|v| {
+        let closure = crate::scope::reverse_dep_closure(&v.edited_crates, &graph.rdeps);
+        graph.has_skipped_feature_unification(&closure)
+    });
 
-    if edited_crates.is_empty() {
-        return full("no Rust crates resolved; failing closed".into());
-    }
-    if any_cross_crate_source_consumer(root, &graph, &changed_rs) {
-        return full("cross-crate #[path]/include! source sharing requires full workspace".into());
-    }
-
-    let closure = WorkspaceGraph::bfs_strings(&edited_crates, &graph.rdeps);
-    if graph.has_skipped_feature_unification(&closure) {
-        return full("feature unification across skipped workspace crates".into());
-    }
-    if closure.len() >= graph.members.len() {
-        return full("all workspace crates impacted".into());
-    }
-
-    CiScopeMode::ScopedCrates {
-        skipped_packages: graph.members.difference(&closure).cloned().collect(),
-        packages: closure.into_iter().collect(),
-        changed_files,
+    match crate::scope::evaluate_workspace_scope(&crate::scope::WorkspaceScopeInput {
+        members: graph.members.clone(),
+        rdeps: graph.rdeps.clone(),
+        entries: meta_entries,
+        allow_add_delete: false,
+        doc_referenced,
+        cross_crate_source_shared,
+        has_skipped_feature_unification,
+        modified_sources: Vec::new(),
+    }) {
+        crate::scope::ScopeVerdict::DocsOnly { files } => {
+            if has_ratchet {
+                CiScopeMode::RatchetOnly { files }
+            } else {
+                CiScopeMode::DocsOnly { files }
+            }
+        }
+        crate::scope::ScopeVerdict::ScopedCrates {
+            packages,
+            skipped_packages,
+            changed_files,
+            ..
+        } => CiScopeMode::ScopedCrates {
+            packages,
+            skipped_packages,
+            changed_files,
+        },
+        crate::scope::ScopeVerdict::Full { reason } => CiScopeMode::Full { reason },
+        crate::scope::ScopeVerdict::NoChange
+        | crate::scope::ScopeVerdict::TestOnly { .. }
+        | crate::scope::ScopeVerdict::BodyOnly { .. } => {
+            full("unexpected narrow verdict in crate-level CI classifier".into())
+        }
     }
 }
