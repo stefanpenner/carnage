@@ -63,14 +63,16 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn run_cmd(dir: &Path, bin: &Path, args: &[&str]) -> (bool, String) {
-    let out = Command::new(bin)
-        .args(args)
+fn run_cmd_env(dir: &Path, bin: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> (bool, String) {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .current_dir(dir)
         .env("CARGO_TERM_COLOR", "never")
-        .env_remove("RUSTFLAGS")
-        .output()
-        .expect("spawn command");
+        .env_remove("RUSTFLAGS");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("spawn command");
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -250,6 +252,13 @@ enum EditClass {
     MultiCrateMixedFail,
 }
 
+const PR_CLASSES: &[EditClass] = &[
+    EditClass::BodyValid,
+    EditClass::BodyTypeError,
+    EditClass::TestOnlyFail,
+    EditClass::MultiCrateMixedFail,
+];
+
 const ALL_CLASSES: &[EditClass] = &[
     EditClass::BodyValid,
     EditClass::BodyLogicBug,
@@ -394,7 +403,32 @@ fn reset_workspace(ws: &Path, base_sha: &str) {
     git(ws, &["clean", "-fdq"]);
 }
 
-/// Fast, in-memory differential & algebraic fuzzer for the pure `scope` oracle across 200+ cases.
+fn independent_reachability(
+    seeds: &BTreeSet<String>,
+    rdeps: &std::collections::BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let mut reached = seeds.clone();
+    loop {
+        let mut added = false;
+        let current: Vec<String> = reached.iter().cloned().collect();
+        for node in current {
+            if let Some(nexts) = rdeps.get(&node) {
+                for next in nexts {
+                    if reached.insert(next.clone()) {
+                        added = true;
+                    }
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    reached
+}
+
+/// Fast, in-memory differential & algebraic fuzzer for the pure `scope` oracle across 200+ cases
+/// with randomized DAGs and workspace hazard flags.
 #[test]
 fn pure_scope_oracle_differential_fuzz() {
     let seed = std::env::var("CARNAGE_FUZZ_SEED")
@@ -403,51 +437,72 @@ fn pure_scope_oracle_differential_fuzz() {
         .unwrap_or(0x5EED_CA4A_6E00_0001);
     let mut rng = SplitMix64::new(seed);
 
-    let members = BTreeSet::from(["core_a".to_string(), "mid_b".to_string(), "app_c".to_string(), "leaf_d".to_string()]);
-    let rdeps = std::collections::BTreeMap::from([
-        ("core_a".to_string(), BTreeSet::from(["mid_b".to_string()])),
-        ("mid_b".to_string(), BTreeSet::from(["app_c".to_string()])),
-    ]);
-
     for case in 0..200 {
         // Reflexivity: identical source is always NoChange.
         assert_eq!(classify_source_pair(BASE_CORE_A, BASE_CORE_A), GateDecision::NoChange);
+
+        let n_crates = 3 + rng.gen_range(8);
+        let names: Vec<String> = (0..n_crates).map(|i| format!("pkg_{i}")).collect();
+        let members: BTreeSet<String> = names.iter().cloned().collect();
+        let mut rdeps: std::collections::BTreeMap<String, BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+        for i in 0..n_crates {
+            for j in (i + 1)..n_crates {
+                if rng.gen_range(3) == 0 {
+                    rdeps.entry(names[i].clone()).or_default().insert(names[j].clone());
+                }
+            }
+        }
+        let edited_idx = rng.gen_range(n_crates);
+        let edited_pkg = names[edited_idx].clone();
+        let edited_path = format!("crates/{edited_pkg}/src/lib.rs");
+        let expected_closure =
+            independent_reachability(&BTreeSet::from([edited_pkg.clone()]), &rdeps);
 
         let k = (rng.next_u64() % 10_000) as i64 + 1;
         let kind = rng.gen_range(8);
         let (mutated, expect_narrow_forbidden) = match kind {
             0 => (
                 BASE_CORE_A.replace("x.wrapping_mul(2)", &format!("x.wrapping_add({k})")),
-                false, // concrete body edit
+                false,
             ),
             1 => (
-                BASE_CORE_A.replace("assert_eq!(compute(5), 10);", &format!("assert_eq!(compute(5), {k});")),
-                false, // test-only edit
+                BASE_CORE_A.replace(
+                    "assert_eq!(compute(5), 10);",
+                    &format!("assert_eq!(compute(5), {k});"),
+                ),
+                false,
             ),
             2 => (
-                BASE_CORE_A.replace("pub fn compute(x: i64) -> i64", "pub fn compute(x: i32) -> i32"),
-                true, // signature edit
+                BASE_CORE_A.replace(
+                    "pub fn compute(x: i64) -> i64",
+                    "pub fn compute(x: i32) -> i32",
+                ),
+                true,
             ),
             3 => (
-                BASE_CORE_A.replace("pub fn generic_id<T>(x: T) -> T {\n    x\n}", "pub fn generic_id<T>(x: T) -> T {\n    let _ = 1; x\n}"),
-                true, // generic body edit
+                BASE_CORE_A.replace(
+                    "pub fn generic_id<T>(x: T) -> T {\n    x\n}",
+                    "pub fn generic_id<T>(x: T) -> T {\n    let _ = 1; x\n}",
+                ),
+                true,
             ),
             4 => (
                 BASE_CORE_A.replace("x.wrapping_add(3)", &format!("x.wrapping_add({k})")),
-                true, // #[inline] body edit
+                true,
             ),
             5 => (
-                BASE_CORE_A.replace("pub const fn const_val() -> i64 {\n    7\n}", &format!("pub const fn const_val() -> i64 {{\n    {k}\n}}")),
-                true, // const fn body edit
+                BASE_CORE_A.replace(
+                    "pub const fn const_val() -> i64 {\n    7\n}",
+                    &format!("pub const fn const_val() -> i64 {{\n    {k}\n}}"),
+                ),
+                true,
             ),
             6 => (
                 BASE_CORE_A.replace("($v) + ($v)", &format!("($v) + {k}")),
-                true, // macro_rules! edit
+                true,
             ),
-            _ => (
-                format!("{BASE_CORE_A}\nfn unclosed( {{"),
-                true, // syntax error
-            ),
+            _ => (format!("{BASE_CORE_A}\nfn unclosed( {{"), true),
         };
 
         let decision = classify_source_pair(BASE_CORE_A, &mutated);
@@ -458,24 +513,33 @@ fn pure_scope_oracle_differential_fuzz() {
             );
         }
 
-        // Lattice dominance: Fallback always dominates NoChange / BodyOnly / TestOnly.
         let joined = join_gate_decisions(&[
             GateDecision::NoChange,
             decision.clone(),
-            GateDecision::Fallback { reason: "force".into() },
+            GateDecision::Fallback {
+                reason: "force".into(),
+            },
         ]);
         assert!(matches!(joined, GateDecision::Fallback { .. }));
 
-        // Workspace oracle monotonicity: any hazard flag forces Full.
+        let hazard_kind = rng.gen_range(8);
+        let is_symlink = hazard_kind == 1;
+        let is_build_script = hazard_kind == 2;
+        let is_proc_macro = hazard_kind == 3;
+        let is_build_rdep = hazard_kind == 4;
+        let cross_crate_source_shared = hazard_kind == 5;
+        let has_skipped_feature_unification = hazard_kind == 6;
+        let any_hazard = (1..=6).contains(&hazard_kind);
+
         let entry = DiffEntryMeta {
             status: "M".into(),
-            path: "crates/core_a/src/lib.rs".into(),
+            path: edited_path.clone(),
             is_doc: false,
-            is_symlink: false,
-            is_build_script: false,
-            owner: Some("core_a".into()),
-            is_proc_macro: false,
-            is_build_rdep: false,
+            is_symlink,
+            is_build_script,
+            owner: Some(edited_pkg.clone()),
+            is_proc_macro,
+            is_build_rdep,
         };
         let verdict = evaluate_workspace_scope(&WorkspaceScopeInput {
             members: members.clone(),
@@ -483,82 +547,134 @@ fn pure_scope_oracle_differential_fuzz() {
             entries: vec![entry],
             allow_add_delete: false,
             doc_referenced: false,
-            cross_crate_source_shared: false,
-            has_skipped_feature_unification: false,
-            modified_sources: vec![("crates/core_a/src/lib.rs".into(), BASE_CORE_A.into(), mutated)],
+            cross_crate_source_shared,
+            has_skipped_feature_unification,
+            modified_sources: vec![(edited_path, BASE_CORE_A.into(), mutated)],
         });
-        if expect_narrow_forbidden {
+        if any_hazard {
             assert!(
-                matches!(verdict, ScopeVerdict::ScopedCrates { ref packages, .. } if packages == &["app_c", "core_a", "mid_b"]),
-                "seed={seed} case={case} kind={kind} must widen to full rdep closure, got {verdict:?}"
+                matches!(verdict, ScopeVerdict::Full { .. }),
+                "seed={seed} case={case} hazard={hazard_kind} must fail closed to Full, got {verdict:?}"
             );
+        } else if expect_narrow_forbidden {
+            if expected_closure.len() >= members.len() {
+                assert!(matches!(verdict, ScopeVerdict::Full { .. }));
+            } else {
+                let expected_vec: Vec<String> = expected_closure.into_iter().collect();
+                assert!(
+                    matches!(verdict, ScopeVerdict::ScopedCrates { ref packages, .. } if packages == &expected_vec),
+                    "seed={seed} case={case} expected closure {expected_vec:?}, got {verdict:?}"
+                );
+            }
         }
     }
 }
 
-/// End-to-end differential fuzzer comparing `carnage check`, `carnage test`, `carnage impact`,
-/// and `ci::classify_ci_diff` against real `cargo check` and `cargo test` across every edit class.
+/// End-to-end differential fuzzer comparing isolated `carnage check`, `carnage test`, `carnage impact`,
+/// and `ci::classify_ci_diff` against independent `cargo check` and `cargo test` in separate target dirs.
 #[test]
 fn differential_fuzzer_matches_cargo_across_all_edit_classes() {
     let seed = std::env::var("CARNAGE_FUZZ_SEED")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0x5EED_CA4A_6E00_0001);
+    let tier = std::env::var("CARNAGE_FUZZ_TIER").unwrap_or_else(|_| "merge".into());
+    let schedule: &[EditClass] = if tier == "pr" { PR_CLASSES } else { ALL_CLASSES };
+    let default_cases = match tier.as_str() {
+        "pr" => PR_CLASSES.len(),
+        "nightly" => 500,
+        _ => ALL_CLASSES.len(),
+    };
     let cases = std::env::var("CARNAGE_FUZZ_CASES")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(ALL_CLASSES.len());
+        .unwrap_or(default_cases);
+    assert!(
+        cases >= schedule.len(),
+        "CARNAGE_FUZZ_CASES={cases} is below tier `{tier}` minimum ({})",
+        schedule.len()
+    );
     let mut rng = SplitMix64::new(seed);
 
-    let (ws, base_sha) = create_fuzz_workspace();
+    // Strictly separate writable workspaces, target dirs, and carnage cache dir.
+    let (oracle_ws, oracle_base) = create_fuzz_workspace();
+    let (cand_ws, cand_base) = create_fuzz_workspace();
+    let scratch_root = std::env::temp_dir().join(format!(
+        "carnage_diff_fuzz_artifacts_{}_{}",
+        std::process::id(),
+        NEXT_WS.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&scratch_root);
+    let oracle_target = scratch_root.join("oracle-target");
+    let cand_target = scratch_root.join("cand-target");
+    let cand_cache = scratch_root.join("cand-carnage-cache");
     let bin = carnage_bin();
 
-    // Warm baseline capture so carnage exercises its fast path on eligible edits.
-    let (warm_ok, warm_out) = run_cmd(&ws, &bin, &["check", "-w", ws.to_str().unwrap()]);
+    let oracle_env = [
+        ("CARGO_TARGET_DIR", oracle_target.to_str().unwrap()),
+        ("RUSTC_WRAPPER", ""),
+        ("RUSTC_WORKSPACE_WRAPPER", ""),
+    ];
+    let cand_env = [
+        ("CARGO_TARGET_DIR", cand_target.to_str().unwrap()),
+        ("CARNAGE_CACHE_DIR", cand_cache.to_str().unwrap()),
+    ];
+
+    // Warm both independent baselines.
+    let (warm_oracle_ok, warm_oracle_out) =
+        run_cmd_env(&oracle_ws, Path::new("cargo"), &["test", "--workspace"], &oracle_env);
+    assert!(warm_oracle_ok, "baseline oracle cargo test failed:\n{warm_oracle_out}");
+    let (warm_ok, warm_out) =
+        run_cmd_env(&cand_ws, &bin, &["check", "-w", cand_ws.to_str().unwrap()], &cand_env);
     assert!(warm_ok, "baseline carnage check failed:\n{warm_out}");
-    let (warm_test_ok, warm_test_out) = run_cmd(&ws, &bin, &["test", "-w", ws.to_str().unwrap()]);
+    let (warm_test_ok, warm_test_out) =
+        run_cmd_env(&cand_ws, &bin, &["test", "-w", cand_ws.to_str().unwrap()], &cand_env);
     assert!(warm_test_ok, "baseline carnage test failed:\n{warm_test_out}");
 
     for idx in 0..cases {
-        let class = ALL_CLASSES
+        let class = schedule
             .get(idx)
             .copied()
             .unwrap_or_else(|| ALL_CLASSES[rng.gen_range(ALL_CLASSES.len())]);
 
-        reset_workspace(&ws, &base_sha);
-        // Re-sync carnage clean state before applying mutation.
-        let (sync_ok, sync_out) = run_cmd(&ws, &bin, &["check", "-w", ws.to_str().unwrap()]);
+        reset_workspace(&oracle_ws, &oracle_base);
+        reset_workspace(&cand_ws, &cand_base);
+        let (sync_ok, sync_out) =
+            run_cmd_env(&cand_ws, &bin, &["check", "-w", cand_ws.to_str().unwrap()], &cand_env);
         assert!(sync_ok, "pre-mutation sync check failed ({class:?}):\n{sync_out}");
 
-        apply_mutation(&ws, class, &mut rng);
+        // Apply identical seeded mutation to both independent workspaces.
+        let mut rng_oracle = rng.clone();
+        apply_mutation(&oracle_ws, class, &mut rng_oracle);
+        apply_mutation(&cand_ws, class, &mut rng);
 
-        // 1. Differential oracle for `check`: cargo check --workspace vs carnage check
+        // 1. Differential oracle for `check`: independent cargo vs candidate carnage
         let (cargo_check_ok, cargo_check_out) =
-            run_cmd(&ws, Path::new("cargo"), &["check", "--workspace"]);
+            run_cmd_env(&oracle_ws, Path::new("cargo"), &["check", "--workspace"], &oracle_env);
         let (carnage_check_ok, carnage_check_out) =
-            run_cmd(&ws, &bin, &["check", "-w", ws.to_str().unwrap()]);
+            run_cmd_env(&cand_ws, &bin, &["check", "-w", cand_ws.to_str().unwrap()], &cand_env);
         assert_eq!(
             carnage_check_ok, cargo_check_ok,
             "CHECK DIVERGENCE (seed={seed}, idx={idx}, class={class:?}):\ncargo_ok={cargo_check_ok}, carnage_ok={carnage_check_ok}\n--- cargo ---\n{cargo_check_out}\n--- carnage ---\n{carnage_check_out}"
         );
 
-        // 2. Differential oracle for `test`: cargo test --workspace vs carnage test
+        // 2. Differential oracle for `test`: independent cargo vs candidate carnage
         let (cargo_test_ok, cargo_test_out) =
-            run_cmd(&ws, Path::new("cargo"), &["test", "--workspace"]);
+            run_cmd_env(&oracle_ws, Path::new("cargo"), &["test", "--workspace"], &oracle_env);
         let (carnage_test_ok, carnage_test_out) =
-            run_cmd(&ws, &bin, &["test", "-w", ws.to_str().unwrap()]);
+            run_cmd_env(&cand_ws, &bin, &["test", "-w", cand_ws.to_str().unwrap()], &cand_env);
         assert_eq!(
             carnage_test_ok, cargo_test_ok,
             "TEST DIVERGENCE (seed={seed}, idx={idx}, class={class:?}):\ncargo_ok={cargo_test_ok}, carnage_ok={carnage_test_ok}\n--- cargo ---\n{cargo_test_out}\n--- carnage ---\n{carnage_test_out}"
         );
 
         // 3. Differential oracle for `ci::classify_ci_diff` & `impact::compute_impact`
-        git(&ws, &["add", "-A"]);
-        git(&ws, &["commit", "-q", "-m", &format!("fuzz-{idx}-{class:?}")]);
-        let head_sha = git(&ws, &["rev-parse", "HEAD"]);
+        git(&cand_ws, &["add", "-A"]);
+        git(&cand_ws, &["commit", "-q", "-m", &format!("fuzz-{idx}-{class:?}")]);
+        let head_sha = git(&cand_ws, &["rev-parse", "HEAD"]);
 
-        let ci_mode = classify_ci_diff(&ws, "pull_request", Some(&base_sha), &head_sha, false);
-        let impact = compute_impact(&ws, "pull_request", Some(&base_sha), &head_sha, false);
+        let ci_mode = classify_ci_diff(&cand_ws, "pull_request", Some(&cand_base), &head_sha, false);
+        let impact = compute_impact(&cand_ws, "pull_request", Some(&cand_base), &head_sha, false);
 
         if !cargo_test_ok {
             assert!(
@@ -584,7 +700,13 @@ fn differential_fuzzer_matches_cargo_across_all_edit_classes() {
                 | EditClass::NewFileBreak
         ) {
             assert!(
-                !matches!(impact.mode, ImpactMode::BodyOnly | ImpactMode::TestOnly | ImpactMode::NoChange | ImpactMode::DocsOnly),
+                !matches!(
+                    impact.mode,
+                    ImpactMode::BodyOnly
+                        | ImpactMode::TestOnly
+                        | ImpactMode::NoChange
+                        | ImpactMode::DocsOnly
+                ),
                 "IMPACT FAIL-OPEN (class={class:?}): expected ScopedCrates or Full, got {:?}",
                 impact.mode
             );
@@ -599,7 +721,8 @@ fn differential_fuzzer_matches_cargo_across_all_edit_classes() {
         }
     }
 
-    // Stop any auto-started daemon for the temp workspace before cleanup.
-    let _ = run_cmd(&ws, &bin, &["stop", "-w", ws.to_str().unwrap()]);
-    let _ = fs::remove_dir_all(&ws);
+    let _ = run_cmd_env(&cand_ws, &bin, &["stop", "-w", cand_ws.to_str().unwrap()], &cand_env);
+    let _ = fs::remove_dir_all(&oracle_ws);
+    let _ = fs::remove_dir_all(&cand_ws);
+    let _ = fs::remove_dir_all(&scratch_root);
 }

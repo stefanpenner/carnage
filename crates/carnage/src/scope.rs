@@ -277,7 +277,18 @@ pub fn evaluate_workspace_scope(input: &WorkspaceScopeInput) -> ScopeVerdict {
         };
     }
 
-    if validated.all_modified_only && !input.modified_sources.is_empty() {
+    let provided_paths: BTreeSet<&str> = input
+        .modified_sources
+        .iter()
+        .map(|(path, _, _)| path.as_str())
+        .collect();
+    let complete_sources = !validated.changed_files.is_empty()
+        && validated
+            .changed_files
+            .iter()
+            .all(|path| provided_paths.contains(path.as_str()));
+
+    if validated.all_modified_only && complete_sources {
         let decisions: Vec<GateDecision> = input
             .modified_sources
             .iter()
@@ -443,6 +454,21 @@ mod tests {
             ScopeVerdict::ScopedCrates { ref packages, ref skipped_packages, .. }
             if packages == &["a", "b"] && skipped_packages == &["c"]
         ));
+
+        let incomplete = evaluate_workspace_scope(&WorkspaceScopeInput {
+            members: members.clone(),
+            rdeps: rdeps.clone(),
+            entries: vec![
+                rs_entry("crates/a/src/lib.rs", "a"),
+                rs_entry("crates/a/src/other.rs", "a"),
+            ],
+            modified_sources: vec![("crates/a/src/lib.rs".into(), base_src.into(), base_src.into())],
+            ..Default::default()
+        });
+        assert!(
+            matches!(incomplete, ScopeVerdict::ScopedCrates { ref packages, .. } if packages == &["a", "b"]),
+            "missing source pair for second modified file must fail closed, got {incomplete:?}"
+        );
 
         let full_verdict = evaluate_workspace_scope(&WorkspaceScopeInput {
             members,
