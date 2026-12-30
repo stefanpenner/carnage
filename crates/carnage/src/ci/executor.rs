@@ -1064,6 +1064,7 @@ mod tests {
     fn unknown_label_fails_closed_to_full() {
         let p = TargetPlan::parse(&["weird:target".into()]);
         assert!(p.full);
+        assert!(!p.ratchet);
     }
 
     #[test]
