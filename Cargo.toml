@@ -15,3 +15,25 @@ opt-level = 2
 
 [workspace.metadata.carnage]
 packs = ["fast", "safe", "live", "verify"]
+
+[workspace.metadata.carnage.paths."examples/src/**"]
+enable = ["test_impure"]
+
+[workspace.metadata.carnage.paths."examples/src/bin/**"]
+allow_io = true
+disable = ["test_impure"]
+
+[workspace.metadata.carnage.paths."crates/carnage/src/test_purity.rs"]
+enable = ["test_impure"]
+
+[workspace.metadata.carnage.paths."crates/carnage/src/ratchet.rs"]
+enable = ["test_impure"]
+
+[workspace.metadata.carnage.paths."crates/carnage/src/cli.rs"]
+enable = ["test_impure"]
+
+[workspace.metadata.carnage.paths."crates/carnage/src/gate.rs"]
+enable = ["test_impure"]
+
+[workspace.metadata.carnage.paths."crates/carnage/src/cranelift_cache.rs"]
+enable = ["test_impure"]

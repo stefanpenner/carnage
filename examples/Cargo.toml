@@ -41,13 +41,5 @@ name = "deterministic_testing"
 harness = false
 
 [package.metadata.carnage]
-allow_io = [
-    "bin::bench",
-    "bin::blood_bench",
-    "bin::blood_examples_bench",
-    "bin::claims_bench",
-    "bin::oss_bench",
-    "bin::parity_bench",
-]
 allow_ffi = ["effects_and_simd"]
 allow_native = ["libc", "mach2"]
