@@ -574,3 +574,355 @@ mod tests {
         "legacy crate with packs = [\"fast\"] must not require safe/tcb forbid_unsafe: {keys:?}"
     );
 }
+
+/// Differential nemesis test for submodule bridging, span-preserving splicing,
+/// `--remap-path-prefix`, glob-import collision safety, and call-graph-scoped purity.
+#[test]
+fn nemesis_submodule_bridging_spans_and_purity_parity() {
+    let dir = TempDir::new("carnage_submod_bridge");
+    let ws = &dir.0;
+    fs::create_dir_all(ws.join("crates/sub_demo/src/math")).unwrap();
+    fs::create_dir_all(ws.join("crates/sub_demo/src/deep")).unwrap();
+    fs::create_dir_all(ws.join("crates/sub_demo/src/alt")).unwrap();
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/sub_demo\"]\n\n[workspace.lints.rust]\nmissing_docs = \"deny\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("crates/sub_demo/Cargo.toml"),
+        "[package]\nname = \"sub_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n",
+    )
+    .unwrap();
+
+    // `lib.rs` has `#![forbid(unsafe_code)]`, an unused `CARGO_MANIFEST_DIR` helper,
+    // a `#[path = ...]` module, a `#[cfg]`-gated module, glob imports of two submodules
+    // (proving unique `__carnage_bridge_*` names never collide), and private nested submodules.
+    fs::write(
+        ws.join("crates/sub_demo/src/lib.rs"),
+        r#"//! Submodule bridging differential test crate.
+#![forbid(unsafe_code)]
+
+mod math;
+mod deep;
+mod io_mod;
+
+#[path = "alt/custom.rs"]
+mod alt_mod;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod host_only;
+
+#[cfg(target_os = "redox")]
+mod inactive_os;
+
+/// Re-export via glob imports to verify generated bridges never collide.
+#[allow(unused_imports)]
+mod glob_consumer {
+    use super::math::*;
+    use super::deep::*;
+}
+
+#[allow(dead_code)]
+fn workspace_root() -> &'static str {
+    env!("CARGO_MANIFEST_DIR")
+}
+
+/// Expose alt_mod + host_only so no dead_code warnings fire.
+pub fn smoke() -> i64 {
+    alt_mod::alt_val() + host_only::host_val()
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("crates/sub_demo/src/alt/custom.rs"),
+        "pub fn alt_val() -> i64 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn alt_test() { assert_eq!(super::alt_val(), 1); }\n}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("crates/sub_demo/src/host_only.rs"),
+        r#"pub fn host_val() -> i64 { 2 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn host_test() { assert_eq!(super::host_val(), 2); }
+
+    #[test]
+    fn result_ok() -> Result<(), &'static str> {
+        if super::host_val() == 2 { Ok(()) } else { Err("bad") }
+    }
+
+    #[test]
+    #[should_panic]
+    fn panics_any() {
+        if super::host_val() == 2 {
+            panic!("anything");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "expected_needle")]
+    fn panics_expected() {
+        if super::host_val() == 2 {
+            panic!("prefix expected_needle suffix");
+        } else {
+            panic!("different_message");
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("crates/sub_demo/src/inactive_os.rs"),
+        "pub fn never_val() -> i64 { 99 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn never_runs() { panic!(\"must not compile\"); }\n}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("crates/sub_demo/src/io_mod.rs"),
+        r#"#![allow(dead_code)]
+use std::sync::OnceLock;
+
+static CACHE: OnceLock<i64> = OnceLock::new();
+
+pub struct Session;
+impl Session {
+    pub fn new() -> Self {
+        let _ = std::fs::metadata(".");
+        Self
+    }
+}
+
+pub fn cached_val() -> i64 {
+    *CACHE.get_or_init(|| 7)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_session_test() {
+        let _ = Session::new();
+    }
+
+    #[test]
+    fn io_cache_test() {
+        assert_eq!(cached_val(), 7);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("crates/sub_demo/src/math.rs"),
+        r#"#![allow(dead_code)]
+pub struct Vec2(pub i64, pub i64);
+impl Vec2 {
+    pub fn new(x: i64, y: i64) -> Self { Self(x, y) }
+}
+
+fn scale(v: i64) -> i64 {
+    v.wrapping_mul(2)
+}
+
+#[cfg(test)]
+mod tests;
+"#,
+    )
+    .unwrap();
+
+    // Out-of-line `src/math/tests.rs` asserting exact `line!()`, exact remapped `file!()`,
+    // `Vec2::new` (must NOT collide with impure `Session::new`), plus one test calling
+    // `workspace_root()` that must be rejected by the purity graph.
+    fs::write(
+        ws.join("crates/sub_demo/src/math/tests.rs"),
+        r#"use super::*;
+
+#[test]
+fn pure_math_and_exact_span() {
+    let v = Vec2::new(scale(3), 4);
+    assert_eq!(v.0, 6);
+    assert_eq!(line!(), 7);
+    assert_eq!(file!().replace('\\', "/"), "crates/sub_demo/src/math/tests.rs");
+}
+
+#[test]
+fn calls_root_manifest_dir() {
+    assert!(!crate::workspace_root().is_empty());
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("crates/sub_demo/src/deep/mod.rs"),
+        "mod inner;\n",
+    )
+    .unwrap();
+
+    let inner_initial = r#"#![allow(dead_code)]
+struct Secret(usize);
+
+fn measure_secret(s: &str) -> Secret {
+    Secret(s.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_secret_and_span() {
+        assert_eq!(measure_secret("rust").0, 4);
+        assert_eq!(line!(), 15);
+        assert_eq!(file!().replace('\\', "/"), "crates/sub_demo/src/deep/inner.rs");
+    }
+}
+"#;
+    fs::write(ws.join("crates/sub_demo/src/deep/inner.rs"), inner_initial).unwrap();
+
+    // 1. Real `cargo test --workspace` oracle must pass with zero warnings.
+    let cargo_ok = Command::new("cargo")
+        .args(["test", "--workspace"])
+        .env("RUSTFLAGS", "-D warnings")
+        .current_dir(ws)
+        .output()
+        .expect("cargo test");
+    assert!(
+        cargo_ok.status.success(),
+        "cargo test oracle failed:\n{}",
+        String::from_utf8_lossy(&cargo_ok.stderr)
+    );
+
+    // 2. HotRunner builds cleanly and registers ONLY the pure submodule tests.
+    let state = WorkspaceState::discover(ws).unwrap();
+    let mut hr = HotRunner::build_and_load(&state)
+        .expect("HotRunner must build cleanly with submodules, #[path], #[cfg], and globs");
+
+    assert!(hr.patchable_fns.contains("sub_demo::math::scale"));
+    assert!(hr.patchable_fns.contains("sub_demo::deep::inner::measure_secret"));
+    assert!(hr.patchable_fns.contains("sub_demo::alt_mod::alt_val"));
+    assert!(hr.patchable_fns.contains("sub_demo::host_only::host_val"));
+    assert!(!hr.patchable_fns.contains("sub_demo::inactive_os::never_val"));
+    assert!(hr.registered_tests.contains("sub_demo::math::tests::pure_math_and_exact_span"));
+    assert!(hr.registered_tests.contains("sub_demo::deep::inner::tests::check_secret_and_span"));
+    assert!(hr.registered_tests.contains("sub_demo::alt_mod::tests::alt_test"));
+    assert!(hr.registered_tests.contains("sub_demo::host_only::tests::host_test"));
+    assert!(hr.registered_tests.contains("sub_demo::host_only::tests::result_ok"));
+    assert!(hr.registered_tests.contains("sub_demo::host_only::tests::panics_any"));
+    assert!(hr.registered_tests.contains("sub_demo::host_only::tests::panics_expected"));
+
+    // Impure and inactive #[cfg] tests must NOT register in HotRunner.
+    for rejected in [
+        "sub_demo::math::tests::calls_root_manifest_dir",
+        "sub_demo::io_mod::tests::io_session_test",
+        "sub_demo::io_mod::tests::io_cache_test",
+        "sub_demo::inactive_os::tests::never_runs",
+    ] {
+        assert!(
+            !hr.registered_tests.contains(rejected),
+            "test `{rejected}` must fail closed to cargo test: {:?}",
+            hr.registered_tests
+        );
+    }
+
+    // 3. Running pure submodule tests passes, proving exact `line!()`, remapped `file!()`,
+    //    `#[path]`, active `#[cfg]`, `-> Result`, and `#[should_panic(expected = ...)]` parity!
+    for passing in [
+        "sub_demo::math::tests::pure_math_and_exact_span",
+        "sub_demo::deep::inner::tests::check_secret_and_span",
+        "sub_demo::alt_mod::tests::alt_test",
+        "sub_demo::host_only::tests::host_test",
+        "sub_demo::host_only::tests::result_ok",
+        "sub_demo::host_only::tests::panics_any",
+        "sub_demo::host_only::tests::panics_expected",
+    ] {
+        assert!(
+            hr.run_test(passing).unwrap(),
+            "registered test `{passing}` must pass in HotRunner"
+        );
+    }
+
+    // Patch `host_val` to break `result_ok` (returns `Err("bad")`) and verify `-> Result` fails!
+    fs::write(
+        ws.join("crates/sub_demo/src/host_only.rs"),
+        r#"pub fn host_val() -> i64 { 999 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn host_test() { assert_eq!(super::host_val(), 2); }
+    #[test]
+    fn result_ok() -> Result<(), &'static str> {
+        if super::host_val() == 2 { Ok(()) } else { Err("bad") }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let host_ptr = hr
+        .compile_rustc_patch(&state, "sub_demo", "sub_demo::host_only::host_val")
+        .expect("active #[cfg] submodule fn must patch cleanly");
+    hr.patch("sub_demo::host_only::host_val", host_ptr).unwrap();
+    assert!(
+        !hr.run_test("sub_demo::host_only::tests::result_ok").unwrap(),
+        "-> Result test must return Ok(false) when returning Err"
+    );
+    assert!(
+        !hr.run_test("sub_demo::host_only::tests::panics_any").unwrap(),
+        "#[should_panic] test must return Ok(false) when it returns without panicking"
+    );
+    assert!(
+        !hr.run_test("sub_demo::host_only::tests::panics_expected")
+            .unwrap(),
+        "#[should_panic(expected = ...)] must return Ok(false) on non-matching panic message"
+    );
+
+    // 4. Verify P0 #6 soundness lock: once `host_val` is active-patched, Path B for a DIFFERENT
+    //    function fails closed instead of linking stale pre-edit `.rlib` slots.
+    let inner_edited = inner_initial.replace("Secret(s.len())", "Secret(s.len() + 1)");
+    fs::write(ws.join("crates/sub_demo/src/deep/inner.rs"), &inner_edited).unwrap();
+    assert!(
+        hr.compile_rustc_patch(&state, "sub_demo", "sub_demo::deep::inner::measure_secret")
+            .is_err(),
+        "Path B must fail closed when a different function is already active-patched"
+    );
+
+    // 5. On a clean HotRunner, hot-patching a deeply nested PRIVATE non-scalar fn taking/returning
+    //    a PRIVATE struct (`Secret`) flips the warm submodule test from pass -> fail immediately!
+    fs::write(ws.join("crates/sub_demo/src/deep/inner.rs"), inner_initial).unwrap();
+    let mut hr2 = HotRunner::build_and_load(&state)
+        .expect("fresh HotRunner after rebuild must load cleanly");
+    assert!(
+        hr2.run_test("sub_demo::deep::inner::tests::check_secret_and_span")
+            .unwrap()
+    );
+    fs::write(ws.join("crates/sub_demo/src/deep/inner.rs"), &inner_edited).unwrap();
+    let ptr = hr2
+        .compile_rustc_patch(&state, "sub_demo", "sub_demo::deep::inner::measure_secret")
+        .expect("private nested submodule fn with private return type must compile via patch bridge");
+    hr2.patch("sub_demo::deep::inner::measure_secret", ptr).unwrap();
+    assert!(
+        !hr2.run_test("sub_demo::deep::inner::tests::check_secret_and_span")
+            .unwrap(),
+        "warm submodule test must observe patched private nested fn immediately"
+    );
+
+    // 5. Verify `cargo test` oracle agrees (also fails on the edited body).
+    let cargo_fail = Command::new("cargo")
+        .args(["test", "--workspace", "check_secret_and_span"])
+        .current_dir(ws)
+        .output()
+        .expect("cargo test after edit");
+    assert!(
+        !cargo_fail.status.success(),
+        "cargo test oracle must also fail after editing measure_secret"
+    );
+}

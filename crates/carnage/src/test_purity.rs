@@ -12,6 +12,9 @@ use quote::ToTokens;
 use syn::visit::Visit;
 use syn::{Attribute, Block, File, Item, ItemFn, ItemMod, ReturnType, UseTree};
 
+mod graph;
+pub use graph::CratePurityGraph;
+
 /// Reason a `#[test]` function or `#[cfg(test)]` module cannot run safely
 /// in-process inside `HotRunner` and must execute via `cargo test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +125,10 @@ fn is_safe_builtin_macro(name: &str) -> bool {
             | "print"
             | "eprint"
             | "pin"
+            | "line"
+            | "file"
+            | "column"
+            | "offset_of"
     )
 }
 
@@ -639,34 +646,123 @@ fn block_impurity(block: &Block) -> Option<TestImpurity> {
     visitor.found
 }
 
-/// Classify a single `#[test]` function (without re-scanning an enclosing `#[cfg(test)]`
-/// module). Checks harness signature/attributes and body tokens.
-pub fn test_fn_body_impurity(test: &ItemFn) -> Option<TestImpurity> {
-    let has_plain_test = test.attrs.iter().any(|a| a.path().is_ident("test"));
-    if !has_plain_test {
-        return Some(TestImpurity::UnsupportedHarness);
+/// Classification of a pure `#[test]` function supported in-process by `HotRunner`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestKind {
+    /// Plain synchronous unit-returning `#[test] fn foo()`.
+    Plain,
+    /// Synchronous `#[test] fn foo() -> Result<T, E>` (passes on `Ok`, fails on `Err`).
+    ReturnsResult,
+    /// Synchronous unit-returning `#[test] #[should_panic]` or `#[should_panic(expected = "...")]`.
+    ShouldPanic { expected: Option<String> },
+}
+
+fn parse_should_panic_attr(attr: &Attribute) -> Result<Option<String>, TestImpurity> {
+    match &attr.meta {
+        syn::Meta::Path(_) => Ok(None),
+        syn::Meta::List(list) => {
+            // Support `#[should_panic(expected = "...")]` only; fail closed on anything else.
+            if let Ok(nv) = syn::parse2::<syn::MetaNameValue>(list.tokens.clone())
+                && nv.path.is_ident("expected")
+                && let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(lit_str),
+                    ..
+                }) = nv.value
+            {
+                return Ok(Some(lit_str.value()));
+            }
+            Err(TestImpurity::UnsupportedHarness)
+        }
+        syn::Meta::NameValue(_) => Err(TestImpurity::UnsupportedHarness),
     }
-    let has_unsupported_attr = test.attrs.iter().any(|a| {
-        let Some(id) = a.path().get_ident() else {
-            return true;
+}
+
+fn is_result_return_type(ret: &ReturnType) -> bool {
+    let ReturnType::Type(_, ty) = ret else {
+        return false;
+    };
+    let syn::Type::Path(tp) = ty.as_ref() else {
+        return false;
+    };
+    if tp.qself.is_some() {
+        return false;
+    }
+    let Some(last) = tp.path.segments.last() else {
+        return false;
+    };
+    if unraw(&last.ident) != "Result" {
+        return false;
+    }
+    // Only allow `Result<(), E>` or `Result<()>` (where the Ok payload is unit `()`) so
+    // `Result::is_ok` is 100% equivalent to `std::process::Termination::report` and never
+    // false-greens on `Result<Result<(), E>, E>` or `Result<ExitCode, E>`.
+    let syn::PathArguments::AngleBracketed(ab) = &last.arguments else {
+        return false;
+    };
+    let Some(syn::GenericArgument::Type(syn::Type::Tuple(ok_ty))) = ab.args.first() else {
+        return false;
+    };
+    ok_ty.elems.is_empty() && (ab.args.len() == 1 || ab.args.len() == 2)
+}
+
+/// Classify a single `#[test]` function (without re-scanning an enclosing `#[cfg(test)]`
+/// module), returning its executable `TestKind` when pure or `Err(TestImpurity)` when it
+/// must execute via `cargo test`.
+pub fn test_fn_kind(test: &ItemFn) -> Result<TestKind, TestImpurity> {
+    let has_plain_test = test
+        .attrs
+        .iter()
+        .any(|a| a.path().is_ident("test") && matches!(a.meta, syn::Meta::Path(_)));
+    if !has_plain_test {
+        return Err(TestImpurity::UnsupportedHarness);
+    }
+    let mut should_panic: Option<Option<String>> = None;
+    for attr in &test.attrs {
+        let Some(id) = attr.path().get_ident() else {
+            return Err(TestImpurity::UnsupportedHarness);
         };
-        !matches!(
-            id.to_string().as_str(),
-            "test" | "allow" | "warn" | "deny" | "forbid" | "expect" | "doc"
-        )
-    });
-    if has_unsupported_attr
-        || !matches!(test.sig.output, ReturnType::Default)
-        || test.sig.asyncness.is_some()
+        let name = id.to_string();
+        match name.as_str() {
+            "test" => {
+                if !matches!(attr.meta, syn::Meta::Path(_)) {
+                    return Err(TestImpurity::UnsupportedHarness);
+                }
+            }
+            "allow" | "warn" | "deny" | "forbid" | "expect" | "doc" => {}
+            "should_panic" => {
+                if should_panic.is_some() {
+                    return Err(TestImpurity::UnsupportedHarness);
+                }
+                should_panic = Some(parse_should_panic_attr(attr)?);
+            }
+            _ => return Err(TestImpurity::UnsupportedHarness),
+        }
+    }
+    if test.sig.asyncness.is_some()
         || test.sig.unsafety.is_some()
         || test.sig.constness.is_some()
         || test.sig.abi.is_some()
         || !test.sig.inputs.is_empty()
         || !test.sig.generics.params.is_empty()
     {
-        return Some(TestImpurity::UnsupportedHarness);
+        return Err(TestImpurity::UnsupportedHarness);
     }
-    block_impurity(&test.block)
+    let kind = match (&test.sig.output, should_panic) {
+        (ReturnType::Default, None) => TestKind::Plain,
+        (ReturnType::Default, Some(expected)) => TestKind::ShouldPanic { expected },
+        (ret, None) if is_result_return_type(ret) => TestKind::ReturnsResult,
+        _ => return Err(TestImpurity::UnsupportedHarness),
+    };
+    if let Some(imp) = block_impurity(&test.block) {
+        return Err(imp);
+    }
+    Ok(kind)
+}
+
+/// Classify a single `#[test]` function (without re-scanning an enclosing `#[cfg(test)]`
+/// module). Checks harness signature/attributes and body tokens.
+pub fn test_fn_body_impurity(test: &ItemFn) -> Option<TestImpurity> {
+    test_fn_kind(test).err()
 }
 
 /// Single pure classifier shared by `HotRunner` and `rules_tiered`:
@@ -832,8 +928,53 @@ mod tests {
             Some(TestImpurity::ProcessOrIo)
         );
         assert_eq!(
-            classify_single("#[cfg(test)] mod tests { #[test] #[should_panic] fn t() {} }"),
+            classify_single("#[cfg(test)] mod tests { #[test] #[ignore] fn t() {} }"),
             Some(TestImpurity::UnsupportedHarness)
+        );
+        assert_eq!(
+            classify_single("#[cfg(test)] mod tests { #[test] async fn t() {} }"),
+            Some(TestImpurity::UnsupportedHarness)
+        );
+        assert_eq!(
+            classify_single(
+                "#[cfg(test)] mod tests { #[test] #[should_panic] fn t() { panic!(\"ok\"); } }"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_single(
+                "#[cfg(test)] mod tests { #[test] #[should_panic(expected = \"boom\")] fn t() { panic!(\"boom\"); } }"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_single(
+                "#[cfg(test)] mod tests { #[test] fn t() -> Result<(), &'static str> { Ok(()) } }"
+            ),
+            None
+        );
+        // P0 #4 + P1 #9: non-unit Result Ok type and parameterized #[test(...)] must fail closed.
+        assert_eq!(
+            classify_single(
+                "#[cfg(test)] mod tests { #[test] fn t() -> Result<Result<(), &'static str>, &'static str> { Ok(Err(\"fail\")) } }"
+            ),
+            Some(TestImpurity::UnsupportedHarness)
+        );
+        assert_eq!(
+            classify_single(
+                "#[cfg(test)] mod tests { #[test] fn t() -> Result<std::process::ExitCode, &'static str> { Ok(std::process::ExitCode::FAILURE) } }"
+            ),
+            Some(TestImpurity::UnsupportedHarness)
+        );
+        assert_eq!(
+            classify_single("#[cfg(test)] mod tests { #[test(case(1))] fn t() {} }"),
+            Some(TestImpurity::UnsupportedHarness)
+        );
+        assert_eq!(
+            classify_single(
+                "#[cfg(test)] mod tests { #[test] #[should_panic] fn t() { let _ = std::fs::read(\"a\"); } }"
+            ),
+            Some(TestImpurity::ProcessOrIo)
         );
         assert_eq!(
             classify_single("#[cfg(test)] mod tests { #[test] fn t() { custom_macro!(1); } }"),

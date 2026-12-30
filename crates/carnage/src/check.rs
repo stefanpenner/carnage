@@ -46,6 +46,33 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
         cmd.args(rustc_args);
         if !is_probe && !is_build_script {
             cmd.args(["--cfg", "test"]);
+            if let Some(shadow_cap_dir) = env::var_os("CARNAGE_SHADOW_CAPTURE_DIR")
+                && let Some(crate_name) = extract_flag_value(rustc_args, "--crate-name")
+                && crate_name != "__carnage_harness"
+                && crate_name != "__carnage_patch"
+                && is_library_crate_type(rustc_args)
+            {
+                let mut captured_env = BTreeMap::new();
+                for (k, v) in env::vars() {
+                    if is_captured_shadow_rustc_env_key(&k) {
+                        captured_env.insert(k, v);
+                    }
+                }
+                let mut cap_args = rustc_args.to_vec();
+                cap_args.push("--cfg".to_string());
+                cap_args.push("test".to_string());
+                let cap = CapturedRustc {
+                    rustc: real_rustc.clone(),
+                    args: cap_args,
+                    env: captured_env,
+                    cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                };
+                let _ = fs::create_dir_all(&shadow_cap_dir);
+                let cap_path = PathBuf::from(&shadow_cap_dir).join(format!("{crate_name}.json"));
+                if let Ok(bytes) = serde_json::to_vec(&cap) {
+                    let _ = fs::write(cap_path, bytes);
+                }
+            }
         }
         apply_cached_macos_sdkroot(&mut cmd);
         let status = match cmd.status() {
@@ -109,16 +136,76 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
     }
 }
 
+fn is_secret_or_proxy_env_key(k: &str) -> bool {
+    let upper = k.to_ascii_uppercase();
+    upper.contains("TOKEN")
+        || upper.contains("SECRET")
+        || upper.contains("PASSWORD")
+        || upper.contains("PASSWD")
+        || upper.contains("CREDENTIAL")
+        || upper.contains("AUTH")
+        || upper.contains("PROXY")
+        || upper.contains("PRIVATE_KEY")
+        || upper.contains("API_KEY")
+        || upper.starts_with("CARGO_HTTP_")
+        || upper.starts_with("CARGO_REGISTRIES_")
+        || upper.starts_with("CARGO_REGISTRY_")
+}
+
 fn is_captured_rustc_env_key(k: &str) -> bool {
-    if k == "CARGO_MAKEFLAGS" {
+    if is_secret_or_proxy_env_key(k) {
         return false;
     }
-    k.starts_with("CARGO_")
-        || k == "OUT_DIR"
-        || k == "OPT_LEVEL"
-        || k == "PROFILE"
-        || k == "TARGET"
-        || k == "HOST"
+    k.starts_with("CARGO_PKG_")
+        || k.starts_with("CARGO_FEATURE_")
+        || k.starts_with("CARGO_CFG_")
+        || k.starts_with("CARGO_BIN_EXE_")
+        || matches!(
+            k,
+            "CARGO"
+                | "CARGO_CRATE_NAME"
+                | "CARGO_MANIFEST_DIR"
+                | "CARGO_MANIFEST_PATH"
+                | "CARGO_MANIFEST_LINKS"
+                | "CARGO_PRIMARY_PACKAGE"
+                | "CARGO_BIN_NAME"
+                | "CARGO_TARGET_TMPDIR"
+                | "CARGO_WORKSPACE_DIR"
+                | "OUT_DIR"
+                | "OPT_LEVEL"
+                | "DEBUG"
+                | "PROFILE"
+                | "TARGET"
+                | "HOST"
+                | "NUM_JOBS"
+                | "LINKS"
+        )
+}
+
+pub(crate) fn is_captured_shadow_rustc_env_key(k: &str) -> bool {
+    if is_secret_or_proxy_env_key(k) {
+        return false;
+    }
+    is_captured_rustc_env_key(k)
+        || matches!(
+            k,
+            "PATH"
+                | "SDKROOT"
+                | "MACOSX_DEPLOYMENT_TARGET"
+                | "DEVELOPER_DIR"
+                | "CC"
+                | "CXX"
+                | "AR"
+                | "TMPDIR"
+                | "HOME"
+                | "CARGO_HOME"
+                | "RUSTUP_HOME"
+                | "RUSTUP_TOOLCHAIN"
+                | "RUSTC_BOOTSTRAP"
+                | "DYLD_LIBRARY_PATH"
+                | "LD_LIBRARY_PATH"
+                | "DYLD_FALLBACK_LIBRARY_PATH"
+        )
 }
 
 fn is_library_crate_type(args: &[String]) -> bool {
