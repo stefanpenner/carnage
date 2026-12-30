@@ -1080,11 +1080,11 @@ fn nemesis_04_pass2_s1_regressions() {
     // 2a: `mod main;` in a lib crate
     repo.write(
         "crates/mmod/Cargo.toml",
-        "[package]\nname = \"mmod\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"src/lib.rs\"\n",
+        "[package]\nname = \"mmod\"\nversion = \"0.1.0\"\nedition = \"2021\"\nautobins = false\n[lib]\npath = \"src/lib.rs\"\n",
     );
     repo.write(
         "crates/mmod/src/lib.rs",
-        "pub mod main;\n#[inline(never)]\npub fn leaf() -> u8 { 1 }\n#[test]\nfn t_root() { assert_eq!(leaf(), 1); }\n#[test]\nfn t_mod_main() { assert_eq!(main::leaf(), 2); }\n",
+        "#![allow(special_module_name)]\npub mod main;\n#[inline(never)]\npub fn leaf() -> u8 { 1 }\n#[test]\nfn t_root() { assert_eq!(leaf(), 1); }\n#[test]\nfn t_mod_main() { assert_eq!(main::leaf(), 2); }\n",
     );
     repo.write(
         "crates/mmod/src/main.rs",
@@ -1109,7 +1109,7 @@ fn nemesis_04_pass2_s1_regressions() {
     repo.write("crates/alias_inc/src/data.txt", "ok");
     repo.write(
         "crates/alias_inc/src/lib.rs",
-        "use core::include_str as read_asset;\n#[test]\nfn t_asset() { assert_eq!(read_asset!(\"data.txt\"), \"ok\"); }\n",
+        "use core::include_str as read_asset;\npub fn asset() -> &'static str { read_asset!(\"data.txt\") }\n#[test]\nfn t_asset() { assert_eq!(asset(), \"ok\"); }\n",
     );
 
     // 2d: C export named `R2D2`
