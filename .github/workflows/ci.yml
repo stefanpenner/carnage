@@ -13,7 +13,7 @@ concurrency:
 jobs:
   verify:
     name: Verify
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_TERM_COLOR: always

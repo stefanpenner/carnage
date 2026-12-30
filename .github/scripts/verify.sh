@@ -50,7 +50,11 @@ run_stage() {
 
 run_stage "Workspace tests" "$cargo_bin" test --workspace
 run_stage "Clippy (-D warnings)" "$cargo_bin" clippy --workspace --all-targets -- -D warnings
-run_stage "Build carnage binary" "$cargo_bin" build --workspace --bin carnage
+
+# `cargo test --workspace` already builds `target/debug/carnage` via `CARGO_BIN_EXE_carnage`.
+if [ ! -x "$carnage_bin" ]; then
+  run_stage "Build carnage binary" "$cargo_bin" build -p carnage --bin carnage
+fi
 
 if [ "$seed_cache_hit" != "true" ]; then
   "${script_dir}/save-seed.sh" debug "$carnage_bin" .

@@ -1,5 +1,5 @@
 name: Carnage Seed Setup
-description: Install Rust, restore cached Registry-Only CoW Seeds via carnage, and expose cache-hit output.
+description: Ensure Rust + fast linker, restore cached Registry-Only CoW Seeds via carnage, and expose cache-hit output.
 
 inputs:
   profile:
@@ -26,14 +26,10 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        components: ${{ inputs.components }}
-    - name: Compute rustc version hash
-      id: rustc
+    - name: Setup Rust & fast linker
+      id: rust
       shell: bash
-      run: echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      run: .github/scripts/setup-rust-env.sh "${{ inputs.components }}"
     - name: Restore seed and registry cache
       uses: actions/cache@v6
       id: cache
@@ -43,7 +39,7 @@ runs:
           ~/.cache/carnage/ci-bin
           ~/.cargo/registry/src
           ~/.cargo/registry/index
-        key: carnage-seed-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key-suffix }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles(inputs.lock-pattern) }}
+        key: carnage-seed-v4-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key-suffix }}-${{ steps.rust.outputs.hash }}-${{ hashFiles(inputs.lock-pattern) }}
     - name: Restore CoW seed via carnage
       if: steps.cache.outputs.cache-hit == 'true'
       shell: bash

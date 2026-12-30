@@ -239,3 +239,54 @@ fn verify_script_emits_groups_summary_and_error_annotation_on_failure() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn setup_rust_env_uses_preinstalled_toolchain_and_emits_hash_and_lld_rustflags() {
+    let script = repo_root().join(".github/scripts/setup-rust-env.sh");
+    let dir = std::env::temp_dir().join(format!("carnage_ci_setup_rust_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let sysroot = dir.join("sysroot");
+    let gcc_ld = sysroot.join("lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld");
+    fs::create_dir_all(&gcc_ld).unwrap();
+    write_exec(&gcc_ld.join("ld.lld"), "#!/usr/bin/env bash\nexit 0\n");
+
+    let fake_rustc = dir.join("fake-rustc");
+    write_exec(
+        &fake_rustc,
+        &format!(
+            "#!/usr/bin/env bash\ncase \"$1\" in\n  --version) echo 'rustc 1.101.0 (abc 2026-12-22)' ;;\n  --print) echo '{}' ;;\n  -vV) printf 'rustc 1.101.0\\nhost: aarch64-unknown-linux-gnu\\n' ;;\nesac\n",
+            sysroot.display()
+        ),
+    );
+    let fake_cargo = dir.join("fake-cargo");
+    write_exec(
+        &fake_cargo,
+        "#!/usr/bin/env bash\necho 'clippy 0.1.101'\n",
+    );
+
+    let gh_out = dir.join("gh_out.txt");
+    let gh_env = dir.join("gh_env.txt");
+    let out = Command::new(&script)
+        .arg("clippy")
+        .env("CARNAGE_RUSTC_BIN", &fake_rustc)
+        .env("CARNAGE_CARGO_BIN", &fake_cargo)
+        .env("CARNAGE_OS_OVERRIDE", "Linux")
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUSTFLAGS", "-D warnings")
+        .env("GITHUB_OUTPUT", &gh_out)
+        .env("GITHUB_ENV", &gh_env)
+        .output()
+        .expect("run setup-rust-env.sh");
+    assert!(
+        out.status.success(),
+        "setup-rust-env.sh failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out_txt = fs::read_to_string(&gh_out).unwrap();
+    assert!(out_txt.starts_with("hash=") && out_txt.trim().len() == "hash=".len() + 16);
+    let env_txt = fs::read_to_string(&gh_env).unwrap();
+    assert!(env_txt.contains("RUSTFLAGS=-D warnings "));
+    assert!(env_txt.contains("-fuse-ld=lld"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
