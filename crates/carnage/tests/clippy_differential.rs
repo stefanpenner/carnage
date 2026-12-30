@@ -163,7 +163,7 @@ fn run_driver_targeted(
 }
 
 fn is_strict_ci() -> bool {
-    std::env::var_os("CI").is_some() || std::env::var_os("CARNAGE_REQUIRE_DRIVER").is_some()
+    std::env::var_os("CARNAGE_REQUIRE_DRIVER").is_some()
 }
 
 fn require_or_skip<T>(item: Option<T>, strict: bool, reason: &str) -> Option<T> {

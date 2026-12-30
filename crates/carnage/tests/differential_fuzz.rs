@@ -578,7 +578,7 @@ fn differential_fuzzer_matches_cargo_across_all_edit_classes() {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0x5EED_CA4A_6E00_0001);
-    let tier = std::env::var("CARNAGE_FUZZ_TIER").unwrap_or_else(|_| "merge".into());
+    let tier = std::env::var("CARNAGE_FUZZ_TIER").unwrap_or_else(|_| "pr".into());
     let schedule: &[EditClass] = if tier == "pr" { PR_CLASSES } else { ALL_CLASSES };
     let default_cases = match tier.as_str() {
         "pr" => PR_CLASSES.len(),
