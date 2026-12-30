@@ -1,3 +1,8 @@
+use std::fs;
+use std::process::Command;
+
+use syn::visit::Visit;
+
 use super::*;
 
 #[test]
@@ -845,6 +850,7 @@ fn ast_visitor_ignores_string_literals_and_catches_aliased_imports() {
     let parsed = syn::parse_file(src).unwrap();
     let empty_ws_deps = BTreeSet::new();
     let mut visitor = AstAuditVisitor {
+        host: &CarnageLintHost,
         crate_name: "demo",
         rel_file: "src/lib.rs",
         rdeps: 2,
@@ -1554,6 +1560,7 @@ fn glob_import_only_flags_other_workspace_crates() {
     "#;
     let parsed_safe = syn::parse_file(safe_src).unwrap();
     let mut safe_visitor = AstAuditVisitor {
+        host: &CarnageLintHost,
         crate_name: "demo",
         rel_file: "src/lib.rs",
         rdeps: 1,
@@ -1592,6 +1599,7 @@ fn glob_import_only_flags_other_workspace_crates() {
     "#;
     let parsed_ws = syn::parse_file(ws_src).unwrap();
     let mut ws_visitor = AstAuditVisitor {
+        host: &CarnageLintHost,
         crate_name: "demo",
         rel_file: "src/lib.rs",
         rdeps: 1,

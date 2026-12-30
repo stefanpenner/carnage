@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/carnage", "examples"]
+members = ["crates/carnage", "crates/carnage-lint", "examples"]
 exclude = [
     "fixtures/bench-ws",
     "crates/carnage-driver",
@@ -30,7 +30,7 @@ disable = ["test_impure"]
 [workspace.metadata.carnage.paths."crates/carnage/src/test_purity.rs"]
 enable = ["test_impure"]
 
-[workspace.metadata.carnage.paths."crates/carnage/src/ratchet.rs"]
+[workspace.metadata.carnage.paths."crates/carnage-lint/src/ratchet.rs"]
 enable = ["test_impure"]
 
 [workspace.metadata.carnage.paths."crates/carnage/src/cli.rs"]
@@ -42,5 +42,5 @@ enable = ["test_impure"]
 [workspace.metadata.carnage.paths."crates/carnage/src/cranelift_cache.rs"]
 enable = ["test_impure"]
 
-[workspace.metadata.carnage.paths."crates/carnage/src/os_seam.rs"]
+[workspace.metadata.carnage.paths."crates/carnage-lint/src/os_seam.rs"]
 enable = ["test_impure"]

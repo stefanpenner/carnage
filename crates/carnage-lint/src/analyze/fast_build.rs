@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::rules_tiered::EffectiveToggles;
-use crate::workspace::{CrateInfo, WorkspaceState, collect_rs_files};
+use crate::host::{LintCrate, LintHost, LintWorkspace};
 
 const BROAD_WATCH_FILE_LIMIT: usize = 256;
 
@@ -136,7 +136,7 @@ fn collect_static_rerun_paths(src: &str, out: &mut Vec<String>) {
     }
 }
 
-fn read_build_script_sources(info: &CrateInfo) -> Vec<String> {
+fn read_build_script_sources(info: &LintCrate, host: &dyn LintHost) -> Vec<String> {
     let mut paths: Vec<PathBuf> = info.build_script_paths.clone();
     let default_bs = info.manifest_dir.join("build.rs");
     if paths.is_empty() && default_bs.is_file() {
@@ -148,7 +148,7 @@ fn read_build_script_sources(info: &CrateInfo) -> Vec<String> {
             && parent != info.manifest_dir
             && parent.is_dir()
         {
-            let _ = collect_rs_files(parent, &mut extra);
+            let _ = host.collect_rs_files(parent, &mut extra);
         }
     }
     paths.extend(extra);
@@ -161,9 +161,10 @@ fn read_build_script_sources(info: &CrateInfo) -> Vec<String> {
 }
 
 fn audit_build_script_rules(
-    state: &WorkspaceState,
-    info: &CrateInfo,
+    state: &LintWorkspace,
+    info: &LintCrate,
     crate_name: &str,
+    host: &dyn LintHost,
     out: &mut BTreeSet<String>,
 ) {
     let has_build_script =
@@ -172,7 +173,7 @@ fn audit_build_script_rules(
         return;
     }
 
-    if let Some(stdout) = state.captured_build_script_stdout(info) {
+    if let Some(stdout) = host.captured_build_script_stdout(&state.root, info) {
         let mut has_any_rerun = false;
         let mut has_broad = false;
         for raw_line in stdout.lines() {
@@ -204,7 +205,7 @@ fn audit_build_script_rules(
 
     // Cold workspace (no capture yet): inspect build script source statically with zero FPs on
     // crates delegating to known rerun-emitting codegen libraries.
-    let sources = read_build_script_sources(info);
+    let sources = read_build_script_sources(info, host);
     if sources.is_empty() {
         return;
     }
@@ -228,7 +229,7 @@ fn audit_build_script_rules(
     }
 }
 
-fn is_shared_build_dep_crate(state: &WorkspaceState, info: &CrateInfo, crate_name: &str) -> bool {
+fn is_shared_build_dep_crate(state: &LintWorkspace, info: &LintCrate, crate_name: &str) -> bool {
     if !state.has_build_rdeps(crate_name) {
         return false;
     }
@@ -260,18 +261,19 @@ fn is_shared_build_dep_crate(state: &WorkspaceState, info: &CrateInfo, crate_nam
 /// Emit the four `fast` build-velocity ratchet keys for one crate, respecting workspace and
 /// per-crate `packs`, `enable`, and `disable` toggles.
 pub(super) fn audit_fast_build_crate(
-    state: &WorkspaceState,
-    info: &CrateInfo,
+    state: &LintWorkspace,
+    info: &LintCrate,
     crate_name: &str,
     fast_pack_active: bool,
     toggles: &EffectiveToggles,
+    host: &dyn LintHost,
 ) -> BTreeSet<String> {
     let mut raw = BTreeSet::new();
-    audit_build_script_rules(state, info, crate_name, &mut raw);
+    audit_build_script_rules(state, info, crate_name, host, &mut raw);
     if is_shared_build_dep_crate(state, info, crate_name) {
         raw.insert(format!("fast {crate_name}::build_dep_shared_crate"));
     }
-    if state.crate_has_ast_dynamic_include_or_unresolved_path(info) {
+    if host.crate_has_ast_dynamic_include_or_unresolved_path(&state.root, info) {
         raw.insert(format!("fast {crate_name}::dynamic_include"));
     }
     raw.into_iter()
