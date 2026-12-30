@@ -4,6 +4,7 @@
 //! fail-closed engine that runs identically locally, in `git-mq`, and in GitHub Actions.
 #![forbid(unsafe_code)]
 
+pub mod executor;
 pub mod scope;
 pub use scope::{CiScopeMode, classify_ci_diff, classify_ci_diff_for_plan};
 
@@ -16,6 +17,8 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::impact::format::{ColorMode, format_impact_card, format_impact_markdown};
+use crate::impact::{ImpactMode, ImpactReport, compute_impact};
 use crate::seed;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,12 +66,14 @@ pub struct CiOptions {
     pub dogfood_check: bool,
     pub save_seed: bool,
     pub cache_hit: bool,
+    pub explain: bool,
+    pub color: ColorMode,
     pub json_out: bool,
     pub quiet: bool,
 }
 
 fn env_bool(key: &str) -> bool {
-    env::var(key).as_deref() == Ok("true")
+    matches!(env::var(key).as_deref(), Ok("true" | "1"))
 }
 
 impl Default for CiOptions {
@@ -86,6 +91,8 @@ impl Default for CiOptions {
             dogfood_check: false,
             save_seed: false,
             cache_hit: false,
+            explain: false,
+            color: ColorMode::Auto,
             json_out: false,
             quiet: false,
         }
@@ -98,12 +105,13 @@ impl CiOptions {
             event: env::var("GITHUB_EVENT_NAME").unwrap_or_else(|_| "local".into()),
             base_sha: env::var("CARNAGE_CI_BASE_SHA").ok().filter(|s| !s.is_empty()),
             extra_rustflags: env::var("CARNAGE_CI_RUSTFLAGS").ok().filter(|s| !s.trim().is_empty()),
-            force_full: env_bool("CARNAGE_CI_FORCE_FULL"),
+            force_full: env_bool("CARNAGE_CI_FORCE_FULL") || env_bool("CARNAGE_CI_FULL"),
             skip_clippy: env_bool("CARNAGE_CI_SKIP_CLIPPY"),
             skip_ratchet: env_bool("CARNAGE_CI_SKIP_RATCHET"),
             dogfood_check: env_bool("CARNAGE_CI_DOGFOOD_CHECK"),
             save_seed: env_bool("CARNAGE_CI_SAVE_SEED"),
             cache_hit: env_bool("CARNAGE_SEED_CACHE_HIT"),
+            explain: env_bool("CARNAGE_IMPACT_EXPLAIN"),
             ..Self::default()
         }
     }
@@ -145,7 +153,16 @@ fn setup_rust_and_linker(
     quiet_stdio: bool,
 ) -> Result<(String, String, String, String), String> {
     let mut rust_source = "preinstalled".to_string();
-    let rustc_ok = cmd_stdout(root, "rustc", &["--version"]).is_some_and(|line| {
+    // Run `rustc -vV` and `cargo clippy --version` in parallel (deduplicating `rustc --version`).
+    let (mut rustc_vv_opt, clippy_ok) = std::thread::scope(|s| {
+        let h_rustc = s.spawn(|| cmd_stdout(root, "rustc", &["-vV"]));
+        let h_clippy = need_clippy.then(|| s.spawn(|| cmd_stdout(root, "cargo", &["clippy", "--version"]).is_some()));
+        let rvv = h_rustc.join().ok().flatten();
+        let cok = h_clippy.is_none_or(|h| h.join().unwrap_or(false));
+        (rvv, cok)
+    });
+
+    let rustc_ok = rustc_vv_opt.as_deref().and_then(|vv| vv.lines().next()).is_some_and(|line| {
         let mut p = line.split_whitespace().nth(1).unwrap_or("").split('.');
         let (maj, min) = (p.next().and_then(|s| s.parse::<u32>().ok()), p.next().and_then(|s| s.parse::<u32>().ok()));
         matches!((maj, min), (Some(ma), Some(mi)) if ma > 1 || (ma == 1 && mi >= 85))
@@ -170,7 +187,8 @@ fn setup_rust_and_linker(
             def_cmd.stdout(Stdio::null()).stderr(Stdio::null());
         }
         let _ = def_cmd.status();
-    } else if need_clippy && cmd_stdout(root, "cargo", &["clippy", "--version"]).is_none() {
+        rustc_vv_opt = cmd_stdout(root, "rustc", &["-vV"]);
+    } else if need_clippy && !clippy_ok {
         rust_source = "preinstalled+component".into();
         let mut add_cmd = Command::new("rustup");
         add_cmd.args(["component", "add", "clippy"]);
@@ -186,7 +204,7 @@ fn setup_rust_and_linker(
         }
     }
 
-    let rustc_vv = cmd_stdout(root, "rustc", &["-vV"]).unwrap_or_else(|| "unknown-rustc".into());
+    let rustc_vv = rustc_vv_opt.unwrap_or_else(|| "unknown-rustc".into());
     let rustc_version = rustc_vv.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("unknown").to_string();
 
     let (mut linker, mut linker_flags) = ("default".to_string(), String::new());
@@ -468,16 +486,112 @@ fn write_run_summary(report: &CiRunReport) {
     append_env_file("GITHUB_STEP_SUMMARY", &md);
 }
 
+fn resolve_target_plan_for_ci(
+    root: &Path,
+    opts: &CiOptions,
+    silent: bool,
+    gha: bool,
+) -> (Option<ImpactReport>, executor::TargetPlan) {
+    if let Some(mq_labels) = executor::read_mq_verify_targets() {
+        return (None, executor::TargetPlan::parse(&mq_labels));
+    }
+    let impact_rep = compute_impact(
+        root,
+        &opts.event,
+        opts.base_sha.as_deref(),
+        &opts.head_sha,
+        opts.force_full,
+    );
+    if !silent {
+        let color = crate::impact::resolve_color_enabled(opts.color);
+        if opts.explain && gha {
+            println!("::group::Carnage Impact Explanation");
+            print!("{}", format_impact_card(&impact_rep, color, true));
+            println!("::endgroup::");
+        } else {
+            print!("{}", format_impact_card(&impact_rep, color, opts.explain));
+        }
+        append_env_file("GITHUB_STEP_SUMMARY", &format_impact_markdown(&impact_rep));
+    }
+    let tplan = if impact_rep.mode == ImpactMode::DocsOnly {
+        executor::TargetPlan::default()
+    } else {
+        executor::TargetPlan::parse(&impact_rep.targets)
+    };
+    (Some(impact_rep), tplan)
+}
+
+fn save_seed_after_run(
+    root: &Path,
+    opts: &CiOptions,
+    plan: &CiPlan,
+    target_plan: &executor::TargetPlan,
+    silent: bool,
+) -> CiStageResult {
+    let t0 = Instant::now();
+    let gha = is_gha(silent);
+    let is_release = opts.profile == "release";
+    if gha {
+        println!("::group::Save Registry-Only CoW Seed ({})", opts.profile);
+    }
+    let check_ok = if target_plan.full {
+        true
+    } else {
+        let check_args = cargo_scoped_args("check", is_release, &[], &[]);
+        let mut cmd = Command::new("cargo");
+        cmd.args(&check_args).current_dir(root);
+        if !plan.resolved_rustflags.is_empty() {
+            cmd.env("RUSTFLAGS", &plan.resolved_rustflags);
+        }
+        if silent {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        cmd.status().is_ok_and(|s| s.success())
+    };
+    let res = if check_ok {
+        seed::save_seed_with_rustflags(root, None, &opts.profile, &plan.resolved_rustflags)
+    } else {
+        Err("cargo check --workspace failed while preparing seed".into())
+    };
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if gha {
+        println!("::endgroup::");
+    }
+    let ok = match res {
+        Ok(sr) => {
+            if !silent {
+                println!(
+                    "{}\n✓ CoW Seed saved ({}) in {:.2}s",
+                    seed::format_seed_card(&sr),
+                    opts.profile,
+                    elapsed_ms / 1000.0
+                );
+            }
+            true
+        }
+        Err(e) => {
+            if !opts.quiet {
+                eprintln!("✗ Save CoW seed failed: {e}");
+            }
+            false
+        }
+    };
+    CiStageResult { label: "Save CoW seed".into(), ok, exit_code: i32::from(!ok), elapsed_ms }
+}
+
 pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     let total_t0 = Instant::now();
     let silent = opts.json_out || opts.quiet;
+    let gha = is_gha(silent);
     let root = fs::canonicalize(&opts.workspace_dir).unwrap_or_else(|_| opts.workspace_dir.clone());
     let plan = build_ci_plan(opts)?;
     if !silent {
         append_env_file("GITHUB_OUTPUT", &format!("packages={}\n", plan.packages.join(" ")));
-        log_plan_scope(&plan);
     }
-    if plan.skip {
+    if plan.skip && executor::read_mq_verify_targets().is_none() {
+        if !silent {
+            log_plan_scope(&plan);
+        }
         let report = CiRunReport { plan, stages: Vec::new(), ok: true, total_ms: total_t0.elapsed().as_secs_f64() * 1000.0 };
         if !silent {
             write_run_summary(&report);
@@ -485,9 +599,16 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
         return Ok(report);
     }
 
-    let is_release = opts.profile == "release";
-    let mut stages = Vec::new();
-    let mut all_ok = true;
+    let (_impact_rep, target_plan) = resolve_target_plan_for_ci(&root, opts, silent, gha);
+    if target_plan.is_empty() {
+        executor::write_mq_summary_if_requested(&executor::MqSummaryJson::default());
+        let report = CiRunReport { plan, stages: Vec::new(), ok: true, total_ms: total_t0.elapsed().as_secs_f64() * 1000.0 };
+        if !silent {
+            write_run_summary(&report);
+            println!("✓ No Rust targets impacted ({:.2}s)", report.total_ms / 1000.0);
+        }
+        return Ok(report);
+    }
 
     if root.join("Cargo.lock").is_file()
         && let Err(e) = materialize_seed(&root, &opts.profile, &plan.resolved_rustflags, silent)
@@ -496,77 +617,8 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
         eprintln!("⚠ CoW Seed restore skipped: {e}");
     }
 
-    let test_label = if plan.packages.is_empty() { "Workspace tests" } else { "Scoped crate tests" };
-    let r = run_stage(
-        test_label,
-        &root,
-        "cargo",
-        &cargo_scoped_args("test", is_release, &plan.packages, &[]),
-        &plan.resolved_rustflags,
-        opts.json_out,
-        opts.quiet,
-    );
-    all_ok &= r.ok;
-    stages.push(r);
-
-    if all_ok && !opts.skip_clippy {
-        let args = cargo_scoped_args("clippy", is_release, &plan.packages, &["--all-targets", "--", "-D", "warnings"]);
-        let r = run_stage("Clippy (-D warnings)", &root, "cargo", &args, &plan.resolved_rustflags, opts.json_out, opts.quiet);
-        all_ok &= r.ok;
-        stages.push(r);
-    }
-
-    if all_ok && opts.save_seed && !opts.cache_hit && root.join("Cargo.lock").is_file() {
-        let t0 = Instant::now();
-        let gha = is_gha(silent);
-        if gha {
-            println!("::group::Save Registry-Only CoW Seed ({})", opts.profile);
-        }
-        // On a full workspace run, `cargo test --workspace` already compiled all external deps.
-        // Only run `cargo check --workspace` on a scoped cache miss so skipped crates' deps enter the seed.
-        let check_ok = if plan.packages.is_empty() {
-            true
-        } else {
-            let check_args = cargo_scoped_args("check", is_release, &[], &[]);
-            let mut cmd = Command::new("cargo");
-            cmd.args(&check_args).current_dir(&root);
-            if !plan.resolved_rustflags.is_empty() {
-                cmd.env("RUSTFLAGS", &plan.resolved_rustflags);
-            }
-            if silent {
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
-            }
-            cmd.status().is_ok_and(|s| s.success())
-        };
-        let res = if check_ok {
-            seed::save_seed_with_rustflags(&root, None, &opts.profile, &plan.resolved_rustflags)
-        } else {
-            Err("cargo check --workspace failed while preparing seed".into())
-        };
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if gha {
-            println!("::endgroup::");
-        }
-        let ok = match res {
-            Ok(sr) => {
-                if !silent {
-                    println!("{}\n✓ CoW Seed saved ({}) in {:.2}s", seed::format_seed_card(&sr), opts.profile, elapsed_ms / 1000.0);
-                }
-                true
-            }
-            Err(e) => {
-                if !opts.quiet {
-                    eprintln!("✗ Save CoW seed failed: {e}");
-                }
-                false
-            }
-        };
-        all_ok &= ok;
-        stages.push(CiStageResult { label: "Save CoW seed".into(), ok, exit_code: i32::from(!ok), elapsed_ms });
-    }
-
     let local_bin = root.join("target").join(&opts.profile).join("carnage");
-    let carnage_str = if opts.dogfood_check && local_bin.is_file() {
+    let carnage_str = if local_bin.is_file() {
         local_bin
     } else {
         env::current_exe().unwrap_or_else(|_| PathBuf::from("carnage"))
@@ -574,14 +626,31 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     .to_string_lossy()
     .into_owned();
 
-    if all_ok && opts.dogfood_check {
-        let r = run_stage("Dogfood carnage check", &root, &carnage_str, &["check".into(), "-w".into(), ".".into()], &plan.resolved_rustflags, opts.json_out, opts.quiet);
-        all_ok &= r.ok;
-        stages.push(r);
+    let run_ratchet_bin = (!opts.skip_ratchet && root.join(".carnage/ratchet.txt").is_file())
+        .then_some(carnage_str.as_str());
+
+    let overlap_cfg = executor::OverlapRunConfig {
+        root: &root,
+        plan: &target_plan,
+        is_release: opts.profile == "release",
+        rustflags: &plan.resolved_rustflags,
+        disable_incr: disable_incremental_in_ci(),
+        skip_clippy: opts.skip_clippy,
+        run_ratchet_bin,
+        silent,
+        gha,
+    };
+    let (mut stages, mq_summary, mut all_ok) = executor::execute_overlapped_plan(&overlap_cfg);
+    executor::write_mq_summary_if_requested(&mq_summary);
+
+    if all_ok && opts.save_seed && !opts.cache_hit && root.join("Cargo.lock").is_file() {
+        let st = save_seed_after_run(&root, opts, &plan, &target_plan, silent);
+        all_ok &= st.ok;
+        stages.push(st);
     }
 
-    if all_ok && !opts.skip_ratchet && root.join(".carnage/ratchet.txt").is_file() {
-        let r = run_stage("Carnage ratchet (--check)", &root, &carnage_str, &["ratchet".into(), "-w".into(), ".".into(), "--check".into()], &plan.resolved_rustflags, opts.json_out, opts.quiet);
+    if all_ok && opts.dogfood_check {
+        let r = run_stage("Dogfood carnage check", &root, &carnage_str, &["check".into(), "-w".into(), ".".into()], &plan.resolved_rustflags, opts.json_out, opts.quiet);
         all_ok &= r.ok;
         stages.push(r);
     }

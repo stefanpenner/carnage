@@ -17,6 +17,7 @@ pub enum Subcommand {
     InstallDriver,
     Compare,
     ClassifyDiff,
+    Impact,
     Seed,
     Ci,
     Analyze,
@@ -40,6 +41,7 @@ impl Subcommand {
         Self::InstallDriver,
         Self::Compare,
         Self::ClassifyDiff,
+        Self::Impact,
         Self::Seed,
         Self::Ci,
         Self::Analyze,
@@ -63,6 +65,7 @@ impl Subcommand {
             "install-driver" => Some(Self::InstallDriver),
             "compare" => Some(Self::Compare),
             "classify-diff" => Some(Self::ClassifyDiff),
+            "impact" => Some(Self::Impact),
             "seed" => Some(Self::Seed),
             "ci" => Some(Self::Ci),
             "analyze" => Some(Self::Analyze),
@@ -88,6 +91,7 @@ impl Subcommand {
             Self::InstallDriver => "install-driver",
             Self::Compare => "compare",
             Self::ClassifyDiff => "classify-diff",
+            Self::Impact => "impact",
             Self::Seed => "seed",
             Self::Ci => "ci",
             Self::Analyze => "analyze",
@@ -112,6 +116,7 @@ impl Subcommand {
             | Self::InstallDriver
             | Self::Compare
             | Self::ClassifyDiff
+            | Self::Impact
             | Self::Seed
             | Self::Ci
             | Self::Analyze
@@ -139,6 +144,7 @@ Commands:
   install-driver Install nightly carnage-driver (15-30 ms RAM checks + call graph)
   compare        Benchmark cargo vs carnage side-by-side on this workspace
   classify-diff  Classify git diff blast_radius as `isolated` or `pub-interface`
+  impact         Compute fail-closed file/symbol impact (`--explain`, `--json`, `--format=git-mq`)
   seed           Restore or save immutable Registry-Only CoW Seed (`restore` | `save`)
   ci             Fail-closed diff-scoped CI runner (`plan` | `run`)
   analyze        Report workspace findings (--card, --json) or list core crates (--core-crates)
@@ -453,6 +459,9 @@ pub struct CliOptions {
     pub ci_dogfood_check: bool,
     pub ci_save_seed: bool,
     pub ci_cache_hit: Option<bool>,
+    pub explain: bool,
+    pub format_git_mq: bool,
+    pub color_mode: String,
 }
 
 pub fn parse_cli_args(
@@ -520,6 +529,9 @@ pub fn parse_cli_args(
         ci_dogfood_check: false,
         ci_save_seed: false,
         ci_cache_hit: None,
+        explain: false,
+        format_git_mq: false,
+        color_mode: String::from("auto"),
     };
 
     let mut i = 2;
@@ -699,8 +711,40 @@ pub fn parse_cli_args(
                 opts.ci_rustflags = Some(v.clone());
                 i += 2;
             }
-            "--full" if cmd == "ci" => {
+            "--full" if cmd == "ci" || cmd == "impact" => {
                 opts.ci_force_full = true;
+                i += 1;
+            }
+            "--explain" if cmd == "ci" || cmd == "impact" => {
+                opts.explain = true;
+                i += 1;
+            }
+            "--format=git-mq" if cmd == "impact" => {
+                opts.format_git_mq = true;
+                i += 1;
+            }
+            "--format" if cmd == "impact" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("missing value for --format".into());
+                };
+                if v == "git-mq" {
+                    opts.format_git_mq = true;
+                } else if v == "json" {
+                    opts.json_out = true;
+                } else if v != "text" {
+                    return Err(format!("unknown --format value: {v} (expected text, json, git-mq)"));
+                }
+                i += 2;
+            }
+            "--color" if cmd == "ci" || cmd == "impact" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("missing value for --color".into());
+                };
+                opts.color_mode = v.clone();
+                i += 2;
+            }
+            arg if (cmd == "ci" || cmd == "impact") && arg.starts_with("--color=") => {
+                opts.color_mode = arg.trim_start_matches("--color=").to_string();
                 i += 1;
             }
             "--skip-clippy" if cmd == "ci" => {

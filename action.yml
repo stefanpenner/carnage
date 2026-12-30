@@ -5,6 +5,7 @@ inputs:
   workspace: { description: "Workspace path", default: "." }
   profile:   { description: "Cargo profile (debug or release)", default: debug }
   rustflags: { description: "Extra RUSTFLAGS (e.g. -D warnings)", default: "" }
+  explain:   { description: "Print collapsed witness tree explaining impact decisions", default: "false" }
 
 outputs:
   skip:      { description: "Docs-only PR skipped Rust stages", value: "${{ steps.plan.outputs.skip }}" }
@@ -37,6 +38,7 @@ runs:
         path: |
           ~/.cache/carnage/dep-seed
           ~/.cargo/registry/index
+          ~/.cargo/registry/cache
           ~/.cargo/registry/src
         key: ${{ steps.plan.outputs.cache_key }}
         restore-keys: ${{ steps.plan.outputs.restore_key }}
@@ -50,4 +52,5 @@ runs:
         CARNAGE_CI_RUSTFLAGS: ${{ inputs.rustflags }}
         CARNAGE_CI_SAVE_SEED: "true"
         CARNAGE_SEED_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        CARNAGE_IMPACT_EXPLAIN: ${{ inputs.explain }}
       run: '"${{ steps.boot.outputs.bin }}" ci run -w "${{ inputs.workspace }}" --profile "${{ inputs.profile }}"'
