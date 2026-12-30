@@ -70,3 +70,5 @@ It does not stub:
 - **Nightly ABI for `carnage-driver`:** `carnage-driver` links against `rustc_private` and activates only when the workspace toolchain matches the driver nightly. Mismatched toolchains revert to one-shot isolated `rustc --emit=metadata`.
 - **Cranelift lowering scope:** `cranelift_cache.rs` lowers `(i64, ...) -> i64` concrete bodies to native code and reverts to `cargo test` for richer signatures.
 - **Call-graph source:** On matching nightly, `carnage-driver` enriches call graphs via `tcx` (`query_graph`). On stable, `callgraph.rs` derives edges conservatively from `syn` ASTs.
+
+<!-- e2e docs-only probe -->
