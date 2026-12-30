@@ -221,7 +221,7 @@ fn classify_file_target(
             for (i, c) in comps.iter().enumerate() {
                 if i + 1 == comps.len() {
                     let stem = c.strip_suffix(".rs").unwrap_or(c);
-                    if stem != "mod" && stem != "lib" && stem != "main" {
+                    if stem != "mod" && !(comps.len() == 1 && (stem == "lib" || stem == "main")) {
                         parts.push(stem.to_string());
                     }
                 } else {
@@ -1118,6 +1118,22 @@ fn push_caller_test_witness(
     targets.push(h.target_label);
 }
 
+fn closure_bin_names(graph: &WorkspaceGraph, closure: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut bins = BTreeSet::new();
+    for c in closure {
+        if let Some(id) = graph.member_id.get(c)
+            && let Some(pkg) = graph.pkgs.get(id)
+        {
+            for t in &pkg.targets {
+                if t.kind.iter().any(|k| k == "bin") && !t.name.is_empty() {
+                    bins.insert(t.name.clone());
+                }
+            }
+        }
+    }
+    bins
+}
+
 fn push_doc_and_harness_targets(
     graph: &WorkspaceGraph,
     closure: &BTreeSet<String>,
@@ -1126,7 +1142,7 @@ fn push_doc_and_harness_targets(
     impacted_crates: &mut BTreeSet<String>,
     targets: &mut Vec<String>,
     witnesses: &mut Vec<WitnessEntry>,
-) {
+) -> Result<(), BoundaryWitness> {
     let doc_items: Vec<String> = edited_crates
         .iter()
         .filter(|c| crate_has_lib_doctests(graph, c))
@@ -1157,6 +1173,42 @@ fn push_doc_and_harness_targets(
             reason: "Boundary 4: custom/harness=false test target".into(),
         });
     }
+    let bins = closure_bin_names(graph, closure);
+    if !bins.is_empty() {
+        match tg.bin_exe_consumers_for(&bins) {
+            Ok(consumers) => {
+                let items: Vec<(String, String, WitnessEntry)> = consumers
+                    .into_iter()
+                    .map(|(bin_name, crate_name, lbl)| {
+                        let w = WitnessEntry {
+                            action: "RUN".into(),
+                            target: lbl.clone(),
+                            reason: format!(
+                                "Boundary 4: spawns workspace binary `CARGO_BIN_EXE_{bin_name}`"
+                            ),
+                        };
+                        (crate_name, lbl, w)
+                    })
+                    .collect();
+                for (crate_name, lbl, w) in items {
+                    impacted_crates.insert(crate_name);
+                    targets.push(lbl);
+                    witnesses.push(w);
+                }
+            }
+            Err(detail) => {
+                return Err(BoundaryWitness {
+                    boundary: BoundaryKind::NonTestTarget,
+                    symbol: "CARGO_BIN_EXE_*".into(),
+                    file: String::new(),
+                    line: 1,
+                    chain: vec!["CARGO_BIN_EXE_*".into()],
+                    detail: detail.into(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build_body_only_report(
@@ -1184,10 +1236,12 @@ fn build_body_only_report(
                     }
                 })
                 .collect();
-            push_doc_and_harness_targets(
+            if let Err(w) = push_doc_and_harness_targets(
                 graph, closure, &classified.edited_crates, tg,
                 &mut impacted_crates, &mut targets, &mut witnesses,
-            );
+            ) {
+                return build_scoped_crates_report(graph, closure, classified.summaries.clone(), Some(w), None);
+            }
             targets.sort();
             targets.dedup();
             let pkgs: Vec<String> = impacted_crates.iter().cloned().collect();
