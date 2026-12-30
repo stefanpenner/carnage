@@ -735,17 +735,60 @@ impl TestSession {
         failed: &[String],
         affected_crates: &BTreeSet<String>,
     ) {
-        self.demote_affected(affected_crates, Some(scope));
+        self.record_full_test_with_coverage(
+            scope,
+            ok,
+            is_full_for_scope,
+            None,
+            tests_run,
+            failed,
+            affected_crates,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_full_test_with_coverage(
+        &mut self,
+        scope: &TestScope,
+        ok: bool,
+        is_full_for_scope: bool,
+        tested_crates: Option<&BTreeSet<String>>,
+        tests_run: &[String],
+        failed: &[String],
+        affected_crates: &BTreeSet<String>,
+    ) {
+        // A partial `scoped_crates` run may only preserve a `Verified` workspace baseline when
+        // every crate in `affected_crates` (`edited_crates ∪ transitive_rdeps`) was actually tested.
+        // If any affected crate was skipped, demote `scope` too so the cache can never be poisoned.
+        let covers_all_affected = is_full_for_scope
+            || affected_crates.is_empty()
+            || tested_crates.is_some_and(|tested| {
+                affected_crates.iter().all(|c| tested.contains(c))
+            });
+        self.demote_affected(
+            affected_crates,
+            if covers_all_affected { Some(scope) } else { None },
+        );
         let entry = self.baselines.entry(scope.clone()).or_default();
         if ok {
-            if is_full_for_scope || entry.state == TestBaselineState::Verified {
+            if is_full_for_scope {
                 entry.state = TestBaselineState::Verified;
                 entry.failed_tests.clear();
-                if is_full_for_scope {
-                    entry.known_tests = tests_run.iter().cloned().collect();
-                } else {
-                    entry.known_tests.extend(tests_run.iter().cloned());
+                entry.known_tests = tests_run.iter().cloned().collect();
+            } else if covers_all_affected
+                && entry.state == TestBaselineState::Verified
+                && entry.failed_tests.is_empty()
+            {
+                entry.known_tests.extend(tests_run.iter().cloned());
+            } else if covers_all_affected && entry.state == TestBaselineState::Failed {
+                for t in tests_run {
+                    entry.failed_tests.remove(t);
                 }
+                if entry.failed_tests.is_empty() {
+                    entry.state = TestBaselineState::Unverified;
+                }
+            } else if !covers_all_affected && entry.state == TestBaselineState::Verified {
+                entry.state = TestBaselineState::Unverified;
             }
         } else {
             entry.state = TestBaselineState::Failed;
@@ -986,11 +1029,21 @@ impl ResidentWorker {
         }
         let build_gen = self.hot_runner_gen;
         let state_clone = self.state.clone();
+        let build_stamps = self.stamps.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.hot_runner_rx = Some(rx);
         self.hot_runner_dirty = false;
         self.hot_runner_thread = Some(std::thread::spawn(move || {
-            let res = HotRunner::build_and_load(&state_clone);
+            let res = HotRunner::build_and_load(&state_clone).and_then(|hr| {
+                let unchanged = build_stamps
+                    .iter()
+                    .all(|(p, st)| read_stamp(p).as_ref() == Some(st));
+                if unchanged {
+                    Ok(hr)
+                } else {
+                    Err("stale-concurrent-edit".into())
+                }
+            });
             let _ = tx.send((build_gen, res));
         }));
     }
@@ -1024,6 +1077,11 @@ impl ResidentWorker {
                 self.hot_runner = Some(hr);
                 self.hot_runner_error = None;
                 self.hot_runner_failed_gen = None;
+            }
+            Err(e) if e == "stale-concurrent-edit" => {
+                self.hot_runner = None;
+                self.hot_runner_error = None;
+                self.hot_runner_dirty = true;
             }
             Err(e) => {
                 eprintln!("carnage daemon: hot_runner disabled: {e}");
@@ -1662,6 +1720,12 @@ impl ResidentWorker {
             external_refs_changed,
         } = self.scan_changes_for(scope_closure.as_ref(), client_env)?;
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
+
+        // If any file changed on disk while a background `HotRunner` build was in flight,
+        // invalidate it immediately so torn/intermediate disk reads can never install stale bodies.
+        if (!updated_fps.is_empty() || fallback.is_some()) && self.hot_runner_rx.is_some() {
+            self.invalidate_hot_runner();
+        }
         let is_test_only = !changed_tests.is_empty() && changed_fn_details.is_empty();
         let has_dynamic_in_scope = match &scope_closure {
             Some(closure) => closure
@@ -1994,6 +2058,12 @@ impl ResidentWorker {
         } = self.scan_changes_for(scope_closure.as_ref(), stream_opts.client_env)?;
         let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
 
+        // If any file changed on disk while a background `HotRunner` build was in flight,
+        // invalidate it immediately so torn/intermediate disk reads can never install stale bodies.
+        if (!updated_fps.is_empty() || fallback.is_some()) && self.hot_runner_rx.is_some() {
+            self.invalidate_hot_runner();
+        }
+
         if let Some(reason) = fallback {
             return self.full_cargo_test(
                 &scope,
@@ -2049,14 +2119,18 @@ impl ResidentWorker {
         // Materialize callgraph and test-macro analysis before any test decision reads them.
         self.ensure_test_analysis_fresh();
 
-        // Soundness guard (P0 #4): unresolved custom macros in `#[cfg(test)]` / `proptest!`
-        // strategy positions hide callees from static call-graph analysis -> fail closed on edits.
+        // Soundness guard (P0 #4): unresolved custom macros in `#[cfg(test)]`, helper functions,
+        // or `proptest!` strategy positions hide callees from static call-graph analysis -> fail closed.
+        let affected_for_macros = self.affected_crates(&edited_crates);
         if (!edited_crates.is_empty() || !changed_tests.is_empty())
             && self.scope_intersects(&scope, &self.unresolved_test_macro_crates)
+            && affected_for_macros
+                .iter()
+                .any(|c| self.unresolved_test_macro_crates.contains(c))
         {
             return self.full_cargo_test(
                 &scope,
-                "crate contains unresolved custom macro in test/proptest scope".into(),
+                "crate contains unresolved custom macro in affected test/helper scope".into(),
                 &[],
                 true,
                 false,
@@ -2293,33 +2367,72 @@ impl ResidentWorker {
         }
 
         // Compute the call-graph-impacted tests for this scope & filter using typed TestId identity.
+        // If `changed_fn_names` reaches ANY trait-impl or trait-default method, treat trait
+        // dispatch as unresolved (operators, Deref, Drop, Display, dyn Trait, etc.) and widen
+        // candidate tests to all tests in `edited_crates ∪ transitive_rdeps(edited_crates)`.
         let plan = self.callgraph.impacted_tests(&changed_fn_names);
+        let affected_all = self.affected_crates(&edited_crates);
         let mut scoped_test_ids: Vec<TestId> = Vec::new();
-        for t in &plan.impacted_tests {
-            if scope
-                .package
-                .as_ref()
-                .is_none_or(|pkg| pkg == &t.crate_name)
-                && filter.matches(&t.test_name)
-            {
-                let id = t.id();
-                if !scoped_test_ids.contains(&id) {
-                    scoped_test_ids.push(id);
+        if plan.has_unresolved_trait_dispatch {
+            for t in &self.callgraph.tests {
+                if affected_all.contains(&t.crate_name)
+                    && scope
+                        .package
+                        .as_ref()
+                        .is_none_or(|pkg| pkg == &t.crate_name)
+                    && filter.matches(&t.test_name)
+                {
+                    let id = t.id();
+                    if !scoped_test_ids.contains(&id) {
+                        scoped_test_ids.push(id);
+                    }
+                }
+            }
+        } else {
+            for t in &plan.impacted_tests {
+                if scope
+                    .package
+                    .as_ref()
+                    .is_none_or(|pkg| pkg == &t.crate_name)
+                    && filter.matches(&t.test_name)
+                {
+                    let id = t.id();
+                    if !scoped_test_ids.contains(&id) {
+                        scoped_test_ids.push(id);
+                    }
                 }
             }
         }
         let open_failed = self.test_session.failed_tests_for(&scope);
+        let had_impacted_in_scope = !plan.has_unresolved_trait_dispatch
+            && plan.impacted_tests.iter().any(|t| {
+                scope
+                    .package
+                    .as_ref()
+                    .is_none_or(|pkg| pkg == &t.crate_name)
+            });
 
         // Step 2: Check if all changed functions are patchable and every impacted/open test in
         // this scope is registered in HotRunner (fail closed to cargo test otherwise).
-        // HotRunner only executes `--lib` unit tests, so any impacted bin/integration test disables it.
+        // HotRunner only executes `--lib` unit tests (no bin, integration, or doc-tests).
         let has_non_lib_test = scoped_test_ids
             .iter()
             .any(|id| id.target != TestTarget::Lib)
             || open_failed
                 .iter()
-                .any(|f| f.contains("#test:") || f.contains("#bin:"));
+                .any(|f| f.contains("#test:") || f.contains("#bin:"))
+            || self
+                .test_session
+                .known_tests_for(&scope)
+                .iter()
+                .any(|t| t.starts_with("__doctest__::"));
+        let has_verified_hot_targets = if plan.has_unresolved_trait_dispatch {
+            !scoped_test_ids.is_empty()
+        } else {
+            had_impacted_in_scope || !open_failed.is_empty()
+        };
         let can_hot_patch = !has_non_lib_test
+            && has_verified_hot_targets
             && self.hot_runner.as_ref().is_some_and(|hr| {
                 changed_fn_details
                     .iter()
@@ -2472,16 +2585,13 @@ impl ResidentWorker {
         }
 
         // Path B: Categorical, zero-AST-rewriting call-graph test scoping.
-        // When `scope` has a verified (or failed-with-open-tests) baseline and changed functions
-        // were isolated, run only the call-graph-impacted + open failed tests via `cargo test -- --exact`.
-        if self.test_session.can_hot_patch(&scope) && !changed_fn_names.is_empty() {
-            let had_impacted_in_scope = plan.impacted_tests.iter().any(|t| {
-                scope
-                    .package
-                    .as_ref()
-                    .is_none_or(|pkg| pkg == &t.crate_name)
-            });
-            if let Some(report) = self.try_run_callgraph_scoped(
+        // When `scope` has a verified (or failed-with-open-tests) baseline, changed functions
+        // were isolated, and no unresolved trait-dispatch sink was reached, run only the
+        // call-graph-impacted + open failed tests via `cargo test -- --exact`.
+        if !plan.has_unresolved_trait_dispatch
+            && self.test_session.can_hot_patch(&scope)
+            && !changed_fn_names.is_empty()
+            && let Some(report) = self.try_run_callgraph_scoped(
                 &scope,
                 &filter,
                 &updated_fps,
@@ -2494,14 +2604,23 @@ impl ResidentWorker {
                 gate_ms,
                 rustc_ms,
                 stream_opts,
-            )? {
-                return Ok(report);
-            }
+            )?
+        {
+            return Ok(report);
         }
 
-        // Fail-closed fallback: package or symbol-scoped full cargo test.
+        // Fail-closed fallback: NEVER narrow below `edited_crates ∪ transitive_rdeps(edited_crates)`
+        // once hot-patch / call-graph scoping has failed closed.
+        let trait_dispatch = plan.has_unresolved_trait_dispatch;
+        let fallback_reason = |worker: &Self, action: &str| {
+            if trait_dispatch {
+                format!("changed fn reaches trait-impl dispatch; {action}")
+            } else {
+                worker.hot_runner_fallback_reason(action)
+            }
+        };
         if scope.package.is_some() {
-            let reason = self.hot_runner_fallback_reason("ran package cargo test");
+            let reason = fallback_reason(self, "ran package cargo test");
             return self.full_cargo_test(
                 &scope,
                 reason,
@@ -2515,15 +2634,34 @@ impl ResidentWorker {
         }
 
         let mut scoped = edited_crates.clone();
-        for t in &plan.impacted_tests {
-            if !scoped.contains(&t.crate_name) {
-                scoped.push(t.crate_name.clone());
+        for c in &affected_all {
+            if !scoped.contains(c) {
+                scoped.push(c.clone());
             }
         }
-        // Fail-fast: if there are downstream crates too, run `edited_crates` first (~1-2s)
-        // so local test failures report immediately without compiling/linking rdeps.
-        if scoped.len() > edited_crates.len() {
-            let local_reason = self.hot_runner_fallback_reason("fail-fast local crate test");
+        // When every workspace crate is affected, run `--workspace` directly (`is_full_for_scope = true`).
+        if scoped.len() >= self.state.crates.len() {
+            let reason = fallback_reason(self, "widened to edited crates and transitive rdeps");
+            return self.full_cargo_test(
+                &scope,
+                reason,
+                &[],
+                true,
+                false,
+                total_t0,
+                gate_ms,
+                stream_opts,
+            );
+        }
+        // Fail-fast: if there are downstream crates AND `edited_crates` actually have local tests,
+        // run `edited_crates` first so local failures report immediately without linking rdeps.
+        let edited_has_local_tests = self
+            .callgraph
+            .tests
+            .iter()
+            .any(|t| edited_crates.contains(&t.crate_name));
+        if scoped.len() > edited_crates.len() && edited_has_local_tests {
+            let local_reason = fallback_reason(self, "fail-fast local crate test");
             let local_res = self.full_cargo_test(
                 &scope,
                 local_reason,
@@ -2538,10 +2676,10 @@ impl ResidentWorker {
                 return Ok(local_res);
             }
         }
-        let scoped_reason = self.hot_runner_fallback_reason("ran symbol-scoped cargo test");
+        let widened_reason = fallback_reason(self, "widened to edited crates and transitive rdeps");
         self.full_cargo_test(
             &scope,
-            scoped_reason,
+            widened_reason,
             &scoped,
             true,
             false,
@@ -3551,7 +3689,6 @@ impl ResidentWorker {
             for c in scoped_crates {
                 cmd.args(["-p", c]);
             }
-            cmd.arg("--tests");
         }
         for flag in crate::check::cargo_lock_offline_flags(&self.root) {
             cmd.arg(flag);
@@ -3662,10 +3799,13 @@ impl ResidentWorker {
             BTreeSet::new()
         };
         let is_full_for_scope = scope.package.is_some() || scoped_crates.is_empty();
-        self.test_session.record_full_test(
+        let tested_set: BTreeSet<String> = scoped_crates.iter().cloned().collect();
+        let tested_opt = (!scoped_crates.is_empty()).then_some(&tested_set);
+        self.test_session.record_full_test_with_coverage(
             scope,
             ok,
             is_full_for_scope,
+            tested_opt,
             &attributed_run,
             &attributed_failed,
             &affected,
@@ -4152,6 +4292,62 @@ mod tests {
             session.no_change_action(&a_all),
             NoChangeTestAction::FullScope(_)
         ));
+    }
+
+    /// Issue #12 Stamp Invariant: a partial `scoped_crates` test pass that skipped any rdep in
+    /// `affected_crates` MUST demote workspace state from `Verified` -> `Unverified` (never
+    /// poisoning `no_change_action` into `ReuseGreen`).
+    #[test]
+    fn partial_scoped_test_skipping_rdeps_never_leaves_workspace_verified() {
+        let mut session = TestSession::default();
+        let ws = scope(None, &[]);
+
+        // Establish Verified workspace baseline.
+        session.record_full_test(&ws, true, true, &["client::via_add".into()], &[], &set(&[]));
+        assert_eq!(session.state_for(&ws), TestBaselineState::Verified);
+
+        // Partial run tested ONLY `provider`, skipping rdep `client` in `affected = {provider, client}`.
+        let affected = set(&["provider", "client"]);
+        let only_provider = set(&["provider"]);
+        session.record_full_test_with_coverage(
+            &ws,
+            true,
+            false,
+            Some(&only_provider),
+            &[],
+            &[],
+            &affected,
+        );
+        assert_eq!(
+            session.state_for(&ws),
+            TestBaselineState::Unverified,
+            "skipping rdeps of edited crate must demote workspace baseline"
+        );
+        assert!(matches!(
+            session.no_change_action(&ws),
+            NoChangeTestAction::FullScope(_)
+        ));
+
+        // Legacy `record_full_test(..., is_full_for_scope=false, ...)` with non-empty affected also demotes.
+        session.record_full_test(&ws, true, true, &["client::via_add".into()], &[], &set(&[]));
+        assert_eq!(session.state_for(&ws), TestBaselineState::Verified);
+        session.record_full_test(&ws, true, false, &[], &[], &affected);
+        assert_eq!(session.state_for(&ws), TestBaselineState::Unverified);
+
+        // Re-verify workspace, then run scoped covering ALL of `affected` (`provider` + `client`):
+        // preserves `Verified` cleanly because no affected crate was skipped.
+        session.record_full_test(&ws, true, true, &["client::via_add".into()], &[], &set(&[]));
+        session.record_full_test_with_coverage(
+            &ws,
+            true,
+            false,
+            Some(&affected),
+            &["client::via_add".into()],
+            &[],
+            &affected,
+        );
+        assert_eq!(session.state_for(&ws), TestBaselineState::Verified);
+        assert_eq!(session.no_change_action(&ws), NoChangeTestAction::ReuseGreen);
     }
 
     #[test]

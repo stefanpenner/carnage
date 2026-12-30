@@ -710,6 +710,7 @@ fn callgraph_merge_driver_edges_marks_missed_test_as_impacted() {
                 test_target: None,
             },
         ],
+        trait_impl_methods: std::collections::BTreeSet::new(),
     };
 
     // Before merging driver edges, syn has no edge from `leaf_impl` to `test_via_trait`.
