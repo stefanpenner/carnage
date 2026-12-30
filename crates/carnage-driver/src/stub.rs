@@ -30,6 +30,8 @@ impl LineIndex {
         let line_start = *self.line_starts.get(line_idx)?;
         let rest = src.get(line_start..)?;
         let mut col = 0usize;
+        let mut x = x;
+        x+x;
         for (byte_rel, _) in rest.char_indices() {
             if col == lc.column {
                 return Some(line_start + byte_rel);
