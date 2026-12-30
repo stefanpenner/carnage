@@ -1,12 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use quote::ToTokens;
+
 use serde::{Deserialize, Serialize};
 use syn::visit::Visit;
 use syn::{ExprCall, ExprMethodCall, Item, ItemFn, ItemImpl, ItemMod, UseTree, Visibility};
 
 use crate::workspace::{CrateInfo, WorkspaceState};
+
+mod macro_audit;
+mod symbol_index;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use macro_audit::collect_unresolved_test_macro_crates;
+pub use symbol_index::{
+    SymbolIndex, has_opaque_symbol_change, impacted_crates_for_symbol_diff,
+};
 
 /// Compute the Rust module prefix (e.g. `"sub"` or `"foo::bar"`) for `path` inside `cinfo`.
 /// Returns `""` for crate roots (`src/lib.rs`, `src/main.rs`) or unknown paths.
@@ -145,24 +155,79 @@ pub struct CallGraph {
     pub reverse_edges: BTreeMap<String, BTreeSet<String>>,
     /// All discovered `#[test]` functions across the workspace
     pub tests: Vec<TestEntry>,
+    /// Edge keys of opaque dispatch sinks: trait-impl (`impl Trait for T`), trait-default
+    /// (`trait T { fn f() { .. } }`), anonymous `const _`, and `#[used]`/`#[link_section]`
+    /// items that may be invoked implicitly without a syntactic call-site identifier.
+    #[serde(default)]
+    pub trait_impl_methods: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactPlan {
     pub impacted_tests: Vec<TestEntry>,
     pub skipped_tests: Vec<TestEntry>,
+    /// True when `changed_fns` contains or transitively reaches an opaque dispatch sink
+    /// (trait-impl/default method, `const _`, `#[used]`/`#[link_section]`, etc.); callers MUST
+    /// fail closed and widen scope to `edited_crates ∪ transitive_rdeps`.
+    #[serde(default)]
+    pub has_unresolved_trait_dispatch: bool,
 }
 
+fn prefixed_ident(prefix: &str, ident: &syn::Ident) -> String {
+    let name = ident.to_string();
+    let mut s = String::with_capacity(prefix.len() + name.len());
+    s.push_str(prefix);
+    s.push_str(&name);
+    s
+}
+
+fn has_opaque_link_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        if let Some(id) = a.path().get_ident() {
+            let s = id.to_string();
+            if matches!(
+                s.as_str(),
+                "used" | "link_section" | "export_name" | "no_mangle"
+            ) {
+                return true;
+            }
+            if s == "unsafe" {
+                let mut found = false;
+                let _ = a.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("link_section")
+                        || meta.path.is_ident("export_name")
+                        || meta.path.is_ident("no_mangle")
+                    {
+                        found = true;
+                    }
+                    Ok(())
+                });
+                return found;
+            }
+        }
+        false
+    })
+}
+
+struct NestedEdge {
+    name: String,
+    callees: BTreeSet<String>,
+    is_opaque_sink: bool,
+}
+
+#[derive(Default)]
 struct CalleeCollector {
     callees: BTreeSet<String>,
+    nested_edges: Vec<NestedEdge>,
 }
 
 impl<'ast> Visit<'ast> for CalleeCollector {
     fn visit_expr_call(&mut self, node: &'ast ExprCall) {
         if let syn::Expr::Path(ep) = node.func.as_ref()
-            && let Some(seg) = ep.path.segments.last() {
-                self.callees.insert(seg.ident.to_string());
-            }
+            && let Some(seg) = ep.path.segments.last()
+        {
+            self.callees.insert(seg.ident.to_string());
+        }
         syn::visit::visit_expr_call(self, node);
     }
 
@@ -184,6 +249,115 @@ impl<'ast> Visit<'ast> for CalleeCollector {
         }
         collect_idents_from_tokens(node.tokens.clone(), &mut self.callees);
         syn::visit::visit_macro(self, node);
+    }
+
+    /// Capture function-local / expression-local `impl Trait for GlobalType` (and inherent impls),
+    /// which are globally callable even if the enclosing function is never invoked.
+    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        let is_trait_impl = node.trait_.is_some();
+        for ii in &node.items {
+            match ii {
+                syn::ImplItem::Fn(m) => {
+                    let mut sub = CalleeCollector::default();
+                    sub.visit_block(&m.block);
+                    self.nested_edges.extend(sub.nested_edges);
+                    let is_opaque = is_trait_impl || has_opaque_link_attr(&m.attrs);
+                    let name = if is_trait_impl {
+                        prefixed_ident("#trait::", &m.sig.ident)
+                    } else if is_opaque {
+                        prefixed_ident("#opaque::fn::", &m.sig.ident)
+                    } else {
+                        m.sig.ident.to_string()
+                    };
+                    self.nested_edges.push(NestedEdge {
+                        name,
+                        callees: sub.callees,
+                        is_opaque_sink: is_opaque,
+                    });
+                }
+                syn::ImplItem::Const(c) => {
+                    let mut sub = CalleeCollector::default();
+                    sub.visit_expr(&c.expr);
+                    self.nested_edges.extend(sub.nested_edges);
+                    let opaque = is_trait_impl || has_opaque_link_attr(&c.attrs);
+                    let name = if opaque {
+                        prefixed_ident("#trait::", &c.ident)
+                    } else {
+                        c.ident.to_string()
+                    };
+                    self.nested_edges.push(NestedEdge {
+                        name,
+                        callees: sub.callees,
+                        is_opaque_sink: opaque,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if has_opaque_link_attr(&node.attrs) {
+            let mut sub = CalleeCollector::default();
+            sub.visit_block(&node.block);
+            self.nested_edges.extend(sub.nested_edges);
+            self.callees.extend(sub.callees.iter().cloned());
+            self.nested_edges.push(NestedEdge {
+                name: prefixed_ident("#opaque::fn::", &node.sig.ident),
+                callees: sub.callees,
+                is_opaque_sink: true,
+            });
+        } else {
+            syn::visit::visit_item_fn(self, node);
+        }
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        for ti in &node.items {
+            match ti {
+                syn::TraitItem::Fn(m) => {
+                    if let Some(block) = &m.default {
+                        let mut sub = CalleeCollector::default();
+                        sub.visit_block(block);
+                        self.nested_edges.extend(sub.nested_edges);
+                        self.nested_edges.push(NestedEdge {
+                            name: prefixed_ident("#trait::", &m.sig.ident),
+                            callees: sub.callees,
+                            is_opaque_sink: true,
+                        });
+                    }
+                }
+                syn::TraitItem::Const(c) => {
+                    if let Some((_, expr)) = &c.default {
+                        let mut sub = CalleeCollector::default();
+                        sub.visit_expr(expr);
+                        self.nested_edges.extend(sub.nested_edges);
+                        self.nested_edges.push(NestedEdge {
+                            name: prefixed_ident("#trait::", &c.ident),
+                            callees: sub.callees,
+                            is_opaque_sink: true,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+        if has_opaque_link_attr(&node.attrs) {
+            let mut sub = CalleeCollector::default();
+            sub.visit_expr(&node.expr);
+            self.nested_edges.extend(sub.nested_edges);
+            self.callees.extend(sub.callees.iter().cloned());
+            self.nested_edges.push(NestedEdge {
+                name: prefixed_ident("#opaque::static::", &node.ident),
+                callees: sub.callees,
+                is_opaque_sink: true,
+            });
+        } else {
+            syn::visit::visit_item_static(self, node);
+        }
     }
 }
 
@@ -207,7 +381,7 @@ fn is_test_fn(f: &ItemFn) -> bool {
     })
 }
 
-fn is_include_macro_path(path: &syn::Path) -> bool {
+pub(crate) fn is_include_macro_path(path: &syn::Path) -> bool {
     if path.is_ident("include") {
         return true;
     }
@@ -219,7 +393,11 @@ fn is_include_macro_path(path: &syn::Path) -> bool {
 
 fn parse_include_literal(mac: &syn::Macro) -> Option<String> {
     is_include_macro_path(&mac.path)
-        .then(|| syn::parse2::<syn::LitStr>(mac.tokens.clone()).ok().map(|s| s.value()))
+        .then(|| {
+            syn::parse2::<syn::LitStr>(mac.tokens.clone())
+                .ok()
+                .map(|s| s.value())
+        })
         .flatten()
 }
 
@@ -299,9 +477,35 @@ struct GraphCollector<'a> {
     active_includes: BTreeSet<PathBuf>,
     reverse_edges: &'a mut BTreeMap<String, BTreeSet<String>>,
     tests: &'a mut Vec<TestEntry>,
+    trait_impl_methods: &'a mut BTreeSet<String>,
 }
 
 impl GraphCollector<'_> {
+    fn wire_callees(&mut self, mut callees: BTreeSet<String>, edge_key: &str) {
+        expand_aliases_in_set(&mut callees, self.aliases);
+        for callee in callees {
+            self.reverse_edges
+                .entry(callee)
+                .or_default()
+                .insert(edge_key.to_string());
+        }
+    }
+
+    fn record_nested_edges(&mut self, nested: Vec<NestedEdge>, mod_prefix: &str) {
+        for edge in nested {
+            let edge_key = if edge.is_opaque_sink {
+                let key = self
+                    .target
+                    .edge_key(self.crate_name, mod_prefix, &edge.name);
+                self.trait_impl_methods.insert(key.clone());
+                key
+            } else {
+                self.target.edge_key(self.crate_name, "", &edge.name)
+            };
+            self.wire_callees(edge.callees, &edge_key);
+        }
+    }
+
     fn record_macro_test_fn(
         &mut self,
         mod_prefix: &str,
@@ -320,10 +524,17 @@ impl GraphCollector<'_> {
         collect_idents_from_tokens(body, callees);
         expand_aliases_in_set(callees, self.aliases);
         for callee in callees.iter() {
-            self.reverse_edges.entry(callee.clone()).or_default().insert(edge_key.clone());
+            self.reverse_edges
+                .entry(callee.clone())
+                .or_default()
+                .insert(edge_key.clone());
         }
         if self.record_tests {
-            let test_name = if mod_prefix.is_empty() { name } else { format!("{mod_prefix}::{name}") };
+            let test_name = if mod_prefix.is_empty() {
+                name
+            } else {
+                format!("{mod_prefix}::{name}")
+            };
             self.tests.push(TestEntry {
                 crate_name: self.crate_name.to_string(),
                 test_name,
@@ -408,14 +619,25 @@ impl GraphCollector<'_> {
                     let name = f.sig.ident.to_string();
                     let qual = self.target.qualified(self.crate_name, mod_prefix, &name);
                     let edge_key = self.target.edge_key(self.crate_name, mod_prefix, &name);
-                    let mut col = CalleeCollector { callees: BTreeSet::new() };
+                    let mut col = CalleeCollector::default();
                     col.visit_block(&f.block);
-                    expand_aliases_in_set(&mut col.callees, self.aliases);
-                    for callee in col.callees {
-                        self.reverse_edges.entry(callee).or_default().insert(edge_key.clone());
+                    self.record_nested_edges(col.nested_edges, mod_prefix);
+                    if has_opaque_link_attr(&f.attrs) {
+                        let opaque_key = self.target.edge_key(
+                            self.crate_name,
+                            mod_prefix,
+                            &prefixed_ident("#opaque::fn::", &f.sig.ident),
+                        );
+                        self.trait_impl_methods.insert(opaque_key.clone());
+                        self.wire_callees(col.callees.clone(), &opaque_key);
                     }
+                    self.wire_callees(col.callees, &edge_key);
                     if self.record_tests && is_test_fn(f) {
-                        let test_name = if mod_prefix.is_empty() { name } else { format!("{mod_prefix}::{name}") };
+                        let test_name = if mod_prefix.is_empty() {
+                            name
+                        } else {
+                            format!("{mod_prefix}::{name}")
+                        };
                         self.tests.push(TestEntry {
                             crate_name: self.crate_name.to_string(),
                             test_name,
@@ -424,20 +646,144 @@ impl GraphCollector<'_> {
                         });
                     }
                 }
-                Item::Impl(ItemImpl { items: impl_items, .. }) => {
+                Item::Static(s) => {
+                    let mut col = CalleeCollector::default();
+                    col.visit_expr(&s.expr);
+                    self.record_nested_edges(col.nested_edges, mod_prefix);
+                    let edge_key = if has_opaque_link_attr(&s.attrs) {
+                        let key = self.target.edge_key(
+                            self.crate_name,
+                            mod_prefix,
+                            &prefixed_ident("#opaque::static::", &s.ident),
+                        );
+                        self.trait_impl_methods.insert(key.clone());
+                        key
+                    } else {
+                        self.target
+                            .edge_key(self.crate_name, mod_prefix, &s.ident.to_string())
+                    };
+                    self.wire_callees(col.callees, &edge_key);
+                }
+                Item::Const(c) => {
+                    let mut col = CalleeCollector::default();
+                    col.visit_expr(&c.expr);
+                    self.record_nested_edges(col.nested_edges, mod_prefix);
+                    let edge_key = if c.ident == "_" || has_opaque_link_attr(&c.attrs) {
+                        let key = self.target.edge_key(
+                            self.crate_name,
+                            mod_prefix,
+                            &prefixed_ident("#opaque::const::", &c.ident),
+                        );
+                        self.trait_impl_methods.insert(key.clone());
+                        key
+                    } else {
+                        self.target
+                            .edge_key(self.crate_name, mod_prefix, &c.ident.to_string())
+                    };
+                    self.wire_callees(col.callees, &edge_key);
+                }
+                Item::Impl(ItemImpl {
+                    trait_,
+                    items: impl_items,
+                    ..
+                }) => {
                     for ii in impl_items {
-                        if let syn::ImplItem::Fn(m) = ii {
-                            let edge_key = self.target.edge_key(self.crate_name, "", &m.sig.ident.to_string());
-                            let mut col = CalleeCollector { callees: BTreeSet::new() };
-                            col.visit_block(&m.block);
-                            expand_aliases_in_set(&mut col.callees, self.aliases);
-                            for callee in col.callees {
-                                self.reverse_edges.entry(callee).or_default().insert(edge_key.clone());
+                        match ii {
+                            syn::ImplItem::Fn(m) => {
+                                let edge_key = if trait_.is_some() {
+                                    let key = self.target.edge_key(
+                                        self.crate_name,
+                                        mod_prefix,
+                                        &prefixed_ident("#trait::", &m.sig.ident),
+                                    );
+                                    self.trait_impl_methods.insert(key.clone());
+                                    key
+                                } else if has_opaque_link_attr(&m.attrs) {
+                                    let key = self.target.edge_key(
+                                        self.crate_name,
+                                        mod_prefix,
+                                        &prefixed_ident("#opaque::fn::", &m.sig.ident),
+                                    );
+                                    self.trait_impl_methods.insert(key.clone());
+                                    key
+                                } else {
+                                    self.target.edge_key(
+                                        self.crate_name,
+                                        "",
+                                        &m.sig.ident.to_string(),
+                                    )
+                                };
+                                let mut col = CalleeCollector::default();
+                                col.visit_block(&m.block);
+                                self.record_nested_edges(col.nested_edges, mod_prefix);
+                                self.wire_callees(col.callees, &edge_key);
                             }
+                            syn::ImplItem::Const(c) => {
+                                let edge_key =
+                                    if trait_.is_some() || has_opaque_link_attr(&c.attrs) {
+                                        let key = self.target.edge_key(
+                                            self.crate_name,
+                                            mod_prefix,
+                                            &prefixed_ident("#trait::", &c.ident),
+                                        );
+                                        self.trait_impl_methods.insert(key.clone());
+                                        key
+                                    } else {
+                                        self.target.edge_key(
+                                            self.crate_name,
+                                            "",
+                                            &c.ident.to_string(),
+                                        )
+                                    };
+                                let mut col = CalleeCollector::default();
+                                col.visit_expr(&c.expr);
+                                self.record_nested_edges(col.nested_edges, mod_prefix);
+                                self.wire_callees(col.callees, &edge_key);
+                            }
+                            _ => {}
                         }
                     }
                 }
-                Item::Mod(ItemMod { ident, content: Some((_, sub)), .. }) => {
+                Item::Trait(item_trait) => {
+                    for ti in &item_trait.items {
+                        match ti {
+                            syn::TraitItem::Fn(m) => {
+                                if let Some(block) = &m.default {
+                                    let edge_key = self.target.edge_key(
+                                        self.crate_name,
+                                        mod_prefix,
+                                        &prefixed_ident("#trait::", &m.sig.ident),
+                                    );
+                                    self.trait_impl_methods.insert(edge_key.clone());
+                                    let mut col = CalleeCollector::default();
+                                    col.visit_block(block);
+                                    self.record_nested_edges(col.nested_edges, mod_prefix);
+                                    self.wire_callees(col.callees, &edge_key);
+                                }
+                            }
+                            syn::TraitItem::Const(c) => {
+                                if let Some((_, expr)) = &c.default {
+                                    let edge_key = self.target.edge_key(
+                                        self.crate_name,
+                                        mod_prefix,
+                                        &prefixed_ident("#trait::", &c.ident),
+                                    );
+                                    self.trait_impl_methods.insert(edge_key.clone());
+                                    let mut col = CalleeCollector::default();
+                                    col.visit_expr(expr);
+                                    self.record_nested_edges(col.nested_edges, mod_prefix);
+                                    self.wire_callees(col.callees, &edge_key);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Item::Mod(ItemMod {
+                    ident,
+                    content: Some((_, sub)),
+                    ..
+                }) => {
                     let next = if mod_prefix.is_empty() {
                         ident.to_string()
                     } else {
@@ -447,13 +793,12 @@ impl GraphCollector<'_> {
                 }
                 Item::Macro(m) => {
                     if let Some(macro_ident) = &m.ident {
-                        let edge_key = self.target.edge_key(self.crate_name, "", &macro_ident.to_string());
+                        let edge_key =
+                            self.target
+                                .edge_key(self.crate_name, "", &macro_ident.to_string());
                         let mut idents = BTreeSet::new();
                         collect_idents_from_tokens(m.mac.tokens.clone(), &mut idents);
-                        expand_aliases_in_set(&mut idents, self.aliases);
-                        for callee in idents {
-                            self.reverse_edges.entry(callee).or_default().insert(edge_key.clone());
-                        }
+                        self.wire_callees(idents, &edge_key);
                     } else if let Some(inc_target) =
                         resolve_include_target(&m.mac, file_dir, self.out_dir)
                     {
@@ -463,7 +808,11 @@ impl GraphCollector<'_> {
                                 && let Ok(parsed) = syn::parse_file(&src)
                             {
                                 let mut inc_aliases = self.aliases.clone();
-                                UseAliasCollector { aliases: &mut inc_aliases, pub_only: false }.visit_file(&parsed);
+                                UseAliasCollector {
+                                    aliases: &mut inc_aliases,
+                                    pub_only: false,
+                                }
+                                .visit_file(&parsed);
                                 let mut sub_col = GraphCollector {
                                     crate_name: self.crate_name,
                                     target: self.target,
@@ -473,6 +822,7 @@ impl GraphCollector<'_> {
                                     active_includes: self.active_includes.clone(),
                                     reverse_edges: self.reverse_edges,
                                     tests: self.tests,
+                                    trait_impl_methods: self.trait_impl_methods,
                                 };
                                 sub_col.collect_items(&parsed.items, mod_prefix, canon.parent());
                             }
@@ -492,7 +842,7 @@ impl GraphCollector<'_> {
 
 /// Unified `include!(...)` target resolver for `GraphCollector`, `collect_included_paths`,
 /// and `MacroAuditCtx`, handling both literal paths and `concat!(env!("OUT_DIR"), "/...")`.
-fn resolve_include_target(
+pub(crate) fn resolve_include_target(
     mac: &syn::Macro,
     file_dir: Option<&Path>,
     out_dir: Option<&Path>,
@@ -535,358 +885,6 @@ fn collect_included_paths(
     }
 }
 
-/// Well-known std / core / proptest macros that never hide calls to user functions
-/// outside their explicit argument token stream.
-fn is_safe_builtin_test_macro(name: &str) -> bool {
-    matches!(
-        name,
-        "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq"
-            | "debug_assert_ne" | "prop_assert" | "prop_assert_eq" | "prop_assert_ne"
-            | "prop_assume" | "prop_oneof" | "vec" | "format" | "format_args"
-            | "println" | "eprintln" | "print" | "eprint" | "dbg" | "matches"
-            | "panic" | "todo" | "unreachable" | "unimplemented" | "write" | "writeln"
-            | "concat" | "stringify" | "cfg" | "env" | "option_env" | "file" | "line"
-            | "column" | "module_path" | "include_str" | "include_bytes"
-            | "compile_error" | "pin" | "proptest"
-    )
-}
-
-fn token_stream_has_macro_matching<F: FnMut(&str) -> bool>(
-    stream: proc_macro2::TokenStream,
-    require_group: bool,
-    pred: &mut F,
-) -> bool {
-    let tts: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
-    for (i, tt) in tts.iter().enumerate() {
-        match tt {
-            proc_macro2::TokenTree::Ident(id) => {
-                let has_bang = matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!');
-                let has_group = !require_group || matches!(tts.get(i + 2), Some(proc_macro2::TokenTree::Group(_)));
-                if has_bang && has_group && pred(&id.to_string()) {
-                    return true;
-                }
-            }
-            proc_macro2::TokenTree::Group(g)
-                if token_stream_has_macro_matching(g.stream(), require_group, pred) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn token_stream_has_include_bang(stream: proc_macro2::TokenStream) -> bool {
-    token_stream_has_macro_matching(stream, false, &mut |name| name == "include")
-}
-
-fn token_stream_has_any_macro_call(stream: proc_macro2::TokenStream) -> bool {
-    token_stream_has_macro_matching(stream, true, &mut |_| true)
-}
-
-fn token_stream_has_custom_macro_call(
-    stream: proc_macro2::TokenStream,
-    shadowed_builtins: &BTreeSet<String>,
-) -> bool {
-    token_stream_has_macro_matching(stream, true, &mut |name| {
-        !is_safe_builtin_test_macro(name) || shadowed_builtins.contains(name)
-    })
-}
-
-/// Inspect `proptest! { ... }`:
-/// - Any `!` macro invocation in strategy/header/config positions (outside `fn ... { ... }`
-///   bodies) fails closed unconditionally (zero allowlist, blocking `use foo::bar as vec;`
-///   shadowing).
-/// - Inside each `fn ... { ... }` body, any custom or shadowed macro invocation fails closed.
-fn proptest_tokens_have_unresolved_macros(
-    stream: proc_macro2::TokenStream,
-    shadowed_builtins: &BTreeSet<String>,
-) -> bool {
-    if token_stream_has_include_bang(stream.clone()) {
-        return true;
-    }
-    let tts: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
-    let mut prev_end = 0usize;
-    let mut i = 0usize;
-    let mut fn_count = 0usize;
-    while i < tts.len() {
-        if let proc_macro2::TokenTree::Ident(id) = &tts[i]
-            && id == "fn"
-            && matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Ident(_)))
-        {
-            let mut j = i + 2;
-            let mut body_stream = None;
-            while j < tts.len() {
-                if let proc_macro2::TokenTree::Group(g) = &tts[j]
-                    && g.delimiter() == proc_macro2::Delimiter::Brace
-                {
-                    body_stream = Some(g.stream());
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(body) = body_stream {
-                fn_count += 1;
-                let mut header_tokens = proc_macro2::TokenStream::new();
-                header_tokens.extend(tts[prev_end..j].iter().cloned());
-                if token_stream_has_any_macro_call(header_tokens) {
-                    return true;
-                }
-                if token_stream_has_custom_macro_call(body, shadowed_builtins) {
-                    return true;
-                }
-                prev_end = j + 1;
-                i = j + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    if prev_end < tts.len() {
-        let mut trailing = proc_macro2::TokenStream::new();
-        trailing.extend(tts[prev_end..].iter().cloned());
-        if token_stream_has_any_macro_call(trailing) {
-            return true;
-        }
-    }
-    fn_count == 0 && !tts.is_empty()
-}
-
-fn tokens_contain_test_or_fn(stream: proc_macro2::TokenStream) -> bool {
-    for tt in stream {
-        match tt {
-            proc_macro2::TokenTree::Ident(id) if id == "fn" || id == "test" => return true,
-            proc_macro2::TokenTree::Group(g) if tokens_contain_test_or_fn(g.stream()) => {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn collect_shadowed_builtins_in_use(tree: &UseTree, prefix: &mut Vec<String>, out: &mut BTreeSet<String>) {
-    match tree {
-        UseTree::Path(p) => {
-            prefix.push(p.ident.to_string());
-            collect_shadowed_builtins_in_use(&p.tree, prefix, out);
-            prefix.pop();
-        }
-        UseTree::Rename(r) if is_safe_builtin_test_macro(&r.rename.to_string()) => {
-            out.insert(r.rename.to_string());
-        }
-        UseTree::Name(n) => {
-            let name = n.ident.to_string();
-            let from_std = prefix.first().is_some_and(|s| matches!(s.as_str(), "std" | "core" | "alloc" | "proptest"));
-            if is_safe_builtin_test_macro(&name) && !from_std {
-                out.insert(name);
-            }
-        }
-        UseTree::Group(g) => g.items.iter().for_each(|i| collect_shadowed_builtins_in_use(i, prefix, out)),
-        _ => {}
-    }
-}
-
-struct ShadowedBuiltinCollector<'a> {
-    out: &'a mut BTreeSet<String>,
-}
-
-impl<'ast> Visit<'ast> for ShadowedBuiltinCollector<'_> {
-    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
-        collect_shadowed_builtins_in_use(&node.tree, &mut Vec::new(), self.out);
-        syn::visit::visit_item_use(self, node);
-    }
-
-    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
-        if let Some(id) = &node.ident {
-            let name = id.to_string();
-            if is_safe_builtin_test_macro(&name) {
-                self.out.insert(name);
-            }
-        }
-        syn::visit::visit_item_macro(self, node);
-    }
-}
-
-fn collect_shadowed_builtin_macros(file: &syn::File, out: &mut BTreeSet<String>) {
-    ShadowedBuiltinCollector { out }.visit_file(file);
-}
-
-fn items_contain_tests(items: &[Item]) -> bool {
-    items.iter().any(|item| match item {
-        Item::Fn(f) => is_test_fn(f),
-        Item::Mod(ItemMod { attrs, content: Some((_, sub)), .. }) => is_cfg_test_attr(attrs) || items_contain_tests(sub),
-        Item::Macro(m) if m.ident.is_none() => {
-            is_cfg_test_attr(&m.attrs)
-                || m.mac.path.segments.last().is_some_and(|s| s.ident == "proptest")
-                || tokens_contain_test_or_fn(m.mac.tokens.clone())
-        }
-        _ => false,
-    })
-}
-
-fn is_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| {
-        a.path().is_ident("cfg")
-            && a.meta.to_token_stream().to_string().chars().filter(|c| !c.is_whitespace()).collect::<String>().contains("(test)")
-    })
-}
-
-fn collect_local_simple_macro_rules(items: &[Item], shadowed: &BTreeSet<String>, out: &mut BTreeSet<String>) {
-    for item in items {
-        match item {
-            Item::Macro(m) => {
-                if let Some(id) = &m.ident && !token_stream_has_custom_macro_call(m.mac.tokens.clone(), shadowed) {
-                    out.insert(id.to_string());
-                }
-            }
-            Item::Mod(ItemMod { content: Some((_, sub)), .. }) => collect_local_simple_macro_rules(sub, shadowed, out),
-            _ => {}
-        }
-    }
-}
-
-struct TestBodyMacroAuditor<'a> {
-    simple_local_macros: &'a BTreeSet<String>,
-    shadowed_builtins: &'a BTreeSet<String>,
-    found_unresolved: bool,
-}
-
-impl<'ast> Visit<'ast> for TestBodyMacroAuditor<'_> {
-    fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        if let Some(seg) = node.path.segments.last() {
-            let name = seg.ident.to_string();
-            if name == "include"
-                || token_stream_has_include_bang(node.tokens.clone())
-                || self.shadowed_builtins.contains(&name)
-                || (!is_safe_builtin_test_macro(&name) && !self.simple_local_macros.contains(&name))
-                || token_stream_has_custom_macro_call(node.tokens.clone(), self.shadowed_builtins)
-            {
-                self.found_unresolved = true;
-            }
-        }
-        syn::visit::visit_macro(self, node);
-    }
-}
-
-struct MacroAuditCtx<'a> {
-    simple_local_macros: &'a BTreeSet<String>,
-    shadowed_builtins: &'a BTreeSet<String>,
-    out_dir: Option<&'a Path>,
-    active_includes: BTreeSet<PathBuf>,
-}
-
-impl MacroAuditCtx<'_> {
-    fn has_unresolved(&mut self, items: &[Item], in_test_scope: bool, file_has_tests: bool, file_dir: Option<&Path>) -> bool {
-        for item in items {
-            match item {
-                Item::Fn(f) if in_test_scope || is_test_fn(f) => {
-                    let mut auditor = TestBodyMacroAuditor {
-                        simple_local_macros: self.simple_local_macros,
-                        shadowed_builtins: self.shadowed_builtins,
-                        found_unresolved: false,
-                    };
-                    auditor.visit_block(&f.block);
-                    if auditor.found_unresolved {
-                        return true;
-                    }
-                }
-                Item::Mod(ItemMod { attrs, content: Some((_, sub)), .. }) => {
-                    if self.has_unresolved(sub, in_test_scope || is_cfg_test_attr(attrs), file_has_tests, file_dir) {
-                        return true;
-                    }
-                }
-                Item::Macro(m) if m.ident.is_none() => {
-                    if is_include_macro_path(&m.mac.path) {
-                        let out_dir = if self.shadowed_builtins.contains("concat")
-                            || self.shadowed_builtins.contains("env")
-                        {
-                            None
-                        } else {
-                            self.out_dir
-                        };
-                        let Some(target) = resolve_include_target(&m.mac, file_dir, out_dir) else {
-                            return true;
-                        };
-                        if !target.is_file() { return true; }
-                        let canon = fs::canonicalize(&target).unwrap_or(target);
-                        if self.active_includes.insert(canon.clone()) {
-                            let hit = fs::read_to_string(&canon).ok().and_then(|s| syn::parse_file(&s).ok()).is_none_or(|p| {
-                                self.has_unresolved(&p.items, in_test_scope, file_has_tests || items_contain_tests(&p.items), canon.parent())
-                            });
-                            self.active_includes.remove(&canon);
-                            if hit { return true; }
-                        }
-                    } else if is_real_proptest_macro_path(&m.mac.path)
-                        && !self.shadowed_builtins.contains("proptest")
-                    {
-                        if proptest_tokens_have_unresolved_macros(m.mac.tokens.clone(), self.shadowed_builtins) {
-                            return true;
-                        }
-                    } else if in_test_scope || is_cfg_test_attr(&m.attrs) || tokens_contain_test_or_fn(m.mac.tokens.clone()) || file_has_tests {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-}
-
-/// Detect crates containing unresolved custom macro invocations inside `#[cfg(test)]` /
-/// `#[test]` / `proptest!` strategy positions, root wrapper macros, or non-item `include!(...)`.
-/// Streams one parsed AST at a time to bound peak RSS.
-pub(crate) fn collect_unresolved_test_macro_crates(state: &WorkspaceState) -> BTreeSet<String> {
-    let mut unresolved = BTreeSet::new();
-    for (crate_name, cinfo) in &state.crates {
-        let mut simple_local_macros = BTreeSet::new();
-        let mut shadowed_builtins = BTreeSet::new();
-        // Pass 1a: collect shadowed builtins across crate files (one AST live at a time).
-        for path in cinfo.rs_files.iter().chain(cinfo.integration_test_files.iter()) {
-            if let Ok(src) = fs::read_to_string(path)
-                && let Ok(parsed) = syn::parse_file(&src)
-            {
-                collect_shadowed_builtin_macros(&parsed, &mut shadowed_builtins);
-            }
-        }
-        // Pass 1b: collect simple local macro_rules! definitions (one AST live at a time).
-        for path in cinfo.rs_files.iter().chain(cinfo.integration_test_files.iter()) {
-            if let Ok(src) = fs::read_to_string(path)
-                && let Ok(parsed) = syn::parse_file(&src)
-            {
-                collect_local_simple_macro_rules(
-                    &parsed.items,
-                    &shadowed_builtins,
-                    &mut simple_local_macros,
-                );
-            }
-        }
-        let out_dir = state.resolved_out_dir_for_crate(cinfo);
-        let mut ctx = MacroAuditCtx {
-            simple_local_macros: &simple_local_macros,
-            shadowed_builtins: &shadowed_builtins,
-            out_dir: out_dir.as_deref(),
-            active_includes: BTreeSet::new(),
-        };
-        // Pass 2: audit each file (one AST live at a time).
-        for path in cinfo.rs_files.iter().chain(cinfo.integration_test_files.iter()) {
-            if let Ok(src) = fs::read_to_string(path)
-                && let Ok(parsed) = syn::parse_file(&src)
-            {
-                let in_test_scope = cinfo.is_integration_test_file(path);
-                let file_has_tests = in_test_scope || items_contain_tests(&parsed.items);
-                if ctx.has_unresolved(&parsed.items, in_test_scope, file_has_tests, path.parent()) {
-                    unresolved.insert(crate_name.clone());
-                    break;
-                }
-            }
-        }
-    }
-    unresolved
-}
-
 fn normalize_driver_caller(crate_name: &str, caller: &str) -> String {
     let trimmed = caller.trim().trim_start_matches("::");
     let stripped = if let Some(rest) = trimmed.strip_prefix("crate::") {
@@ -916,6 +914,7 @@ impl CallGraph {
     pub fn build(state: &WorkspaceState) -> Self {
         let mut reverse_edges = BTreeMap::new();
         let mut tests = Vec::new();
+        let mut trait_impl_methods = BTreeSet::new();
         let crate_out_dirs: BTreeMap<&str, PathBuf> = state
             .crates
             .iter()
@@ -988,6 +987,7 @@ impl CallGraph {
                     active_includes: BTreeSet::new(),
                     reverse_edges: &mut reverse_edges,
                     tests: &mut tests,
+                    trait_impl_methods: &mut trait_impl_methods,
                 }
                 .collect_items(&file.items, mod_prefix, path.parent());
             };
@@ -1022,6 +1022,7 @@ impl CallGraph {
         Self {
             reverse_edges,
             tests,
+            trait_impl_methods,
         }
     }
 
@@ -1047,6 +1048,7 @@ impl CallGraph {
     pub fn impacted_tests(&self, changed_fns: &[String]) -> ImpactPlan {
         let mut reachable = BTreeSet::new();
         let mut queue = VecDeque::new();
+        let mut has_unresolved_trait_dispatch = false;
 
         for f in changed_fns {
             let bare = f.rsplit("::").next().unwrap_or(f).to_string();
@@ -1059,6 +1061,9 @@ impl CallGraph {
         }
 
         while let Some(sym) = queue.pop_front() {
+            if self.trait_impl_methods.contains(&sym) {
+                has_unresolved_trait_dispatch = true;
+            }
             let bare = sym.rsplit("::").next().unwrap_or(&sym);
             if let Some(callers) = self.reverse_edges.get(bare) {
                 for caller in callers {
@@ -1081,360 +1086,7 @@ impl CallGraph {
         ImpactPlan {
             impacted_tests,
             skipped_tests,
+            has_unresolved_trait_dispatch,
         }
     }
 }
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SymbolIndex {
-    /// Exported symbol key (`"<crate>::<symbol>"`) -> blake3 hex hash of its signature.
-    pub exported_hashes: BTreeMap<String, String>,
-    /// Exported symbol key (`"<crate>::<symbol>"`) -> downstream crate names referencing it.
-    pub reverse_refs: BTreeMap<String, BTreeSet<String>>,
-    /// Upstream crate -> downstream crates that re-export (`pub use <dep>`) or wildcard-import
-    /// (`use <dep>::*` / `use <dep>;`) it, so any changed/removed symbol fails closed to them.
-    pub conservative_rdeps: BTreeMap<String, BTreeSet<String>>,
-    /// Per-crate BLAKE3 hash of opaque interface surfaces (`impl`, `pub use`, `pub const`,
-    /// `pub type`, `pub static`, `macro_rules!`, crate attrs, etc.) not individually tracked.
-    #[serde(default)]
-    pub opaque_hashes: BTreeMap<String, String>,
-}
-
-fn hash_signature(tokens: proc_macro2::TokenStream) -> String {
-    blake3::hash(tokens.to_string().as_bytes()).to_hex().to_string()
-}
-
-fn is_pub(vis: &Visibility) -> bool {
-    matches!(vis, Visibility::Public(_))
-}
-
-fn qualify_symbol(crate_name: &str, mod_prefix: &str, name: &str) -> String {
-    if mod_prefix.is_empty() {
-        format!("{crate_name}::{name}")
-    } else {
-        format!("{crate_name}::{mod_prefix}::{name}")
-    }
-}
-
-fn collect_exported_symbols(
-    crate_name: &str,
-    items: &[Item],
-    mod_prefix: &str,
-    out: &mut BTreeMap<String, String>,
-    opaque: &mut blake3::Hasher,
-) {
-    for item in items {
-        match item {
-            Item::Fn(f) if is_pub(&f.vis) => {
-                let mut tokens = proc_macro2::TokenStream::new();
-                for attr in &f.attrs {
-                    attr.to_tokens(&mut tokens);
-                }
-                f.vis.to_tokens(&mut tokens);
-                f.sig.to_tokens(&mut tokens);
-                if crate::gate::check_fn_isolation_eligibility(f).is_err() {
-                    f.block.to_tokens(&mut tokens);
-                }
-                let key = qualify_symbol(crate_name, mod_prefix, &f.sig.ident.to_string());
-                out.insert(key, hash_signature(tokens));
-            }
-            Item::Fn(f) if crate::gate::check_fn_isolation_eligibility(f).is_ok() => {
-                // Concrete private function bodies never affect downstream crates.
-            }
-            Item::Struct(s) if is_pub(&s.vis) => {
-                let key = qualify_symbol(crate_name, mod_prefix, &s.ident.to_string());
-                out.insert(key, hash_signature(s.to_token_stream()));
-            }
-            Item::Enum(e) if is_pub(&e.vis) => {
-                let key = qualify_symbol(crate_name, mod_prefix, &e.ident.to_string());
-                out.insert(key, hash_signature(e.to_token_stream()));
-            }
-            Item::Trait(t) if is_pub(&t.vis) => {
-                let key = qualify_symbol(crate_name, mod_prefix, &t.ident.to_string());
-                out.insert(key, hash_signature(t.to_token_stream()));
-            }
-            Item::Type(t) if is_pub(&t.vis) => {
-                let key = qualify_symbol(crate_name, mod_prefix, &t.ident.to_string());
-                out.insert(key, hash_signature(t.to_token_stream()));
-            }
-            Item::Const(c) if is_pub(&c.vis) => {
-                let key = qualify_symbol(crate_name, mod_prefix, &c.ident.to_string());
-                out.insert(key, hash_signature(c.to_token_stream()));
-            }
-            Item::Static(s) if is_pub(&s.vis) => {
-                let key = qualify_symbol(crate_name, mod_prefix, &s.ident.to_string());
-                out.insert(key, hash_signature(s.to_token_stream()));
-            }
-            Item::Mod(ItemMod {
-                vis,
-                ident,
-                attrs,
-                content: Some((_, sub)),
-                ..
-            }) if is_pub(vis) => {
-                for attr in attrs {
-                    opaque.update(b"PUB_MOD_ATTR:");
-                    opaque.update(attr.to_token_stream().to_string().as_bytes());
-                }
-                let next = if mod_prefix.is_empty() {
-                    ident.to_string()
-                } else {
-                    format!("{mod_prefix}::{ident}")
-                };
-                collect_exported_symbols(crate_name, sub, &next, out, opaque);
-            }
-            other => {
-                opaque.update(b"OPAQUE:");
-                opaque.update(mod_prefix.as_bytes());
-                opaque.update(b":");
-                opaque.update(other.to_token_stream().to_string().as_bytes());
-                opaque.update(b"\n");
-            }
-        }
-    }
-}
-
-fn collect_use_refs(
-    tree: &UseTree,
-    prefix: &mut Vec<String>,
-    norm_to_crate: &BTreeMap<String, String>,
-    current_crate: &str,
-    reverse_refs: &mut BTreeMap<String, BTreeSet<String>>,
-    conservative_rdeps: &mut BTreeMap<String, BTreeSet<String>>,
-) {
-    match tree {
-        UseTree::Path(p) => {
-            prefix.push(p.ident.to_string());
-            collect_use_refs(
-                &p.tree,
-                prefix,
-                norm_to_crate,
-                current_crate,
-                reverse_refs,
-                conservative_rdeps,
-            );
-            prefix.pop();
-        }
-        UseTree::Name(n) => record_use_leaf_ref(
-            prefix, &n.ident.to_string(), norm_to_crate, current_crate, reverse_refs, conservative_rdeps,
-        ),
-        UseTree::Rename(r) => record_use_leaf_ref(
-            prefix, &r.ident.to_string(), norm_to_crate, current_crate, reverse_refs, conservative_rdeps,
-        ),
-        UseTree::Group(g) => {
-            for item in &g.items {
-                collect_use_refs(
-                    item,
-                    prefix,
-                    norm_to_crate,
-                    current_crate,
-                    reverse_refs,
-                    conservative_rdeps,
-                );
-            }
-        }
-        UseTree::Glob(_) => {
-            // `use label::*;` — wildcard import: fail closed to this downstream crate!
-            if let Some(first) = prefix.first()
-                && let Some(owner) = norm_to_crate.get(first)
-                && owner != current_crate
-            {
-                conservative_rdeps
-                    .entry(owner.clone())
-                    .or_default()
-                    .insert(current_crate.to_string());
-            }
-        }
-    }
-}
-
-fn record_use_leaf_ref(
-    prefix: &[String],
-    ident: &str,
-    norm_to_crate: &BTreeMap<String, String>,
-    current_crate: &str,
-    reverse_refs: &mut BTreeMap<String, BTreeSet<String>>,
-    conservative_rdeps: &mut BTreeMap<String, BTreeSet<String>>,
-) {
-    if prefix.is_empty() {
-        if let Some(owner) = norm_to_crate.get(ident)
-            && owner != current_crate
-        {
-            conservative_rdeps.entry(owner.clone()).or_default().insert(current_crate.to_string());
-        }
-    } else {
-        record_external_ref(prefix, ident, norm_to_crate, current_crate, reverse_refs);
-    }
-}
-
-fn record_external_ref(
-    prefix: &[String], sym: &str, norm_to_crate: &BTreeMap<String, String>,
-    current_crate: &str, reverse_refs: &mut BTreeMap<String, BTreeSet<String>>,
-) {
-    let Some(first) = prefix.first() else { return };
-    let Some(owner) = norm_to_crate.get(first) else { return };
-    if owner == current_crate { return; }
-    let key = if prefix.len() > 1 {
-        format!("{owner}::{}::{sym}", prefix[1..].join("::"))
-    } else {
-        format!("{owner}::{sym}")
-    };
-    reverse_refs.entry(key).or_default().insert(current_crate.to_string());
-}
-
-struct ExternalPathCollector<'a> {
-    norm_to_crate: &'a BTreeMap<String, String>,
-    current_crate: &'a str,
-    reverse_refs: &'a mut BTreeMap<String, BTreeSet<String>>,
-    conservative_rdeps: &'a mut BTreeMap<String, BTreeSet<String>>,
-}
-
-impl<'ast> Visit<'ast> for ExternalPathCollector<'_> {
-    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
-        let mut prefix = Vec::new();
-        collect_use_refs(&node.tree, &mut prefix, self.norm_to_crate, self.current_crate, self.reverse_refs, self.conservative_rdeps);
-    }
-
-    fn visit_path(&mut self, node: &'ast syn::Path) {
-        if node.segments.len() >= 2 {
-            let segs: Vec<String> = node.segments.iter().map(|s| s.ident.to_string()).collect();
-            record_external_ref(&segs[..segs.len() - 1], &segs[segs.len() - 1], self.norm_to_crate, self.current_crate, self.reverse_refs);
-        }
-        syn::visit::visit_path(self, node);
-    }
-}
-
-impl SymbolIndex {
-    /// Stream one `.rs` file AST at a time so peak RAM stays O(largest file) instead of O(workspace).
-    pub fn build(state: &WorkspaceState) -> Self {
-        let mut norm_to_crate = BTreeMap::new();
-        let mut conservative_rdeps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (crate_name, cinfo) in &state.crates {
-            norm_to_crate.insert(crate_name.replace('-', "_"), crate_name.clone());
-            if !cinfo.lib_name.is_empty() {
-                norm_to_crate.insert(cinfo.lib_name.clone(), crate_name.clone());
-            }
-            // Renamed dependencies (`alias = { package = "dep", ... }`) fail closed to `crate_name`.
-            for (alias, dep_pkg) in &cinfo.renamed_deps {
-                norm_to_crate
-                    .entry(alias.clone())
-                    .or_insert_with(|| dep_pkg.clone());
-                conservative_rdeps
-                    .entry(dep_pkg.clone())
-                    .or_default()
-                    .insert(crate_name.clone());
-            }
-        }
-        for crate_name in state.file_to_crate.values() {
-            norm_to_crate
-                .entry(crate_name.replace('-', "_"))
-                .or_insert_with(|| crate_name.clone());
-        }
-
-        let mut exported_hashes = BTreeMap::new();
-        let mut reverse_refs = BTreeMap::new();
-        let mut opaque_hashers: BTreeMap<String, blake3::Hasher> = BTreeMap::new();
-
-        for (path, crate_name) in &state.file_to_crate {
-            if path.extension().and_then(|s| s.to_str()) != Some("rs")
-                || state
-                    .crates
-                    .get(crate_name)
-                    .is_some_and(|c| c.is_integration_test_file(path))
-            {
-                continue;
-            }
-            if let Ok(src) = fs::read_to_string(path)
-                && let Ok(file) = syn::parse_file(&src)
-            {
-                let opaque = opaque_hashers.entry(crate_name.clone()).or_default();
-                opaque.update(b"FILE:");
-                opaque.update(path.to_string_lossy().as_bytes());
-                opaque.update(b"\n");
-                for attr in &file.attrs {
-                    opaque.update(b"CRATE_ATTR:");
-                    opaque.update(attr.to_token_stream().to_string().as_bytes());
-                    opaque.update(b"\n");
-                }
-                let mod_prefix = file_mod_prefix(state.crates.get(crate_name), path);
-                collect_exported_symbols(
-                    crate_name,
-                    &file.items,
-                    &mod_prefix,
-                    &mut exported_hashes,
-                    opaque,
-                );
-                ExternalPathCollector {
-                    norm_to_crate: &norm_to_crate,
-                    current_crate: crate_name,
-                    reverse_refs: &mut reverse_refs,
-                    conservative_rdeps: &mut conservative_rdeps,
-                }
-                .visit_file(&file);
-            }
-        }
-        let opaque_hashes = opaque_hashers
-            .into_iter()
-            .map(|(k, h)| (k, h.finalize().to_hex().to_string()))
-            .collect();
-        Self {
-            exported_hashes,
-            reverse_refs,
-            conservative_rdeps,
-            opaque_hashes,
-        }
-    }
-}
-
-/// Returns `true` if any crate's opaque interface surface (`impl`, `pub use`, `pub const`,
-/// `pub type`, `macro_rules!`, crate attrs, etc.) changed between `old` and `new`.
-pub fn has_opaque_symbol_change(old: &SymbolIndex, new: &SymbolIndex) -> bool {
-    old.opaque_hashes != new.opaque_hashes
-}
-
-/// Returns all crates that MUST be re-checked when exported symbols change between `old` and `new`.
-pub fn impacted_crates_for_symbol_diff(old: &SymbolIndex, new: &SymbolIndex) -> BTreeSet<String> {
-    let mut impacted = BTreeSet::new();
-    for sym in new.exported_hashes.keys() {
-        if !old.exported_hashes.contains_key(sym)
-            && let Some((defining_crate, _)) = sym.split_once("::")
-        {
-            impacted.insert(defining_crate.to_string());
-            for rdeps in [
-                old.conservative_rdeps.get(defining_crate),
-                new.conservative_rdeps.get(defining_crate),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                impacted.extend(rdeps.iter().cloned());
-            }
-        }
-    }
-    for (sym, old_hash) in &old.exported_hashes {
-        if new.exported_hashes.get(sym) != Some(old_hash) {
-            if let Some((defining_crate, _)) = sym.split_once("::") {
-                impacted.insert(defining_crate.to_string());
-                for rdeps in [
-                    old.conservative_rdeps.get(defining_crate),
-                    new.conservative_rdeps.get(defining_crate),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    impacted.extend(rdeps.iter().cloned());
-                }
-            }
-            for refs in [old.reverse_refs.get(sym), new.reverse_refs.get(sym)]
-                .into_iter()
-                .flatten()
-            {
-                impacted.extend(refs.iter().cloned());
-            }
-        }
-    }
-    impacted
-}
-
-#[cfg(test)]
-mod tests;
