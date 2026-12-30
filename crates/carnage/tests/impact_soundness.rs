@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use carnage::ci::scope::{CiScopeMode, classify_ci_diff, classify_ci_diff_for_plan};
+use carnage::ci::{CiOptions, build_ci_plan};
 use carnage::impact::format::{GitMqChange, GitMqFileChange, GitMqImpactRequest};
 use carnage::impact::graph::BoundaryKind;
 use carnage::impact::{ImpactMode, compute_git_mq_batch, compute_impact};
@@ -650,4 +652,284 @@ fn regression_bin_path_attr_does_not_block_unrelated_lib_test_only_but_guards_re
     let h_ref = repo.commit("edit #[path]-referenced shared_mod.rs");
     let rep_ref = compute_impact(repo.path(), "pull_request", Some(&base), &h_ref, false);
     assert_ne!(rep_ref.mode, ImpactMode::BodyOnly, "referenced #[path] file must fail closed: {rep_ref:?}");
+}
+
+#[test]
+fn nemesis_14_ratchet_only_fast_path_and_all_adversarial_escape_hatches() {
+    let repo = TempRepo::new("ratchet_soundness");
+    init_two_crate_workspace(
+        &repo,
+        "pub fn compute(x: i32) -> i32 { x + 1 }\n#[test] fn t_compute() { assert_eq!(compute(1), 2); }\n",
+        "pub fn leaf(x: i32) -> i32 { core_crate::compute(x) }\n#[test] fn t_leaf() { assert_eq!(leaf(1), 2); }\n",
+    );
+    // Initialize a real .carnage/ratchet.txt baseline.
+    let init_out = Command::new(env!("CARGO_BIN_EXE_carnage"))
+        .args(["ratchet", "-w", repo.path().to_str().unwrap(), "--init"])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success(), "ratchet --init failed: {}", String::from_utf8_lossy(&init_out.stderr));
+    let baseline = fs::read_to_string(repo.path().join(".carnage/ratchet.txt")).unwrap();
+    let base = repo.commit("base with ratchet.txt");
+
+    // 1. Editing ONLY .carnage/ratchet.txt (benign comment) -> RatchetOnly + skip_caches + passes `carnage ci run` without Cargo!
+    repo.write(".carnage/ratchet.txt", &format!("{baseline}# harmless comment\n"));
+    let h_ratchet = repo.commit("edit ratchet.txt only");
+    let rep = compute_impact(repo.path(), "pull_request", Some(&base), &h_ratchet, false);
+    assert_eq!(rep.mode, ImpactMode::RatchetOnly, "{rep:?}");
+    assert!(rep.fast_lane);
+    assert_eq!(rep.targets, vec!["ratchet".to_string()]);
+    assert!(matches!(
+        classify_ci_diff_for_plan(repo.path(), "pull_request", Some(&base), &h_ratchet, false),
+        CiScopeMode::RatchetOnly { .. }
+    ));
+    assert!(matches!(
+        classify_ci_diff(repo.path(), "pull_request", Some(&base), &h_ratchet, false),
+        CiScopeMode::RatchetOnly { .. }
+    ));
+    let ci_plan = build_ci_plan(&CiOptions {
+        workspace_dir: repo.path().to_path_buf(),
+        event: "pull_request".into(),
+        base_sha: Some(base.clone()),
+        head_sha: h_ratchet.clone(),
+        ..CiOptions::default()
+    })
+    .unwrap();
+    assert!(!ci_plan.skip, "ratchet-only must still run verify step");
+    assert!(ci_plan.skip_caches, "ratchet-only must skip Cargo caches");
+
+    // Shared git-mq JSON v1 batch + MQ_VERIFY_TARGETS_FILE / MQ_SUMMARY_JSON attribution.
+    let mq_req = GitMqImpactRequest {
+        schema_version: 1,
+        base_sha: base.clone(),
+        changes: vec![GitMqChange {
+            id: "pr-ratchet".into(),
+            head_sha: Some(h_ratchet.clone()),
+            paths: Vec::new(),
+            file_changes: vec![GitMqFileChange { status: "M".into(), path: ".carnage/ratchet.txt".into() }],
+        }],
+    };
+    let mq_resp = compute_git_mq_batch(repo.path(), &mq_req);
+    let item = &mq_resp.results["pr-ratchet"];
+    assert_eq!(item.mode, "scoped");
+    assert!(item.fast_lane);
+    assert_eq!(item.verify, vec!["ratchet".to_string()]);
+
+    let targets_file = repo.path().join(".git/mq_ratchet_targets.txt");
+    let summary_file = repo.path().join(".git/mq_ratchet_summary.json");
+    fs::write(&targets_file, "ratchet\n").unwrap();
+    let ci_ok = Command::new(env!("CARGO_BIN_EXE_carnage"))
+        .args(["ci", "run", "-w", repo.path().to_str().unwrap()])
+        .env("MQ_VERIFY_TARGETS_FILE", &targets_file)
+        .env("MQ_SUMMARY_JSON", &summary_file)
+        .env_remove("CARNAGE_CI_SKIP_RATCHET")
+        .output()
+        .unwrap();
+    assert!(ci_ok.status.success(), "ratchet-only ci run failed: {}", String::from_utf8_lossy(&ci_ok.stderr));
+    let summary_ok: serde_json::Value = serde_json::from_str(&fs::read_to_string(&summary_file).unwrap()).unwrap();
+    assert_eq!(summary_ok["passed_targets"], serde_json::json!(["ratchet"]));
+    assert!(!repo.path().join("target").exists(), "ratchet-only run must not invoke Cargo or create target/");
+
+    // 2. Adversary: --skip-ratchet on an explicit ratchet target MUST FAIL CLOSED (never silently green).
+    let ci_skip = Command::new(env!("CARGO_BIN_EXE_carnage"))
+        .args(["ci", "run", "-w", repo.path().to_str().unwrap(), "--skip-ratchet"])
+        .env("MQ_VERIFY_TARGETS_FILE", &targets_file)
+        .env("MQ_SUMMARY_JSON", &summary_file)
+        .output()
+        .unwrap();
+    assert!(!ci_skip.status.success(), "--skip-ratchet must fail closed when ratchet target is required");
+    let summary_skip: serde_json::Value = serde_json::from_str(&fs::read_to_string(&summary_file).unwrap()).unwrap();
+    assert_eq!(summary_skip["failed_targets"], serde_json::json!(["ratchet"]));
+
+    // 3. Adversary: ratchet regression (adding a lock violated by code) MUST fail `carnage ci run` and attribute `ratchet`.
+    repo.git(&["reset", "--hard", &base]);
+    repo.write("crates/core/src/lib.rs", "pub fn compute(x: i32) -> i32 { Some(x).unwrap() }\n#[test] fn t_compute() { assert_eq!(compute(1), 1); }\n");
+    let base_panic = repo.commit("base with unwrap");
+    repo.write(".carnage/ratchet.txt", "# lock panic=0\n");
+    let h_bad_ratchet = repo.commit("violated ratchet lock");
+    let rep_bad = compute_impact(repo.path(), "pull_request", Some(&base_panic), &h_bad_ratchet, false);
+    assert_eq!(rep_bad.mode, ImpactMode::RatchetOnly);
+    let ci_bad = Command::new(env!("CARGO_BIN_EXE_carnage"))
+        .args(["ci", "run", "-w", repo.path().to_str().unwrap(), "--event", "pull_request", "--base", &base_panic])
+        .env("MQ_SUMMARY_JSON", &summary_file)
+        .env_remove("MQ_VERIFY_TARGETS_FILE")
+        .env_remove("CARNAGE_CI_SKIP_RATCHET")
+        .output()
+        .unwrap();
+    assert!(!ci_bad.status.success(), "violated ratchet lock MUST fail CI");
+    let summary_bad: serde_json::Value = serde_json::from_str(&fs::read_to_string(&summary_file).unwrap()).unwrap();
+    assert_eq!(summary_bad["failed_targets"], serde_json::json!(["ratchet"]));
+
+    // 4. Mixed PR: .carnage/ratchet.txt + body-only Rust edit stays BodyOnly and adds `ratchet` target!
+    repo.git(&["reset", "--hard", &base]);
+    repo.write(".carnage/ratchet.txt", &format!("{baseline}# updated\n"));
+    repo.write("crates/app/src/lib.rs", "pub fn leaf(x: i32) -> i32 { let y = x; core_crate::compute(y) }\n#[test] fn t_leaf() { assert_eq!(leaf(1), 2); }\n");
+    let h_mixed = repo.commit("mixed ratchet + body-only");
+    let rep_mixed = compute_impact(repo.path(), "pull_request", Some(&base), &h_mixed, false);
+    assert_eq!(rep_mixed.mode, ImpactMode::BodyOnly, "{rep_mixed:?}");
+    assert!(rep_mixed.targets.contains(&"ratchet".to_string()), "{rep_mixed:?}");
+    assert!(rep_mixed.targets.contains(&"test:app_crate:lib::t_leaf".to_string()), "{rep_mixed:?}");
+
+    // 5. Adversary: deleting .carnage/ratchet.txt MUST fail closed to Full!
+    repo.git(&["reset", "--hard", &base]);
+    fs::remove_file(repo.path().join(".carnage/ratchet.txt")).unwrap();
+    let h_del = repo.commit("delete ratchet.txt");
+    let rep_del = compute_impact(repo.path(), "pull_request", Some(&base), &h_del, false);
+    assert_eq!(rep_del.mode, ImpactMode::Full, "deleting ratchet.txt must fail closed: {rep_del:?}");
+    assert!(matches!(
+        classify_ci_diff_for_plan(repo.path(), "pull_request", Some(&base), &h_del, false),
+        CiScopeMode::Full { .. }
+    ));
+
+    // 6. Adversary: symlinked .carnage/ratchet.txt MUST fail closed to Full!
+    #[cfg(unix)]
+    {
+        repo.git(&["reset", "--hard", &base]);
+        fs::remove_file(repo.path().join(".carnage/ratchet.txt")).unwrap();
+        std::os::unix::fs::symlink("../README.md", repo.path().join(".carnage/ratchet.txt")).unwrap();
+        let h_sym = repo.commit("symlink ratchet.txt");
+        let rep_sym = compute_impact(repo.path(), "pull_request", Some(&base), &h_sym, false);
+        assert_eq!(rep_sym.mode, ImpactMode::Full, "symlinked ratchet.txt must fail closed: {rep_sym:?}");
+    }
+
+    // 7. Adversary: crate including .carnage/ratchet.txt via include_str! MUST fail closed to Full!
+    repo.git(&["reset", "--hard", &base]);
+    repo.write(
+        "crates/core/src/lib.rs",
+        "pub const R: &str = include_str!(\"../../../.carnage/ratchet.txt\");\npub fn compute(x: i32) -> i32 { x + 1 }\n",
+    );
+    let base_inc = repo.commit("include_str ratchet.txt");
+    repo.write(".carnage/ratchet.txt", &format!("{baseline}# mutated\n"));
+    let h_inc = repo.commit("edit included ratchet.txt");
+    let rep_inc = compute_impact(repo.path(), "pull_request", Some(&base_inc), &h_inc, false);
+    assert_eq!(rep_inc.mode, ImpactMode::Full, "include_str! on ratchet.txt must fail closed: {rep_inc:?}");
+    assert!(matches!(
+        classify_ci_diff_for_plan(repo.path(), "pull_request", Some(&base_inc), &h_inc, false),
+        CiScopeMode::Full { .. }
+    ));
+
+    // 8. Adversary: build.rs referencing ratchet.txt MUST fail closed to Full!
+    repo.git(&["reset", "--hard", &base]);
+    repo.write("crates/core/build.rs", "fn main() { println!(\"cargo:rerun-if-changed=../../.carnage/ratchet.txt\"); }\n");
+    let base_brs = repo.commit("build.rs watches ratchet.txt");
+    repo.write(".carnage/ratchet.txt", &format!("{baseline}# mutated\n"));
+    let h_brs = repo.commit("edit build.rs-watched ratchet.txt");
+    let rep_brs = compute_impact(repo.path(), "pull_request", Some(&base_brs), &h_brs, false);
+    assert_eq!(rep_brs.mode, ImpactMode::Full, "build.rs watching ratchet.txt must fail closed: {rep_brs:?}");
+}
+
+#[test]
+fn nemesis_15_cfg_test_path_mount_allows_unrelated_edits_and_fails_closed_on_every_adversary() {
+    let repo = TempRepo::new("cfg_test_path_mount");
+    init_two_crate_workspace(
+        &repo,
+        "pub mod other;\npub fn called_by_mounted(x: i32) -> i32 { x + 1 }\n#[cfg(test)]\n#[path = \"extra_tests.rs\"]\nmod tests;\n",
+        "pub fn app_fn() -> i32 { 1 }\n",
+    );
+    repo.write(
+        "crates/core/src/other.rs",
+        "pub fn unrelated(x: i32) -> i32 { x * 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    pub fn shared_test_helper() { assert_eq!(1, 1); }\n    #[test]\n    fn t_other() { assert_eq!(super::unrelated(2), 4); }\n}\n",
+    );
+    repo.write(
+        "crates/core/src/extra_tests.rs",
+        "#[test]\nfn t_mounted() { assert_eq!(super::called_by_mounted(1), 2); super::other::tests::shared_test_helper(); }\n",
+    );
+    let base = repo.commit("base with cfg(test) #[path]");
+
+    // 1. Positive: unrelated TestOnly edit in other.rs MUST stay TestOnly!
+    repo.write(
+        "crates/core/src/other.rs",
+        "pub fn unrelated(x: i32) -> i32 { x * 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    pub fn shared_test_helper() { assert_eq!(1, 1); }\n    #[test]\n    fn t_other() { assert_eq!(super::unrelated(2), 2 + 2); }\n}\n",
+    );
+    let h_test = repo.commit("unrelated test-only");
+    let rep_t = compute_impact(repo.path(), "pull_request", Some(&base), &h_test, false);
+    assert_eq!(rep_t.mode, ImpactMode::TestOnly, "unrelated cfg(test) #[path] must not block TestOnly: {rep_t:?}");
+    assert!(rep_t.targets.contains(&"test:core_crate:lib::other::tests::t_other".to_string()));
+
+    // 2. Positive: unrelated BodyOnly edit in other.rs MUST stay BodyOnly!
+    repo.git(&["reset", "--hard", &base]);
+    repo.write(
+        "crates/core/src/other.rs",
+        "pub fn unrelated(x: i32) -> i32 { let y = x; y * 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    pub fn shared_test_helper() { assert_eq!(1, 1); }\n    #[test]\n    fn t_other() { assert_eq!(super::unrelated(2), 4); }\n}\n",
+    );
+    let h_body = repo.commit("unrelated body-only");
+    let rep_b = compute_impact(repo.path(), "pull_request", Some(&base), &h_body, false);
+    assert_eq!(rep_b.mode, ImpactMode::BodyOnly, "unrelated cfg(test) #[path] must not block BodyOnly: {rep_b:?}");
+    assert!(rep_b.targets.contains(&"test:core_crate:lib::other::tests::t_other".to_string()));
+
+    // 3. Adversary A: BodyOnly edit to `called_by_mounted` (reached by `extra_tests.rs`!) MUST fail closed!
+    repo.git(&["reset", "--hard", &base]);
+    repo.write(
+        "crates/core/src/lib.rs",
+        "pub mod other;\npub fn called_by_mounted(x: i32) -> i32 { x + 99 }\n#[cfg(test)]\n#[path = \"extra_tests.rs\"]\nmod tests;\n",
+    );
+    let h_called = repo.commit("edit fn called by #[path] file");
+    let rep_c = compute_impact(repo.path(), "pull_request", Some(&base), &h_called, false);
+    assert_eq!(rep_c.mode, ImpactMode::Full, "fn reachable from #[path] test file MUST fail closed: {rep_c:?}");
+    assert_eq!(rep_c.boundary_hit.as_ref().map(|b| b.boundary), Some(BoundaryKind::HiddenSyntax));
+
+    // 4. Adversary B: TestOnly edit to `shared_test_helper` (called by `extra_tests.rs`!) MUST fail closed!
+    repo.git(&["reset", "--hard", &base]);
+    repo.write(
+        "crates/core/src/other.rs",
+        "pub fn unrelated(x: i32) -> i32 { x * 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    pub fn shared_test_helper() { panic!(\"broken\"); }\n    #[test]\n    fn t_other() { assert_eq!(super::unrelated(2), 4); }\n}\n",
+    );
+    let h_helper = repo.commit("break shared test helper called by #[path] file");
+    let rep_h = compute_impact(repo.path(), "pull_request", Some(&base), &h_helper, false);
+    assert_eq!(rep_h.mode, ImpactMode::Full, "test helper called by #[path] file MUST fail closed: {rep_h:?}");
+
+    // 5. Adversary C: Direct edit to `extra_tests.rs` MUST fail closed!
+    repo.git(&["reset", "--hard", &base]);
+    repo.write(
+        "crates/core/src/extra_tests.rs",
+        "#[test]\nfn t_mounted() { panic!(\"broken mounted test\"); }\n",
+    );
+    let h_direct = repo.commit("direct edit to extra_tests.rs");
+    let rep_d = compute_impact(repo.path(), "pull_request", Some(&base), &h_direct, false);
+    assert_eq!(rep_d.mode, ImpactMode::Full, "direct edit to #[path]-mounted file MUST fail closed: {rep_d:?}");
+
+    // 6. Adversary D: non-cfg(test) `#[path = "extra_tests.rs"] mod prod;` MUST fail closed even on unrelated edits!
+    repo.git(&["reset", "--hard", &base]);
+    repo.write(
+        "crates/core/src/lib.rs",
+        "pub mod other;\npub fn called_by_mounted(x: i32) -> i32 { x + 1 }\n#[path = \"extra_tests.rs\"]\nmod prod;\n",
+    );
+    let base_prod = repo.commit("non-cfg(test) #[path]");
+    repo.write(
+        "crates/core/src/other.rs",
+        "pub fn unrelated(x: i32) -> i32 { x * 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    pub fn shared_test_helper() { assert_eq!(1, 1); }\n    #[test]\n    fn t_other() { assert_eq!(super::unrelated(2), 2 + 2); }\n}\n",
+    );
+    let h_prod = repo.commit("unrelated edit under non-cfg(test) #[path]");
+    let rep_p = compute_impact(repo.path(), "pull_request", Some(&base_prod), &h_prod, false);
+    assert_eq!(rep_p.mode, ImpactMode::Full, "non-cfg(test) #[path] MUST stay crate-level Boundary 1: {rep_p:?}");
+
+    // 7. Adversary E: inline `mod inner { #[cfg(test)] #[path = "extra_tests.rs"] mod tests; }` MUST fail closed!
+    repo.git(&["reset", "--hard", &base]);
+    repo.write(
+        "crates/core/src/lib.rs",
+        "pub mod other;\npub fn called_by_mounted(x: i32) -> i32 { x + 1 }\nmod inner { #[cfg(test)] #[path = \"../extra_tests.rs\"] mod tests; }\n",
+    );
+    let base_inline = repo.commit("inline mod #[path]");
+    repo.write(
+        "crates/core/src/other.rs",
+        "pub fn unrelated(x: i32) -> i32 { x * 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    pub fn shared_test_helper() { assert_eq!(1, 1); }\n    #[test]\n    fn t_other() { assert_eq!(super::unrelated(2), 2 + 2); }\n}\n",
+    );
+    let h_inline = repo.commit("unrelated edit under inline mod #[path]");
+    let rep_in = compute_impact(repo.path(), "pull_request", Some(&base_inline), &h_inline, false);
+    assert_eq!(rep_in.mode, ImpactMode::Full, "inline-mod #[path] MUST stay crate-level Boundary 1: {rep_in:?}");
+
+    // 8. Adversary F: `#[cfg(test)] #[path = "../outside.rs"] mod tests;` pointing outside `src/` MUST fail closed!
+    repo.git(&["reset", "--hard", &base]);
+    repo.write("crates/core/outside.rs", "#[test] fn t_out() { assert_eq!(1, 1); }\n");
+    repo.write(
+        "crates/core/src/lib.rs",
+        "pub mod other;\npub fn called_by_mounted(x: i32) -> i32 { x + 1 }\n#[cfg(test)]\n#[path = \"../outside.rs\"]\nmod tests;\n",
+    );
+    let base_out = repo.commit("outside-src #[path]");
+    repo.write(
+        "crates/core/src/other.rs",
+        "pub fn unrelated(x: i32) -> i32 { x * 2 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    pub fn shared_test_helper() { assert_eq!(1, 1); }\n    #[test]\n    fn t_other() { assert_eq!(super::unrelated(2), 2 + 2); }\n}\n",
+    );
+    let h_out = repo.commit("unrelated edit under outside-src #[path]");
+    let rep_out = compute_impact(repo.path(), "pull_request", Some(&base_out), &h_out, false);
+    assert_eq!(rep_out.mode, ImpactMode::Full, "outside-src #[path] MUST fail closed: {rep_out:?}");
 }

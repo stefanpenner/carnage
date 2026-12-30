@@ -32,7 +32,7 @@ runs:
 
     - name: Restore Cargo registry cache
       id: registry_cache
-      if: steps.plan.outputs.skip != 'true'
+      if: steps.plan.outputs.skip != 'true' && steps.plan.outputs.skip_caches != 'true'
       uses: actions/cache@v6
       with:
         path: |
@@ -44,7 +44,7 @@ runs:
 
     - name: Restore CoW Dep Seed cache
       id: cache
-      if: steps.plan.outputs.skip != 'true'
+      if: steps.plan.outputs.skip != 'true' && steps.plan.outputs.skip_caches != 'true'
       uses: actions/cache@v6
       with:
         path: ~/.cache/carnage/dep-seed
@@ -53,7 +53,7 @@ runs:
 
     - name: Restore CoW Workspace Seed cache (PR)
       id: ws_cache_pr
-      if: steps.plan.outputs.skip != 'true' && github.event_name == 'pull_request'
+      if: steps.plan.outputs.skip != 'true' && steps.plan.outputs.skip_caches != 'true' && github.event_name == 'pull_request'
       uses: actions/cache/restore@v6
       with:
         path: ~/.cache/carnage/ws-seed
@@ -62,7 +62,7 @@ runs:
 
     - name: Restore CoW Workspace Seed cache (push)
       id: ws_cache_push
-      if: steps.plan.outputs.skip != 'true' && github.event_name != 'pull_request'
+      if: steps.plan.outputs.skip != 'true' && steps.plan.outputs.skip_caches != 'true' && github.event_name != 'pull_request'
       uses: actions/cache@v6
       with:
         path: ~/.cache/carnage/ws-seed

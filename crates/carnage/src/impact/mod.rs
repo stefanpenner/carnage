@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::ci::scope::{
     WorkspaceGraph, any_crate_includes_doc_files, any_cross_crate_source_consumer,
     any_file_includes_or_paths_rs, any_file_references_rs, collect_crate_rs_files, is_doc_path,
-    load_workspace_graph, read_pr_diff_entries,
+    is_ratchet_path, load_workspace_graph, read_pr_diff_entries,
 };
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
 use format::{
@@ -31,6 +31,7 @@ use graph::{BoundaryKind, BoundaryWitness, GraphQueryResult, TargetKind, TokenGr
 #[serde(rename_all = "kebab-case")]
 pub enum ImpactMode {
     DocsOnly,
+    RatchetOnly,
     NoChange,
     TestOnly,
     BodyOnly,
@@ -42,6 +43,7 @@ impl ImpactMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::DocsOnly => "docs-only",
+            Self::RatchetOnly => "ratchet-only",
             Self::NoChange => "no-change",
             Self::TestOnly => "test-only",
             Self::BodyOnly => "body-only",
@@ -423,6 +425,9 @@ fn classify_one_modified_file(
         });
         return true;
     }
+    if is_ratchet_path(rel) {
+        return true;
+    }
     let abs = root.join(rel);
     let Some(owner) = graph.owner_for_file(&abs) else {
         res.all_no_change = false;
@@ -581,6 +586,9 @@ fn try_one_standalone_test_entry(
         });
         return true;
     }
+    if is_ratchet_path(rel) {
+        return true;
+    }
     if !rel.ends_with(".rs") {
         return false;
     }
@@ -683,7 +691,7 @@ fn collect_edited_crates(
     let (mut edited_crates, mut changed_rs, mut all_modified_only) =
         (BTreeSet::new(), BTreeSet::new(), true);
     for (status, rel) in entries {
-        if is_doc_path(rel) {
+        if is_doc_path(rel) || is_ratchet_path(rel) {
             continue;
         }
         if !rel.ends_with(".rs") {
@@ -750,6 +758,29 @@ fn check_head_overlay_boundaries(
     })
 }
 
+fn attach_ratchet_target(mut rep: ImpactReport, ratchet_touched: bool) -> ImpactReport {
+    if !ratchet_touched || rep.mode == ImpactMode::Full || rep.mode == ImpactMode::RatchetOnly {
+        return rep;
+    }
+    if !rep.targets.iter().any(|t| t == "ratchet") {
+        rep.targets.push("ratchet".into());
+        rep.targets.sort();
+        rep.targets.dedup();
+    }
+    rep.files.push(FileDiffSummary {
+        status: "M".into(),
+        path: ".carnage/ratchet.txt".into(),
+        verdict: "Ratchet".into(),
+        changed_symbols: Vec::new(),
+    });
+    rep.witnesses.push(WitnessEntry {
+        action: "RUN".into(),
+        target: "ratchet".into(),
+        reason: "edited .carnage/ratchet.txt baseline".into(),
+    });
+    rep
+}
+
 fn evaluate_entries_against_graph(
     root: &Path,
     graph: &WorkspaceGraph,
@@ -758,24 +789,66 @@ fn evaluate_entries_against_graph(
     entries: &[(String, String)],
     precomputed_tg: Option<&TokenGraph>,
 ) -> ImpactReport {
-    let doc_paths: Vec<String> = entries
+    let non_code_paths: Vec<String> = entries
         .iter()
-        .filter(|(_, p)| is_doc_path(p))
+        .filter(|(_, p)| is_doc_path(p) || is_ratchet_path(p))
         .map(|(_, p)| p.clone())
         .collect();
-    if !doc_paths.is_empty() && any_crate_includes_doc_files(root, graph, &doc_paths) {
-        return full_report("changed doc file referenced by include_str!/include!/build.rs", Vec::new());
+    let ratchet_touched = entries.iter().any(|(_, p)| is_ratchet_path(p));
+    if ratchet_touched {
+        for (status, rel) in entries {
+            if is_ratchet_path(rel) {
+                let abs = root.join(rel);
+                if status == "D"
+                    || !abs.is_file()
+                    || fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return full_report(
+                        format!("deleted or symlinked ratchet file ({rel}) requires full workspace"),
+                        Vec::new(),
+                    );
+                }
+            }
+        }
     }
-    if !entries.is_empty() && doc_paths.len() == entries.len() {
-        let files = doc_paths
+    if !non_code_paths.is_empty() && any_crate_includes_doc_files(root, graph, &non_code_paths) {
+        return full_report("changed doc/ratchet file referenced by include_str!/include!/build.rs", Vec::new());
+    }
+    if !entries.is_empty() && non_code_paths.len() == entries.len() {
+        let files: Vec<FileDiffSummary> = entries
             .iter()
-            .map(|p| FileDiffSummary {
-                status: "M".into(),
+            .map(|(st, p)| FileDiffSummary {
+                status: st.clone(),
                 path: p.clone(),
-                verdict: "Doc".into(),
+                verdict: if is_ratchet_path(p) { "Ratchet" } else { "Doc" }.into(),
                 changed_symbols: Vec::new(),
             })
             .collect();
+        if ratchet_touched {
+            return ImpactReport {
+                mode: ImpactMode::RatchetOnly,
+                fast_lane: true,
+                targets: vec!["ratchet".into()],
+                affected: Vec::new(),
+                packages: Vec::new(),
+                skipped_packages: graph.members.iter().cloned().collect(),
+                files,
+                boundary_hit: None,
+                witnesses: vec![
+                    WitnessEntry {
+                        action: "RUN".into(),
+                        target: "ratchet".into(),
+                        reason: "edited .carnage/ratchet.txt baseline (no Rust inputs changed)".into(),
+                    },
+                    WitnessEntry {
+                        action: "SKIP".into(),
+                        target: "workspace".into(),
+                        reason: "unreferenced ratchet-only diff skips Cargo build & tests".into(),
+                    },
+                ],
+                reason: None,
+            };
+        }
         return ImpactReport {
             mode: ImpactMode::DocsOnly,
             fast_lane: true,
@@ -793,10 +866,10 @@ fn evaluate_entries_against_graph(
             reason: None,
         };
     }
-    if entries.iter().any(|(st, p)| !is_doc_path(p) && (st == "A" || st == "D"))
+    if entries.iter().any(|(st, p)| !is_doc_path(p) && !is_ratchet_path(p) && (st == "A" || st == "D"))
         && let Some(rep) = try_standalone_test_add_or_remove(root, graph, entries)
     {
-        return rep;
+        return attach_ratchet_target(rep, ratchet_touched);
     }
 
     let (edited_crates, changed_rs, all_modified_only) = match collect_edited_crates(root, graph, entries) {
@@ -826,7 +899,10 @@ fn evaluate_entries_against_graph(
                 changed_symbols: Vec::new(),
             })
             .collect();
-        return build_scoped_crates_report(graph, &closure, files, None, Some("file addition/deletion inside crate".into()));
+        return attach_ratchet_target(
+            build_scoped_crates_report(graph, &closure, files, None, Some("file addition/deletion inside crate".into())),
+            ratchet_touched,
+        );
     }
 
     let Some(head_rev) = head_sha else {
@@ -842,19 +918,22 @@ fn evaluate_entries_against_graph(
                 changed_symbols: Vec::new(),
             })
             .collect();
-        return build_scoped_crates_report(
-            graph, &closure, files, None,
-            Some("crate-level closure (pass head_sha for symbol-level narrowing)".into()),
+        return attach_ratchet_target(
+            build_scoped_crates_report(
+                graph, &closure, files, None,
+                Some("crate-level closure (pass head_sha for symbol-level narrowing)".into()),
+            ),
+            ratchet_touched,
         );
     };
 
     let classified = classify_modified_rs_files(root, graph, base_sha, Some(head_rev), entries);
-    // Sound guard: if another file (e.g. a bin target with `#[path = "../foo.rs"]`) directly
+    // Sound guard: if another file (e.g. a bin target or `#[cfg(test)] #[path = "..."]`) directly
     // includes or `#[path]`-imports an edited `.rs` file, fail closed to crate closure / full.
     if let Some(ref_rel) = entries
         .iter()
         .map(|(_, rel)| rel)
-        .find(|rel| !is_doc_path(rel) && any_file_includes_or_paths_rs(root, graph, &root.join(rel)))
+        .find(|rel| !is_doc_path(rel) && !is_ratchet_path(rel) && any_file_includes_or_paths_rs(root, graph, &root.join(rel)))
     {
         let witness = BoundaryWitness {
             boundary: BoundaryKind::HiddenSyntax,
@@ -864,18 +943,30 @@ fn evaluate_entries_against_graph(
             chain: vec![ref_rel.clone()],
             detail: "edited file is referenced via #[path] or include! by another target".into(),
         };
-        return build_scoped_crates_report(graph, &closure, classified.summaries, Some(witness), None);
+        return attach_ratchet_target(
+            build_scoped_crates_report(graph, &closure, classified.summaries, Some(witness), None),
+            ratchet_touched,
+        );
     }
     if let Some(existing) = precomputed_tg {
         if let Some(w) = check_head_overlay_boundaries(
             root, graph, head_rev, entries, &closure, &classified.line_count_changed_files,
         ) {
-            return build_scoped_crates_report(graph, &closure, classified.summaries, Some(w), None);
+            return attach_ratchet_target(
+                build_scoped_crates_report(graph, &closure, classified.summaries, Some(w), None),
+                ratchet_touched,
+            );
         }
-        return finalize_modified_impact(graph, &closure, classified, existing);
+        return attach_ratchet_target(
+            finalize_modified_impact(graph, &closure, classified, existing),
+            ratchet_touched,
+        );
     }
     let fresh_tg = build_workspace_token_graph(root, graph, &closure);
-    finalize_modified_impact(graph, &closure, classified, &fresh_tg)
+    attach_ratchet_target(
+        finalize_modified_impact(graph, &closure, classified, &fresh_tg),
+        ratchet_touched,
+    )
 }
 
 fn finalize_modified_impact(

@@ -15,6 +15,9 @@ pub enum CiScopeMode {
     DocsOnly {
         files: Vec<String>,
     },
+    RatchetOnly {
+        files: Vec<String>,
+    },
     ScopedCrates {
         packages: Vec<String>,
         skipped_packages: Vec<String>,
@@ -443,8 +446,13 @@ pub(crate) fn any_crate_includes_doc_files(root: &Path, graph: &WorkspaceGraph, 
     if canon_docs.is_empty() {
         return false;
     }
+    let watches_ratchet = doc_files.iter().any(|f| is_ratchet_path(f));
     if graph.build_scripts.iter().any(|b| {
-        fs::read_to_string(b).map_or(true, |s| s.contains("README.md") || s.contains("docs/"))
+        fs::read_to_string(b).map_or(true, |s| {
+            s.contains("README.md")
+                || s.contains("docs/")
+                || (watches_ratchet && (s.contains("ratchet.txt") || s.contains(".carnage/")))
+        })
     }) {
         return true;
     }
@@ -540,6 +548,10 @@ pub(crate) fn collect_crate_rs_files(dir: &Path) -> Result<Vec<PathBuf>, String>
     out.sort();
     out.dedup();
     Ok(out)
+}
+
+pub(crate) fn is_ratchet_path(rel: &str) -> bool {
+    rel == ".carnage/ratchet.txt"
 }
 
 pub(crate) fn is_doc_path(rel: &str) -> bool {
@@ -645,18 +657,36 @@ pub fn classify_ci_diff_for_plan(
         Ok(e) => e,
         Err(reason) => return full(reason),
     };
-    if !entries.iter().all(|(_, p)| is_doc_path(p)) {
+    if !entries.iter().all(|(_, p)| is_doc_path(p) || is_ratchet_path(p)) {
         return full("code diff (crate scoping deferred until after cache restore)".into());
     }
-    let doc_paths: Vec<String> = entries.into_iter().map(|(_, p)| p).collect();
+    let has_ratchet = entries.iter().any(|(_, p)| is_ratchet_path(p));
+    if has_ratchet {
+        for (status, rel) in &entries {
+            if is_ratchet_path(rel) {
+                let abs = root.join(rel);
+                if status == "D"
+                    || !abs.is_file()
+                    || fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return full(format!("deleted or symlinked ratchet file ({rel}) requires full workspace"));
+                }
+            }
+        }
+    }
+    let non_code_paths: Vec<String> = entries.into_iter().map(|(_, p)| p).collect();
     let graph = match load_workspace_graph(root, true) {
         Ok(g) => g,
         Err(reason) => return full(reason),
     };
-    if any_crate_includes_doc_files(root, &graph, &doc_paths) {
-        return full("changed doc file referenced by include_str!/include! macro".into());
+    if any_crate_includes_doc_files(root, &graph, &non_code_paths) {
+        return full("changed doc/ratchet file referenced by include_str!/include!/build.rs".into());
     }
-    CiScopeMode::DocsOnly { files: doc_paths }
+    if has_ratchet {
+        CiScopeMode::RatchetOnly { files: non_code_paths }
+    } else {
+        CiScopeMode::DocsOnly { files: non_code_paths }
+    }
 }
 
 /// Fail-closed CI scope classifier backed by `git diff` + `cargo metadata`.
@@ -685,13 +715,32 @@ pub fn classify_ci_diff(
         Err(reason) => return full(reason),
     };
 
-    let doc_paths: Vec<String> = entries.iter().filter(|(_, p)| is_doc_path(p)).map(|(_, p)| p.clone()).collect();
-    let all_docs = doc_paths.len() == entries.len();
+    let non_code_paths: Vec<String> = entries
+        .iter()
+        .filter(|(_, p)| is_doc_path(p) || is_ratchet_path(p))
+        .map(|(_, p)| p.clone())
+        .collect();
+    let has_ratchet = entries.iter().any(|(_, p)| is_ratchet_path(p));
+    let all_non_code = non_code_paths.len() == entries.len();
 
-    // Fast fail-closed before calling full `cargo metadata` when any non-doc entry is already a full-run hazard.
-    if !all_docs {
+    if has_ratchet {
         for (status, rel) in &entries {
-            if is_doc_path(rel) {
+            if is_ratchet_path(rel) {
+                let abs = root.join(rel);
+                if status == "D"
+                    || !abs.is_file()
+                    || fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return full(format!("deleted or symlinked ratchet file ({rel}) requires full workspace"));
+                }
+            }
+        }
+    }
+
+    // Fast fail-closed before calling full `cargo metadata` when any code entry is already a full-run hazard.
+    if !all_non_code {
+        for (status, rel) in &entries {
+            if is_doc_path(rel) || is_ratchet_path(rel) {
                 continue;
             }
             if status != "M" {
@@ -709,21 +758,25 @@ pub fn classify_ci_diff(
         }
     }
 
-    let graph = match load_workspace_graph(root, all_docs) {
+    let graph = match load_workspace_graph(root, all_non_code) {
         Ok(g) => g,
         Err(reason) => return full(reason),
     };
 
-    if !doc_paths.is_empty() && any_crate_includes_doc_files(root, &graph, &doc_paths) {
-        return full("changed doc file referenced by include_str!/include! macro".into());
+    if !non_code_paths.is_empty() && any_crate_includes_doc_files(root, &graph, &non_code_paths) {
+        return full("changed doc/ratchet file referenced by include_str!/include! macro".into());
     }
-    if all_docs {
-        return CiScopeMode::DocsOnly { files: doc_paths };
+    if all_non_code {
+        return if has_ratchet {
+            CiScopeMode::RatchetOnly { files: non_code_paths }
+        } else {
+            CiScopeMode::DocsOnly { files: non_code_paths }
+        };
     }
 
     let (mut edited_crates, mut changed_files, mut changed_rs) = (BTreeSet::new(), Vec::new(), BTreeSet::new());
     for (_, rel) in &entries {
-        if is_doc_path(rel) {
+        if is_doc_path(rel) || is_ratchet_path(rel) {
             continue;
         }
         let abs = root.join(rel);
