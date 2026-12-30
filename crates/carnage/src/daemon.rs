@@ -832,7 +832,8 @@ impl ResidentWorker {
             return Err(format!("initial cargo check failed:\n{stderr}"));
         }
 
-        let state = WorkspaceState::discover(&root)?;
+        let mut state = WorkspaceState::discover(&root)?;
+        state.record_captured_interface_hashes(None);
         state.save()?;
         let extras = state.collect_extras();
         let stamps = collect_stamps(&state, &extras.file_to_crates);
@@ -947,6 +948,9 @@ impl ResidentWorker {
         let scratch_dir = crate::workspace::cache_dir(&self.root).join("scratch");
         let _ = fs::create_dir_all(&scratch_dir);
         for (crate_name, cinfo) in &self.state.crates {
+            if self.state.stale_extern_dep_for_crate(crate_name).is_some() {
+                continue;
+            }
             let Some(cap) = self.state.captured_rustc_for(cinfo) else {
                 continue;
             };
@@ -1112,6 +1116,27 @@ impl ResidentWorker {
             }
         }
         affected
+    }
+
+    fn stale_extern_dep_for_crates(&self, crates: &[String]) -> Option<(String, String)> {
+        self.state.stale_extern_dep_for_crates(crates)
+    }
+
+    /// Write-ahead invalidation wrapper around `run_cargo_check_with_capture_opts`:
+    /// invalidates `captured_interface_hashes` in memory and on disk BEFORE Cargo mutates
+    /// `<cache_dir>/capture-target`, so failing, partial, or `-p <pkg>` builds can never
+    /// leave newer `.rmeta` artifacts in `capture-target` than `state.json` claims.
+    fn run_capture_check(
+        &mut self,
+        package: Option<&str>,
+        scope_closure: Option<&BTreeSet<String>>,
+        color: bool,
+        client_env: Option<&BTreeMap<String, String>>,
+    ) -> Result<(bool, String), String> {
+        if self.state.invalidate_captured_interface_hashes(scope_closure) {
+            let _ = self.state.save();
+        }
+        run_cargo_check_with_capture_opts(&self.root, package, color, client_env)
     }
 
     fn package_closure(&self, pkg: &str) -> Option<BTreeSet<String>> {
@@ -1410,6 +1435,15 @@ impl ResidentWorker {
             &state,
             &extras.file_to_crates,
         );
+        // Preserve capture-target interface hashes from the last actual capture build;
+        // callers that actually rebuilt `capture-target` update them explicitly afterward.
+        state.captured_interface_hashes = self
+            .state
+            .captured_interface_hashes
+            .iter()
+            .filter(|(cname, _)| state.crates.contains_key(cname.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         state.save()?;
         self.stamps = collect_stamps(&state, &extras.file_to_crates);
         self.cargo_config_hashes =
@@ -1656,8 +1690,7 @@ impl ResidentWorker {
                 None => {
                     let gate_ms = gate_t0.elapsed().as_secs_f64() * 1000.0;
                     let rustc_t0 = Instant::now();
-                    let (ok, stderr) =
-                        run_cargo_check_with_capture_opts(&self.root, Some(pkg), color, client_env)?;
+                    let (ok, stderr) = self.run_capture_check(Some(pkg), None, color, client_env)?;
                     let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
                     return Ok(CheckReport {
                         mode: "fallback-full".into(),
@@ -1758,10 +1791,12 @@ impl ResidentWorker {
             if let Some(new_symbols) = new_symbols
                 && !scoped.is_empty()
                 && scoped.len() < self.state.crates.len()
+                && self.stale_extern_dep_for_crates(&scoped).is_none()
             {
                 let rustc_t0 = Instant::now();
                 let mut symbol_dep_infos = Vec::new();
                 let mut symbol_used_cargo_capture = false;
+                let mut symbol_capture_closure: Option<BTreeSet<String>> = None;
                 let (ok, stderr, mode) = if scoped.len() == 1
                     && let Some(cinfo) = self.state.crates.get(&scoped[0])
                     && self.state.captured_rustc_for(cinfo).is_some()
@@ -1781,6 +1816,18 @@ impl ResidentWorker {
                     }
                     (direct.ok, direct.stderr, "daemon-symbol-direct")
                 } else {
+                    let mut scoped_closure = BTreeSet::new();
+                    for c in &scoped {
+                        scoped_closure.insert(c.clone());
+                        scoped_closure.extend(self.state.transitive_deps(c));
+                    }
+                    // Write-ahead invalidation BEFORE Cargo mutates `capture-target`.
+                    if self
+                        .state
+                        .invalidate_captured_interface_hashes(Some(&scoped_closure))
+                    {
+                        let _ = self.state.save();
+                    }
                     let cache = crate::workspace::ensure_cache_dir(&self.root)?;
                     let cap_dir = WorkspaceState::capture_dir(&self.root);
                     let _ = fs::create_dir_all(&cap_dir);
@@ -1811,6 +1858,7 @@ impl ResidentWorker {
                         .output()
                         .map_err(|e| format!("scoped cargo check: {e}"))?;
                     symbol_used_cargo_capture = true;
+                    symbol_capture_closure = Some(scoped_closure);
                     (
                         out.status.success(),
                         String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -1852,7 +1900,10 @@ impl ResidentWorker {
                             self.state.fingerprints.insert(p, fp);
                         }
                     }
-                    if dep_changed {
+                    if let Some(ref closure) = symbol_capture_closure {
+                        self.state.record_captured_interface_hashes(Some(closure));
+                    }
+                    if dep_changed || symbol_used_cargo_capture {
                         let _ = self.state.save();
                     }
                     self.test_analysis_dirty = true;
@@ -1881,46 +1932,15 @@ impl ResidentWorker {
                 });
             }
 
-            let rustc_t0 = Instant::now();
-            let (ok, stderr) =
-                run_cargo_check_with_capture_opts(&self.root, package, color, client_env)?;
-            let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
-            if ok {
-                if let Some(ref closure) = scope_closure {
-                    // Only commit interface-changed stamps on `-p <pkg>` fallback when no
-                    // workspace crate outside `closure` depends on any crate in `closure`;
-                    // otherwise leave `closure` unabsorbed so the next workspace check validates
-                    // downstream consumers.
-                    if !self.closure_has_external_rdeps(closure)
-                        && self.build_input_change(client_env).is_none()
-                    {
-                        let changed = self.refresh_scoped_after_fallback(closure, client_env)?;
-                        let affected = if changed.is_empty() {
-                            closure.clone()
-                        } else {
-                            self.affected_crates(&changed)
-                        };
-                        self.test_session.demote_affected(&affected, None);
-                    } else {
-                        self.test_session.demote_affected(closure, None);
-                    }
-                } else {
-                    let _ = self.refresh_after_fallback(client_env)?;
-                    self.test_session.demote_all_verified();
-                }
-            }
-            return Ok(CheckReport {
-                mode: "fallback-full".into(),
-                elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+            return self.run_check_fallback_full(
+                package,
+                scope_closure.as_ref(),
+                color,
+                client_env,
+                reason,
+                total_t0,
                 gate_ms,
-                rustc_ms,
-                edited_crates: Vec::new(),
-                skipped_rdeps: Vec::new(),
-                changed_fns: Vec::new(),
-                fallback_reason: Some(reason),
-                ok,
-                stderr,
-            });
+            );
         }
 
         if edited_crates.is_empty() {
@@ -1942,6 +1962,18 @@ impl ResidentWorker {
                 ok: true,
                 stderr: String::new(),
             });
+        }
+
+        if let Some((cname, stale_dep)) = self.stale_extern_dep_for_crates(&edited_crates) {
+            return self.run_check_fallback_full(
+                package,
+                scope_closure.as_ref(),
+                color,
+                client_env,
+                format!("stale extern metadata for dependency `{stale_dep}` of `{cname}`"),
+                total_t0,
+                gate_ms,
+            );
         }
 
         let rustc_t0 = Instant::now();
@@ -2062,6 +2094,62 @@ impl ResidentWorker {
             fallback_reason: None,
             ok: true,
             stderr: combined_stderr,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_check_fallback_full(
+        &mut self,
+        package: Option<&str>,
+        scope_closure: Option<&BTreeSet<String>>,
+        color: bool,
+        client_env: Option<&BTreeMap<String, String>>,
+        reason: String,
+        total_t0: Instant,
+        gate_ms: f64,
+    ) -> Result<CheckReport, String> {
+        let rustc_t0 = Instant::now();
+        let (ok, stderr) = self.run_capture_check(package, scope_closure, color, client_env)?;
+        let rustc_ms = rustc_t0.elapsed().as_secs_f64() * 1000.0;
+        if ok {
+            if let Some(closure) = scope_closure {
+                // Only commit interface-changed stamps on `-p <pkg>` fallback when no
+                // workspace crate outside `closure` depends on any crate in `closure`;
+                // otherwise leave `closure` unabsorbed (and invalidated) so the next workspace
+                // check validates downstream consumers.
+                if !self.closure_has_external_rdeps(closure)
+                    && self.build_input_change(client_env).is_none()
+                {
+                    let changed = self.refresh_scoped_after_fallback(closure, client_env)?;
+                    self.state.record_captured_interface_hashes(Some(closure));
+                    let _ = self.state.save();
+                    let affected = if changed.is_empty() {
+                        closure.clone()
+                    } else {
+                        self.affected_crates(&changed)
+                    };
+                    self.test_session.demote_affected(&affected, None);
+                } else {
+                    self.test_session.demote_affected(closure, None);
+                }
+            } else {
+                let _ = self.refresh_after_fallback(client_env)?;
+                self.state.record_captured_interface_hashes(None);
+                let _ = self.state.save();
+                self.test_session.demote_all_verified();
+            }
+        }
+        Ok(CheckReport {
+            mode: "fallback-full".into(),
+            elapsed_ms: total_t0.elapsed().as_secs_f64() * 1000.0,
+            gate_ms,
+            rustc_ms,
+            edited_crates: Vec::new(),
+            skipped_rdeps: Vec::new(),
+            changed_fns: Vec::new(),
+            fallback_reason: Some(reason),
+            ok,
+            stderr,
         })
     }
 
@@ -2300,6 +2388,19 @@ impl ResidentWorker {
                 self.wait_hot_runner();
             }
             return Ok(rep);
+        }
+
+        if let Some((cname, stale_dep)) = self.stale_extern_dep_for_crates(&edited_crates) {
+            return self.full_cargo_test(
+                &scope,
+                format!("stale extern metadata for dependency `{stale_dep}` of `{cname}`"),
+                &[],
+                true,
+                false,
+                total_t0,
+                gate_ms,
+                stream_opts,
+            );
         }
 
         // Step 1: Real rustc --emit=metadata (or resident carnage-driver) type/borrow check on ONLY the edited crate(s).
@@ -3753,32 +3854,58 @@ impl ResidentWorker {
                 if config_changed || gen_inputs_drifted {
                     self.state.rustc_invocations.clear();
                     self.state.crates.keys().cloned().collect()
-                } else if !self.closure_has_external_rdeps(closure) {
-                    let changed =
-                        self.refresh_scoped_after_fallback(closure, stream_opts.client_env)?;
-                    merge_target_dep_info_into_build_inputs(
-                        &self.root,
-                        &self.state.target_dir,
-                        &self.state.crates,
-                        &self.state.file_to_crate,
-                        &target_dep_crates,
-                        &mut self.state.build_inputs,
-                        stream_opts.client_env,
-                    );
-                    if was_fallback && changed.is_empty() {
-                        closure.clone()
-                    } else {
-                        self.affected_crates(&changed)
-                    }
                 } else {
-                    closure.clone()
+                    let mut did_scoped_recapture = false;
+                    if self.capture_enabled
+                        && self.state.has_stale_captured_crate_in(closure)
+                        && matches!(
+                            self.run_capture_check(
+                                scope.package.as_deref(),
+                                Some(closure),
+                                stream_opts.color,
+                                stream_opts.client_env,
+                            ),
+                            Ok((true, _))
+                        )
+                    {
+                        did_scoped_recapture = true;
+                    }
+                    if !self.closure_has_external_rdeps(closure) {
+                        let changed =
+                            self.refresh_scoped_after_fallback(closure, stream_opts.client_env)?;
+                        merge_target_dep_info_into_build_inputs(
+                            &self.root,
+                            &self.state.target_dir,
+                            &self.state.crates,
+                            &self.state.file_to_crate,
+                            &target_dep_crates,
+                            &mut self.state.build_inputs,
+                            stream_opts.client_env,
+                        );
+                        if did_scoped_recapture {
+                            self.state.record_captured_interface_hashes(Some(closure));
+                            let _ = self.state.save();
+                        }
+                        if was_fallback && changed.is_empty() {
+                            closure.clone()
+                        } else {
+                            self.affected_crates(&changed)
+                        }
+                    } else {
+                        closure.clone()
+                    }
                 }
             } else {
+                let needs_recapture = config_changed
+                    || gen_inputs_drifted
+                    || self.state.has_any_stale_captured_crate();
+                let mut did_recapture = false;
                 let mut recapture_ok = true;
-                if (config_changed || gen_inputs_drifted) && self.capture_enabled {
+                if needs_recapture && self.capture_enabled {
+                    did_recapture = true;
                     recapture_ok = matches!(
-                        run_cargo_check_with_capture_opts(
-                            &self.root,
+                        self.run_capture_check(
+                            None,
                             None,
                             stream_opts.color,
                             stream_opts.client_env,
@@ -3802,7 +3929,10 @@ impl ResidentWorker {
                         &mut self.state.build_inputs,
                         stream_opts.client_env,
                     );
-                    if dep_changed {
+                    if did_recapture {
+                        self.state.record_captured_interface_hashes(None);
+                    }
+                    if dep_changed || did_recapture {
                         let _ = self.state.save();
                     }
                     if config_changed || gen_inputs_drifted || (was_fallback && changed.is_empty())
@@ -3896,6 +4026,11 @@ impl ResidentWorker {
         color: bool,
         client_env: Option<&BTreeMap<String, String>>,
     ) -> Result<DirectCheckOutput, String> {
+        debug_assert!(
+            self.state.stale_extern_dep_for_crate(&cinfo.name).is_none(),
+            "invariant violation: check_single_crate invoked for `{}` with stale --extern dependency",
+            cinfo.name
+        );
         let caps = self
             .state
             .captured_rustc_for_edited_files(cinfo, edited_files);
@@ -4150,7 +4285,8 @@ pub(crate) struct TestDaemonHarness(ResidentWorker);
 impl TestDaemonHarness {
     pub(crate) fn new(workspace_dir: &Path) -> Result<Self, String> {
         let root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
-        let state = WorkspaceState::discover(&root)?;
+        let mut state = WorkspaceState::discover(&root)?;
+        state.record_captured_interface_hashes(None);
         let extras = state.collect_extras();
         let stamps = collect_stamps(&state, &extras.file_to_crates);
         let cargo_config_hashes =
@@ -6605,6 +6741,106 @@ mod tests {
             harness.0.apply_hot_runner_result(g, res);
         }
         assert!(harness.0.status().hot_runner_ready);
+
+        let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn captured_interface_hashes_track_transitive_staleness_auto_heal_and_recapture() {
+        let ws = std::env::temp_dir().join(format!(
+            "carnage_extern_stale_unit_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("a/src")).unwrap();
+        fs::create_dir_all(ws.join("b/src")).unwrap();
+        fs::create_dir_all(ws.join("c/src")).unwrap();
+        fs::create_dir_all(ws.join("d/src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\", \"c\", \"d\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let a_lib = ws.join("a/src/lib.rs");
+        fs::write(&a_lib, "pub fn v() -> u8 { 1 }\n").unwrap();
+        fs::write(
+            ws.join("b/Cargo.toml"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { path = \"../a\" }\n",
+        )
+        .unwrap();
+        fs::write(ws.join("b/src/lib.rs"), "pub fn f() -> u8 { a::v() }\n").unwrap();
+        fs::write(
+            ws.join("c/Cargo.toml"),
+            "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nb = { path = \"../b\" }\n",
+        )
+        .unwrap();
+        fs::write(ws.join("c/src/lib.rs"), "pub fn g() -> u8 { b::f() }\n").unwrap();
+        fs::write(
+            ws.join("d/Cargo.toml"),
+            "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let d_lib = ws.join("d/src/lib.rs");
+        fs::write(&d_lib, "pub fn u() -> u8 { 1 }\n").unwrap();
+
+        let mut harness = TestDaemonHarness::new(&ws).unwrap();
+        assert!(!harness.0.state.has_any_stale_captured_crate());
+        assert_eq!(harness.0.stale_extern_dep_for_crates(&["c".into()]), None);
+
+        // Changing `a`'s absorbed interface fingerprint without rebuilding capture-target
+        // declaratively flags direct (`b`) and transitive (`c`) dependents, while leaving
+        // `a` itself and unrelated `d` clear for fast paths.
+        let a_canon = fs::canonicalize(&a_lib).unwrap();
+        let d_canon = fs::canonicalize(&d_lib).unwrap();
+        let orig_a_fp = harness.0.state.fingerprints[&a_canon].clone();
+        harness.0.state.fingerprints.insert(
+            a_canon.clone(),
+            fingerprint_source("pub fn v() -> bool { true }\n").unwrap(),
+        );
+        assert!(harness.0.state.is_crate_capture_stale("a"));
+        assert_eq!(harness.0.stale_extern_dep_for_crates(&["a".into()]), None);
+        assert_eq!(harness.0.stale_extern_dep_for_crates(&["d".into()]), None);
+        assert_eq!(
+            harness.0.stale_extern_dep_for_crates(&["b".into()]),
+            Some(("b".into(), "a".into()))
+        );
+        assert_eq!(
+            harness.0.stale_extern_dep_for_crates(&["c".into()]),
+            Some(("c".into(), "a".into()))
+        );
+
+        // Reverting `a` back to its original interface auto-heals WITHOUT any recapture!
+        harness.0.state.fingerprints.insert(a_canon.clone(), orig_a_fp);
+        assert!(!harness.0.state.is_crate_capture_stale("a"));
+        assert_eq!(harness.0.stale_extern_dep_for_crates(&["c".into()]), None);
+
+        // Mutate both `a` and `d`; scoped capture recording updates only `closure_b` (`a`, `b`),
+        // leaving `d` stale until a full workspace capture is recorded.
+        harness.0.state.fingerprints.insert(
+            a_canon,
+            fingerprint_source("pub fn v() -> u16 { 7 }\n").unwrap(),
+        );
+        harness.0.state.fingerprints.insert(
+            d_canon,
+            fingerprint_source("pub fn u() -> u16 { 7 }\n").unwrap(),
+        );
+        let closure_b = harness.0.package_closure("b").unwrap();
+        harness
+            .0
+            .state
+            .record_captured_interface_hashes(Some(&closure_b));
+        assert_eq!(harness.0.stale_extern_dep_for_crates(&["c".into()]), None);
+        assert!(harness.0.state.is_crate_capture_stale("d"));
+
+        // Full workspace capture recording brings all crates back in sync.
+        harness.0.state.record_captured_interface_hashes(None);
+        assert!(!harness.0.state.has_any_stale_captured_crate());
 
         let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
         let _ = fs::remove_dir_all(&ws);

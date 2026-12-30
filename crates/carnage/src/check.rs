@@ -256,6 +256,27 @@ pub fn apply_build_env(cmd: &mut Command, env_map: &BTreeMap<String, String>) {
     }
 }
 
+/// Write-ahead invalidation for `<cache_dir>/state.json` BEFORE Cargo mutates
+/// `<cache_dir>/capture-target`: ensures partial, failing, or `-p <pkg>` capture
+/// builds can never leave newer `.rmeta` artifacts on disk than `state.json` claims.
+fn write_ahead_invalidate_capture_state(root: &Path, package: Option<&str>) {
+    let Some(mut cached) = WorkspaceState::load_cached(root) else {
+        return;
+    };
+    let changed = match package.filter(|p| !p.is_empty()) {
+        Some(pkg) if cached.crates.contains_key(pkg) => {
+            let mut closure = std::collections::BTreeSet::new();
+            closure.insert(pkg.to_string());
+            closure.extend(cached.transitive_deps(pkg));
+            cached.invalidate_captured_interface_hashes(Some(&closure))
+        }
+        _ => cached.invalidate_captured_interface_hashes(None),
+    };
+    if changed {
+        let _ = cached.save();
+    }
+}
+
 pub fn run_cargo_check_with_capture_opts(
     root: &Path,
     package: Option<&str>,
@@ -267,6 +288,7 @@ pub fn run_cargo_check_with_capture_opts(
     fs::create_dir_all(&cap_dir).map_err(|e| format!("create capture dir: {e}"))?;
     let capture_target = cache.join("capture-target");
     let _ = crate::seed::try_seed_if_empty_with_env(root, &capture_target, "debug", client_env);
+    write_ahead_invalidate_capture_state(root, package);
     let exe = env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = Command::new("cargo");
     cmd.arg("check");
@@ -523,6 +545,16 @@ pub fn run_check_scoped_with_color(
         });
     }
 
+    if let Some((cname, stale_dep)) = state.stale_extern_dep_for_crates(&edited_crates) {
+        return cold_full_check(
+            &root,
+            package,
+            &format!("stale extern metadata for dependency `{stale_dep}` of `{cname}`"),
+            total_t0,
+            color,
+        );
+    }
+
     let rustc_t0 = Instant::now();
     let scratch_dir = ensure_cache_dir(&state.root)?.join("scratch");
     fs::create_dir_all(&scratch_dir).map_err(|e| format!("create scratch dir: {e}"))?;
@@ -749,6 +781,11 @@ pub fn run_direct_rustc_check_with_dep_info(
     color: bool,
     client_env: Option<&BTreeMap<String, String>>,
 ) -> Result<DirectCheckOutput, String> {
+    debug_assert!(
+        state.stale_extern_dep_for_crate(&cinfo.name).is_none(),
+        "invariant violation: direct rustc check invoked for `{}` with stale --extern dependency",
+        cinfo.name
+    );
     let caps = state.captured_rustc_for_edited_files(cinfo, edited_files);
     if caps.len() == 1 {
         return run_single_captured_rustc(
@@ -904,7 +941,8 @@ fn cold_full_check(
     // Only persist workspace-wide `state.json` after a full workspace check so a `-p <pkg>`
     // check never certifies unrelated dirty workspace files.
     if ok && package.is_none() {
-        let state = WorkspaceState::discover(root)?;
+        let mut state = WorkspaceState::discover(root)?;
+        state.record_captured_interface_hashes(None);
         state.save()?;
     }
 
