@@ -183,22 +183,37 @@ fn scan_stream_roles(
     for (i, tt) in tts.iter().enumerate() {
         match tt {
             proc_macro2::TokenTree::Ident(id)
-                if matches!(id.to_string().as_str(), "include_str" | "include_bytes" | "include")
-                    && matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!')
-                    && let Some(proc_macro2::TokenTree::Group(g)) = tts.get(i + 2) =>
+                if {
+                    let s = id.to_string();
+                    matches!(s.strip_prefix("r#").unwrap_or(&s), "include_str" | "include_bytes" | "include")
+                } =>
             {
-                if let Ok(lit) = syn::parse2::<syn::LitStr>(g.stream()) {
-                    if let Some(rel) = normalize_rel(root, &dir.join(lit.value())) {
-                        data_out.insert(rel);
+                let id_raw = id.to_string();
+                let id_s = id_raw.strip_prefix("r#").unwrap_or(&id_raw);
+                let is_macro_call = matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!');
+                if is_macro_call && let Some(proc_macro2::TokenTree::Group(g)) = tts.get(i + 2) {
+                    if let Ok(lit) = syn::parse2::<syn::LitStr>(g.stream()) {
+                        if let Some(rel) = normalize_rel(root, &dir.join(lit.value())) {
+                            data_out.insert(rel);
+                        } else {
+                            *unresolved_include = true;
+                        }
                     } else {
                         *unresolved_include = true;
                     }
-                } else {
+                } else if id_s != "include"
+                    || matches!(tts.get(i.wrapping_sub(1)), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':')
+                    || matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Ident(kw)) if kw == "as")
+                {
+                    // Aliased `use core::include_str as read_asset;` or `use std::{include as load};`: fail closed!
                     *unresolved_include = true;
                 }
             }
             proc_macro2::TokenTree::Ident(id)
-                if matches!(id.to_string().as_str(), "env" | "option_env")
+                if {
+                    let s = id.to_string();
+                    matches!(s.strip_prefix("r#").unwrap_or(&s), "env" | "option_env")
+                }
                     && matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!')
                     && let Some(proc_macro2::TokenTree::Group(g)) = tts.get(i + 2) =>
             {
@@ -214,7 +229,11 @@ fn scan_stream_roles(
                     *wildcard_bin_consumer = true;
                 }
             }
-            proc_macro2::TokenTree::Ident(id) if id == "current_exe" => {
+            proc_macro2::TokenTree::Ident(id)
+                if {
+                    let s = id.to_string();
+                    s.strip_prefix("r#").unwrap_or(&s) == "current_exe"
+                } => {
                 // Runtime sibling-binary discovery (`current_exe().parent().join("../app")`).
                 *wildcard_bin_consumer = true;
             }

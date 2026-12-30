@@ -228,9 +228,107 @@ fn format_witness_run(lbl: &str) -> String {
     s
 }
 
+struct BfsSeeds {
+    widened: BTreeSet<u32>,
+    global_sym_to_nodes: BTreeMap<[u8; 16], Vec<(u32, u32)>>,
+    seed_nodes: Vec<(u32, u32)>,
+    matched_edits: BTreeSet<usize>,
+}
+
+fn unit_crate_prefix(u: &crate::cgr1::wire::Cgr1UnitDir) -> String {
+    let raw = match u.target_kind {
+        Cgr1TargetKind::Lib | Cgr1TargetKind::LibRlib => &u.crate_name,
+        Cgr1TargetKind::Integration
+        | Cgr1TargetKind::CustomHarness
+        | Cgr1TargetKind::Bin
+        | Cgr1TargetKind::BinTest => &u.target_name,
+    };
+    let mut p = raw.replace('-', "_");
+    p.push_str("::");
+    p
+}
+
+fn collect_bfs_seeds(
+    archive: &mut Cgr1Archive,
+    req: &Cgr1EvalRequest,
+    seed_units: &BTreeSet<u32>,
+    closure_vec: &[u32],
+) -> Result<BfsSeeds, String> {
+    let mut widened: BTreeSet<u32> = BTreeSet::new();
+    let mut global_sym_to_nodes: BTreeMap<[u8; 16], Vec<(u32, u32)>> = BTreeMap::new();
+    let mut seed_nodes: Vec<(u32, u32)> = Vec::new();
+    let mut matched_edits: BTreeSet<usize> = BTreeSet::new();
+    let mut matched_per_seed_unit: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+
+    for &uid in closure_vec {
+        let uflags = archive.dir.units[uid as usize].flags;
+        let is_seed = seed_units.contains(&uid);
+        let seed_prefix = if is_seed {
+            unit_crate_prefix(&archive.dir.units[uid as usize])
+        } else {
+            String::new()
+        };
+        let Ok(shard) = archive.load_shard(uid) else {
+            return Err("shard missing after load".into());
+        };
+        if !shard.unit_complete
+            || (uflags & (UNIT_FLAG_INCOMPLETE | UNIT_FLAG_SHARED_SECTION | UNIT_FLAG_BOUNDARY)) != 0
+        {
+            widened.insert(uid);
+        }
+        for (nid, node) in shard.nodes.iter().enumerate() {
+            if let Some(bid) = effective_bridge_id(node) {
+                global_sym_to_nodes.entry(bid).or_default().push((uid, nid as u32));
+            }
+            for (ei, edited) in req.edit_summary.edited_symbols.iter().enumerate() {
+                if symbol_matches_edit(&node.demangled_path, &node.sym_key, edited) {
+                    if is_seed {
+                        matched_edits.insert(ei);
+                        if edited.starts_with(&seed_prefix) || !edited.contains("::") {
+                            matched_per_seed_unit.entry(uid).or_default().insert(ei);
+                        }
+                    }
+                    seed_nodes.push((uid, nid as u32));
+                }
+            }
+        }
+    }
+
+    // Per-owner inlining guard (both single-file and multi-file edits): every owning `seed_unit`
+    // must match every edited symbol belonging to its crate prefix (or all edited symbols if
+    // unqualified / single-file), otherwise widen that `seed_unit` and its reverse closure.
+    let single_file = req.pr_changes.len() == 1;
+    for &suid in seed_units {
+        let prefix = unit_crate_prefix(&archive.dir.units[suid as usize]);
+        let expected_for_unit: usize = if single_file {
+            req.edit_summary.edited_symbols.len()
+        } else {
+            let scoped = req
+                .edit_summary
+                .edited_symbols
+                .iter()
+                .filter(|s| s.starts_with(&prefix) || !s.contains("::"))
+                .count();
+            scoped.max(1)
+        };
+        let actual = matched_per_seed_unit.get(&suid).map_or(0, BTreeSet::len);
+        if actual < expected_for_unit {
+            widened.insert(suid);
+        }
+    }
+
+    Ok(BfsSeeds {
+        widened,
+        global_sym_to_nodes,
+        seed_nodes,
+        matched_edits,
+    })
+}
+
 fn run_lazy_shard_bfs(
     archive: &mut Cgr1Archive,
     req: &Cgr1EvalRequest,
+    seed_units: &BTreeSet<u32>,
     closure: &BTreeSet<u32>,
     affected_units: Vec<String>,
 ) -> Cgr1EvalResult {
@@ -246,36 +344,20 @@ fn run_lazy_shard_bfs(
     }
     let newly_loaded = archive.loaded_shards_count - before_loaded;
 
-    let mut widened: BTreeSet<u32> = BTreeSet::new();
-    let mut global_sym_to_nodes: BTreeMap<[u8; 16], Vec<(u32, u32)>> = BTreeMap::new();
-    let mut seed_nodes: Vec<(u32, u32)> = Vec::new();
-    let mut matched_edits: BTreeSet<usize> = BTreeSet::new();
-
-    for &uid in &closure_vec {
-        let uflags = archive.dir.units[uid as usize].flags;
-        let Ok(shard) = archive.load_shard(uid) else {
+    let BfsSeeds {
+        mut widened,
+        global_sym_to_nodes,
+        seed_nodes,
+        matched_edits,
+    } = match collect_bfs_seeds(archive, req, seed_units, &closure_vec) {
+        Ok(s) => s,
+        Err(reason) => {
             return Cgr1EvalResult {
-                decision: Cgr1Decision::Full { reason: "shard missing after load".into() },
+                decision: Cgr1Decision::Full { reason },
                 shards_loaded: newly_loaded,
             };
-        };
-        if !shard.unit_complete
-            || (uflags & (UNIT_FLAG_INCOMPLETE | UNIT_FLAG_SHARED_SECTION | UNIT_FLAG_BOUNDARY)) != 0
-        {
-            widened.insert(uid);
         }
-        for (nid, node) in shard.nodes.iter().enumerate() {
-            if let Some(bid) = effective_bridge_id(node) {
-                global_sym_to_nodes.entry(bid).or_default().push((uid, nid as u32));
-            }
-            for (ei, edited) in req.edit_summary.edited_symbols.iter().enumerate() {
-                if symbol_matches_edit(&node.demangled_path, &node.sym_key, edited) {
-                    matched_edits.insert(ei);
-                    seed_nodes.push((uid, nid as u32));
-                }
-            }
-        }
-    }
+    };
 
     if req.edit_summary.edited_symbols.is_empty()
         || matched_edits.len() < req.edit_summary.edited_symbols.len()
@@ -455,7 +537,7 @@ pub fn evaluate_cgr1(archive: &mut Cgr1Archive, req: &Cgr1EvalRequest) -> Cgr1Ev
         return build_scoped_units_result(archive, &closure, affected_units, reason, 0);
     }
 
-    run_lazy_shard_bfs(archive, req, &closure, affected_units)
+    run_lazy_shard_bfs(archive, req, &seed_units, &closure, affected_units)
 }
 
 fn build_scoped_units_result(

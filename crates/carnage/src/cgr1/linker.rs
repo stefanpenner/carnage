@@ -29,6 +29,27 @@ pub(crate) struct CapturesIndex {
     pub by_blake3: BTreeMap<String, LinkCaptureRecord>,
 }
 
+fn write_exec_script_atomic(shim: &Path, script: &str) -> Result<(), String> {
+    if fs::read_to_string(shim).ok().as_deref() == Some(script) {
+        return Ok(());
+    }
+    if let Some(parent) = shim.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create shim dir: {e}"))?;
+    }
+    let tmp = shim.with_extension(format!("sh.tmp.{}", std::process::id()));
+    fs::write(&tmp, script).map_err(|e| format!("write shim tmp: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod shim tmp: {e}"))?;
+    }
+    fs::rename(&tmp, shim).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename shim: {e}")
+    })
+}
+
 pub(crate) fn write_linker_shim(dir: &Path, carnage_bin: Option<&Path>) -> Result<PathBuf, String> {
     let exe = match carnage_bin {
         Some(p) => p.to_path_buf(),
@@ -36,13 +57,7 @@ pub(crate) fn write_linker_shim(dir: &Path, carnage_bin: Option<&Path>) -> Resul
     };
     let shim = dir.join("carnage-link.sh");
     let script = format!("#!/bin/sh\nexec '{}' _link \"$@\"\n", exe.display());
-    fs::write(&shim, script).map_err(|e| format!("write linker shim: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod linker shim: {e}"))?;
-    }
+    write_exec_script_atomic(&shim, &script)?;
     Ok(shim)
 }
 
@@ -56,13 +71,7 @@ pub(crate) fn write_rustc_wrapper_shim(
     };
     let shim = dir.join("carnage-rustc.sh");
     let script = format!("#!/bin/sh\nexec '{}' _rustc \"$@\"\n", exe.display());
-    fs::write(&shim, script).map_err(|e| format!("write rustc wrapper shim: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod rustc wrapper shim: {e}"))?;
-    }
+    write_exec_script_atomic(&shim, &script)?;
     Ok(shim)
 }
 

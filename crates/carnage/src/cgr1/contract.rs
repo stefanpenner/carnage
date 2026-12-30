@@ -18,12 +18,15 @@ const PIN_FLAGS_MASK: u32 =
     NODE_FLAG_TEST | NODE_FLAG_BOUNDARY | NODE_FLAG_COLLAPSED_SECTION | NODE_FLAG_INIT_ROOT;
 
 fn is_synthetic_or_runtime_raw(sym: &str) -> bool {
-    // Valid Rust `#[no_mangle]` identifiers never start with `$` or contain `.`.
-    // Only synthetic section/vtable tags (`$sec:`, `$const:`) and assembler labels
-    // (`.L*`, `l_anon.*`, `DW.ref.*`, `GCC_except_table*`) are excluded from pinning.
+    // Only synthetic section/local tags (`$sec:`, `$local:`, `$collapsed_sec:`, `$shared_data:`)
+    // and compiler/assembler labels (`.L*`, `l_anon.*`, `DW.ref.*`, `GCC_except_table*`) are
+    // excluded from cross-unit bridging (preserving dotted `#[export_name = "a.b"]` exports).
     sym.is_empty()
         || sym.starts_with('$')
-        || sym.contains('.')
+        || sym.starts_with(".L")
+        || sym.starts_with("l_anon.")
+        || sym.starts_with("L_anon.")
+        || sym.starts_with("DW.ref.")
         || sym.starts_with("GCC_except_table")
 }
 
@@ -62,12 +65,23 @@ pub fn is_pinned_node(
     node: &Cgr1Node,
     ws_crate_idents: &BTreeSet<String>,
     cross_unit_syms: &BTreeSet<String>,
+    extra_pinned_bridges: &BTreeSet<[u8; 16]>,
 ) -> bool {
     if (node.flags & PIN_FLAGS_MASK) != 0 {
         return true;
     }
-    if !node.sym_key.is_empty() && cross_unit_syms.contains(&node.sym_key) {
+    if node.bridge_id != [0u8; 16] {
         return true;
+    }
+    if !node.sym_key.is_empty() {
+        if cross_unit_syms.contains(&node.sym_key) {
+            return true;
+        }
+        if !extra_pinned_bridges.is_empty()
+            && extra_pinned_bridges.contains(&blake3_bridge_id(&node.sym_key))
+        {
+            return true;
+        }
     }
     if !node.demangled_path.is_empty() {
         return ws_crate_idents
@@ -83,7 +97,10 @@ pub fn compute_cross_unit_symbols(shards: &[Cgr1Shard]) -> BTreeSet<String> {
     for shard in shards {
         let mut seen_in_shard: BTreeSet<&str> = BTreeSet::new();
         for node in &shard.nodes {
-            if !node.sym_key.is_empty() && seen_in_shard.insert(node.sym_key.as_str()) {
+            if !node.sym_key.is_empty()
+                && !is_synthetic_or_runtime_raw(&node.sym_key)
+                && seen_in_shard.insert(node.sym_key.as_str())
+            {
                 *counts.entry(node.sym_key.as_str()).or_insert(0) += 1;
             }
         }
@@ -171,11 +188,21 @@ fn eliminate_vertices(
 }
 
 /// Contracts a single shard while preserving 100% reachability between all pinned nodes.
-/// Surviving nodes are sorted by `(demangled_path, sym_key)` for optimal prefix sharing.
+/// Stamps `bridge_id` on every pinned linkable symbol before clearing `sym_key` so shards remain
+/// algebraically composable under partial PR splicing.
 pub fn contract_single_shard(
     shard: Cgr1Shard,
     ws_crate_idents: &BTreeSet<String>,
     cross_unit_syms: &BTreeSet<String>,
+) -> Cgr1Shard {
+    contract_single_shard_with_bridges(shard, ws_crate_idents, cross_unit_syms, &BTreeSet::new())
+}
+
+pub fn contract_single_shard_with_bridges(
+    shard: Cgr1Shard,
+    ws_crate_idents: &BTreeSet<String>,
+    cross_unit_syms: &BTreeSet<String>,
+    extra_pinned_bridges: &BTreeSet<[u8; 16]>,
 ) -> Cgr1Shard {
     let n = shard.nodes.len();
     if n == 0 {
@@ -184,7 +211,7 @@ pub fn contract_single_shard(
     let pinned: Vec<bool> = shard
         .nodes
         .iter()
-        .map(|node| is_pinned_node(node, ws_crate_idents, cross_unit_syms))
+        .map(|node| is_pinned_node(node, ws_crate_idents, cross_unit_syms, extra_pinned_bridges))
         .collect();
 
     let mut out_adj: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
@@ -225,9 +252,14 @@ pub fn contract_single_shard(
                 node.sym_key.clear();
                 node.bridge_id = [0u8; 16];
             } else {
-                // Stamp 128-bit BLAKE3 bridge_id ONLY for cross-unit symbols; strip verbose
-                // mangled `sym_key` when `demangled_path` is present to cut wire size ~5x.
-                if !node.sym_key.is_empty() && cross_unit_syms.contains(&node.sym_key) {
+                // Always stamp 128-bit BLAKE3 bridge_id on every pinned linkable symbol BEFORE
+                // clearing verbose `sym_key` so partial PR splices NEVER break cross-unit bridges.
+                if node.bridge_id == [0u8; 16]
+                    && !node.sym_key.is_empty()
+                    && (!is_synthetic_or_runtime_raw(&node.sym_key)
+                        || cross_unit_syms.contains(&node.sym_key)
+                        || extra_pinned_bridges.contains(&blake3_bridge_id(&node.sym_key)))
+                {
                     node.bridge_id = blake3_bridge_id(&node.sym_key);
                 }
                 if !node.demangled_path.is_empty() {
@@ -262,9 +294,26 @@ pub fn contract_workspace_shards(
     shards: Vec<Cgr1Shard>,
     ws_crate_idents: &BTreeSet<String>,
 ) -> Vec<Cgr1Shard> {
+    contract_workspace_shards_with_bridges(shards, ws_crate_idents, &BTreeSet::new())
+}
+
+/// Contracts shards while also pinning any node matching a retained shard's `bridge_id`
+/// (used by `splice_cgr1_archive` so partial PR splices preserve 100% of cross-unit edges).
+pub fn contract_workspace_shards_with_bridges(
+    shards: Vec<Cgr1Shard>,
+    ws_crate_idents: &BTreeSet<String>,
+    extra_pinned_bridges: &BTreeSet<[u8; 16]>,
+) -> Vec<Cgr1Shard> {
     let cross_unit_syms = compute_cross_unit_symbols(&shards);
     shards
         .into_iter()
-        .map(|s| contract_single_shard(s, ws_crate_idents, &cross_unit_syms))
+        .map(|s| {
+            contract_single_shard_with_bridges(
+                s,
+                ws_crate_idents,
+                &cross_unit_syms,
+                extra_pinned_bridges,
+            )
+        })
         .collect()
 }

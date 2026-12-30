@@ -136,6 +136,11 @@ fn git_cat_file_batch(root: &Path, keys: &[(String, String)]) -> BTreeMap<(Strin
     out_map
 }
 
+struct CachedFp {
+    fp: FileFingerprint,
+    has_span_macro: bool,
+}
+
 /// Reusable `CGR1` query session for `git-mq` batches and CI shadow checks.
 /// Opens the archive ONCE (single fd + persistent shard cache), computes `build_digest` ONCE,
 /// reads Git blobs via `git cat-file --batch`, and caches `SourceFingerprint`s across diffs.
@@ -144,7 +149,7 @@ pub struct Cgr1QuerySession {
     pub archive: Cgr1Archive,
     build_digest: [u8; 32],
     drift_cache: BTreeMap<String, Vec<Cgr1DiffEntry>>,
-    fp_cache: BTreeMap<(String, String), Option<FileFingerprint>>,
+    fp_cache: BTreeMap<(String, String), Option<CachedFp>>,
 }
 
 impl Cgr1QuerySession {
@@ -187,12 +192,42 @@ impl Cgr1QuerySession {
         needed.sort();
         needed.dedup();
         let blobs = git_cat_file_batch(&self.root, &needed);
+fn source_has_macro_call(src: &str, name: &str) -> bool {
+    if !src.contains(name) {
+        return false;
+    }
+    let Ok(ts) = src.parse::<proc_macro2::TokenStream>() else {
+        return true;
+    };
+    fn walk(stream: proc_macro2::TokenStream, name: &str) -> bool {
+        let tts: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
+        for (i, tt) in tts.iter().enumerate() {
+            match tt {
+                proc_macro2::TokenTree::Ident(id)
+                    if {
+                        let s = id.to_string();
+                        s.strip_prefix("r#").unwrap_or(&s) == name
+                    } && matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!') =>
+                {
+                    return true;
+                }
+                proc_macro2::TokenTree::Group(g) if walk(g.stream(), name) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+    walk(ts, name)
+}
+
         for key in needed {
-            let fp = blobs
-                .get(&key)
-                .and_then(|opt| opt.as_deref())
-                .and_then(|src| fingerprint_source(src).ok());
-            self.fp_cache.insert(key, fp);
+            let entry = blobs.get(&key).and_then(|opt| opt.as_deref()).and_then(|src| {
+                let fp = fingerprint_source(src).ok()?;
+                let has_span_macro =
+                    source_has_macro_call(src, "line") || source_has_macro_call(src, "column");
+                Some(CachedFp { fp, has_span_macro })
+            });
+            self.fp_cache.insert(key, entry);
         }
     }
 
@@ -217,36 +252,51 @@ impl Cgr1QuerySession {
             }
             let k_old = (base_sha.to_string(), rel.clone());
             let k_new = (head_sha.to_string(), rel.clone());
-            let (Some(Some(old_fp)), Some(Some(new_fp))) =
+            let (Some(Some(old_c)), Some(Some(new_c))) =
                 (self.fp_cache.get(&k_old), self.fp_cache.get(&k_new))
             else {
                 all_body_only = false;
                 all_test_only = false;
                 break;
             };
-            if old_fp.external_refs_hash != new_fp.external_refs_hash {
+            let (old_fp, new_fp) = (&old_c.fp, &new_c.fp);
+            if old_fp.external_refs_hash != new_fp.external_refs_hash
+                || old_c.has_span_macro
+                || new_c.has_span_macro
+            {
                 has_opaque_macro_edit = true;
             }
-            let owner_crates: BTreeSet<String> = self
+            let owner_units: Vec<(crate::cgr1::Cgr1TargetKind, String, String)> = self
                 .archive
                 .dir
                 .find_input_units(rel)
                 .map(|uids| {
                     uids.iter()
-                        .map(|&u| self.archive.dir.units[u as usize].crate_name.clone())
+                        .map(|&u| {
+                            let ud = &self.archive.dir.units[u as usize];
+                            (ud.target_kind, ud.crate_name.clone(), ud.target_name.clone())
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
+            let owner_crates: BTreeSet<String> = owner_units
+                .iter()
+                .map(|(_, c, _)| c.clone())
+                .collect();
 
             match evaluate_gate(old_fp, new_fp) {
                 GateDecision::BodyOnly { changed_fns } => {
                     all_test_only = false;
                     for f in changed_fns {
-                        if owner_crates.is_empty() {
+                        if owner_units.is_empty() {
                             edited_symbols.push(f);
                         } else {
-                            for c in &owner_crates {
-                                edited_symbols.push(qualified_symbol_for_file(rel, c, &f));
+                            let mut seen = BTreeSet::new();
+                            for (tkind, cname, tname) in &owner_units {
+                                let q = qualified_symbol_for_unit_file(rel, *tkind, cname, tname, &f);
+                                if seen.insert(q.clone()) {
+                                    edited_symbols.push(q);
+                                }
                             }
                         }
                     }
@@ -254,12 +304,18 @@ impl Cgr1QuerySession {
                 GateDecision::TestOnly { changed_tests } => {
                     all_body_only = false;
                     for t in changed_tests {
-                        if owner_crates.is_empty() {
+                        if owner_units.is_empty() {
                             edited_symbols.push(t.clone());
                             edited_tests.push((String::new(), t));
                         } else {
+                            let mut seen = BTreeSet::new();
+                            for (tkind, cname, tname) in &owner_units {
+                                let q = qualified_symbol_for_unit_file(rel, *tkind, cname, tname, &t);
+                                if seen.insert(q.clone()) {
+                                    edited_symbols.push(q);
+                                }
+                            }
                             for c in &owner_crates {
-                                edited_symbols.push(qualified_symbol_for_file(rel, c, &t));
                                 edited_tests.push((c.clone(), t.clone()));
                             }
                         }
@@ -390,21 +446,74 @@ pub fn read_tree_diff_entries(
     Ok(res)
 }
 
-fn qualified_symbol_for_file(rel: &str, crate_name: &str, fn_name: &str) -> String {
-    let crate_ident = crate_name.replace('-', "_");
-    let after_src = rel
-        .split_once("/src/")
-        .map(|(_, r)| r)
-        .or_else(|| rel.strip_prefix("src/"));
-    let Some(sub) = after_src else {
-        return format!("{crate_ident}::{fn_name}");
-    };
+fn qualified_symbol_for_unit_file(
+    rel: &str,
+    tkind: crate::cgr1::Cgr1TargetKind,
+    crate_name: &str,
+    target_name: &str,
+    fn_name: &str,
+) -> String {
+    match tkind {
+        crate::cgr1::Cgr1TargetKind::Integration | crate::cgr1::Cgr1TargetKind::CustomHarness => {
+            let root_ident = target_name.replace('-', "_");
+            let after_tests = rel
+                .split_once("/tests/")
+                .map(|(_, r)| r)
+                .or_else(|| rel.strip_prefix("tests/"));
+            let Some(sub) = after_tests else {
+                return format!("{root_ident}::{fn_name}");
+            };
+            let direct = format!("{target_name}.rs");
+            if sub == direct {
+                return format!("{root_ident}::{fn_name}");
+            }
+            let dir_prefix = format!("{target_name}/");
+            let inner = sub.strip_prefix(&dir_prefix).unwrap_or(sub);
+            qualify_subpath(&root_ident, inner, fn_name, true)
+        }
+        crate::cgr1::Cgr1TargetKind::Bin | crate::cgr1::Cgr1TargetKind::BinTest => {
+            let root_ident = target_name.replace('-', "_");
+            let after_src = rel
+                .split_once("/src/")
+                .map(|(_, r)| r)
+                .or_else(|| rel.strip_prefix("src/"));
+            let Some(sub) = after_src else {
+                return format!("{root_ident}::{fn_name}");
+            };
+            let bin_file = format!("bin/{target_name}.rs");
+            if sub == "main.rs" || sub == bin_file {
+                return format!("{root_ident}::{fn_name}");
+            }
+            let bin_dir = format!("bin/{target_name}/");
+            let inner = sub.strip_prefix(&bin_dir).unwrap_or(sub);
+            qualify_subpath(&root_ident, inner, fn_name, true)
+        }
+        crate::cgr1::Cgr1TargetKind::Lib | crate::cgr1::Cgr1TargetKind::LibRlib => {
+            let crate_ident = crate_name.replace('-', "_");
+            let after_src = rel
+                .split_once("/src/")
+                .map(|(_, r)| r)
+                .or_else(|| rel.strip_prefix("src/"));
+            let Some(sub) = after_src else {
+                return format!("{crate_ident}::{fn_name}");
+            };
+            qualify_subpath(&crate_ident, sub, fn_name, false)
+        }
+    }
+}
+
+fn qualify_subpath(root_ident: &str, sub: &str, fn_name: &str, is_main_root: bool) -> String {
     let comps: Vec<&str> = sub.split('/').filter(|c| !c.is_empty()).collect();
-    let mut parts: Vec<&str> = vec![crate_ident.as_str()];
+    let mut parts: Vec<&str> = vec![root_ident];
     for (i, c) in comps.iter().enumerate() {
         if i + 1 == comps.len() {
             let stem = c.strip_suffix(".rs").unwrap_or(c);
-            if stem != "mod" && !(comps.len() == 1 && (stem == "lib" || stem == "main")) {
+            let is_root_stem = if is_main_root {
+                comps.len() == 1 && stem == "main"
+            } else {
+                comps.len() == 1 && stem == "lib"
+            };
+            if stem != "mod" && !is_root_stem {
                 parts.push(stem);
             }
         } else {

@@ -90,7 +90,7 @@ pub fn compute_cgr1_build_digest(root: &Path, profile: &str, rustflags: &str) ->
         .unwrap_or_default();
     let lock = fs::read(root.join("Cargo.lock")).unwrap_or_default();
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"CGR1_BUILD_DIGEST_V1\0");
+    hasher.update(b"CGR1_BUILD_DIGEST_V2\0");
     hasher.update(rustc_vv.as_bytes());
     hasher.update(b"\0");
     hasher.update(profile.as_bytes());
@@ -257,49 +257,53 @@ use super::scan::{
     normalize_rel, parse_list_terse, scan_file_for_data_includes_and_bins,
 };
 
-fn matches_candidate_path(stripped: &str, candidate: &str) -> bool {
-    if stripped == candidate {
-        return true;
+fn unit_rust_crate_ident(kind: Cgr1TargetKind, crate_name: &str, target_name: &str) -> String {
+    match kind {
+        Cgr1TargetKind::Lib | Cgr1TargetKind::LibRlib => crate_name.replace('-', "_"),
+        Cgr1TargetKind::Integration
+        | Cgr1TargetKind::CustomHarness
+        | Cgr1TargetKind::Bin
+        | Cgr1TargetKind::BinTest => target_name.replace('-', "_"),
     }
-    if let Some(prefix) = stripped.strip_suffix(candidate)
-        && prefix.ends_with("::")
-    {
-        return true;
-    }
-    if let Some(pos) = stripped.find(candidate) {
-        let after = &stripped[pos + candidate.len()..];
-        let before_ok = pos == 0 || stripped[..pos].ends_with("::");
-        if before_ok && after.starts_with("::") {
-            return true;
-        }
-    }
-    false
 }
 
-fn match_listed_test_for_demangled(demangled: &str, crate_name: &str, listed: &[String]) -> Option<String> {
+fn match_listed_test_for_demangled(
+    demangled: &str,
+    target_crate_ident: &str,
+    listed: &[String],
+) -> Option<String> {
     if demangled.is_empty() || listed.is_empty() {
         return None;
     }
-    let crate_ident = crate_name.replace('-', "_");
+    // Require the demangled path to belong strictly to THIS unit's Rust crate root so a symbol
+    // from another linked crate (`other::t1`) or an unrelated module (`sub::t1`) can NEVER bind
+    // to a listed test (`t1`) and falsely satisfy `all_listed_bound`.
     let stripped = demangled
-        .strip_prefix(&crate_ident)
-        .and_then(|s| s.strip_prefix("::"))
-        .unwrap_or(demangled);
+        .strip_prefix(target_crate_ident)
+        .and_then(|s| s.strip_prefix("::"))?;
     if listed
         .binary_search_by(|t| t.as_bytes().cmp(stripped.as_bytes()))
         .is_ok()
     {
         return Some(stripped.to_string());
     }
-    listed
-        .iter()
-        .find(|cand| matches_candidate_path(stripped, cand))
-        .cloned()
+    // Also bind closures/nested descriptors directly inside the test (`<test>::{{closure}}`, `<test>::0`),
+    // preferring the longest exact prefix match.
+    let mut best: Option<&str> = None;
+    for cand in listed {
+        if let Some(rest) = stripped.strip_prefix(cand.as_str())
+            && rest.starts_with("::")
+            && best.is_none_or(|b| cand.len() > b.len())
+        {
+            best = Some(cand.as_str());
+        }
+    }
+    best.map(str::to_string)
 }
 
 fn build_shard_from_graph(
     unit_key: &str,
-    crate_name: &str,
+    target_crate_ident: &str,
     reloc_graph: ObjRelocGraph,
     complete: bool,
     listed_tests: Vec<String>,
@@ -322,7 +326,7 @@ fn build_shard_from_graph(
     for sym in &sym_list {
         let mut flags = reloc_graph.defined_symbols.get(sym).copied().unwrap_or(0);
         let demangled = demangle_rust_path(sym).unwrap_or_default();
-        let test_name = match_listed_test_for_demangled(&demangled, crate_name, &listed_tests)
+        let test_name = match_listed_test_for_demangled(&demangled, target_crate_ident, &listed_tests)
             .unwrap_or_default();
         if !test_name.is_empty() {
             flags |= NODE_FLAG_TEST;
@@ -389,15 +393,17 @@ pub fn prepare_live_capture(
     let _ = fs::remove_dir_all(&tmp_dir);
     let cap_dir = tmp_dir.join("caps");
     fs::create_dir_all(&cap_dir).map_err(|e| format!("create capture dir: {e}"))?;
-    let link_shim = write_linker_shim(&tmp_dir, carnage_bin)?;
-    let rustc_shim = write_rustc_wrapper_shim(&tmp_dir, carnage_bin)?;
     let target_dir = env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("target"));
-    let target_prefix = fs::canonicalize(&target_dir)
-        .unwrap_or(target_dir)
-        .to_string_lossy()
-        .into_owned();
+    fs::create_dir_all(&target_dir).map_err(|e| format!("create target dir: {e}"))?;
+    let canon_target = fs::canonicalize(&target_dir).unwrap_or(target_dir);
+    // Keep wrapper shim paths deterministic across runs so Cargo's `-C metadata` / Rust v0 crate
+    // disambiguators (and `ws-seed` + PR splice `bridge_id`s!) remain 100% stable.
+    let shim_dir = canon_target.join(".carnage-cgr1-shims");
+    let link_shim = write_linker_shim(&shim_dir, carnage_bin)?;
+    let rustc_shim = write_rustc_wrapper_shim(&shim_dir, carnage_bin)?;
+    let target_prefix = canon_target.to_string_lossy().into_owned();
     Ok(Cgr1LiveCaptureSession {
         tmp_dir,
         cap_dir,
@@ -505,20 +511,72 @@ pub fn splice_cgr1_archive(
     if has_excluded {
         return Err("splice refused on excluded local path dependency".into());
     }
-    let (fresh_dir, fresh_shards) =
-        assemble_cgr1(&root, &ws_graph, captured_units, &captures, false);
-    drop(session);
+    let base_unit_idx: BTreeMap<String, usize> = base_arch
+        .dir
+        .units
+        .iter()
+        .enumerate()
+        .map(|(i, u)| (u.unit_key.clone(), i))
+        .collect();
+    for ukey in captured_units.keys() {
+        if !base_unit_idx.contains_key(ukey) {
+            return Err(format!("splice refused: new unit `{ukey}` absent from base archive"));
+        }
+    }
+    let replaced_uids: BTreeSet<usize> = captured_units
+        .keys()
+        .filter_map(|k| base_unit_idx.get(k).copied())
+        .collect();
+    let base_bin_names: BTreeSet<String> = base_arch
+        .dir
+        .units
+        .iter()
+        .filter(|u| u.target_kind == Cgr1TargetKind::Bin)
+        .map(|u| u.target_name.clone())
+        .collect();
+    // Load all retained shards first and collect every non-zero `bridge_id` so contraction of the
+    // fresh shards preserves 100% of cross-unit bridges (including non-workspace std/dep helpers).
+    let mut retained_shards: BTreeMap<usize, Cgr1Shard> = BTreeMap::new();
+    let mut retained_bridges: BTreeSet<[u8; 16]> = BTreeSet::new();
+    for uid in 0..base_arch.dir.units.len() {
+        if !replaced_uids.contains(&uid) {
+            let orig = base_arch.load_shard(uid as u32)?.clone();
+            for n in &orig.nodes {
+                if n.bridge_id != [0u8; 16] {
+                    retained_bridges.insert(n.bridge_id);
+                } else if !n.sym_key.is_empty() {
+                    retained_bridges.insert(crate::cgr1::wire::blake3_bridge_id(&n.sym_key));
+                }
+            }
+            retained_shards.insert(uid, orig);
+        }
+    }
 
-    let fresh_map: BTreeMap<&str, (&Cgr1UnitDir, &Cgr1Shard)> = fresh_dir
+    let (fresh_dir, fresh_shards) = assemble_cgr1_with_context(
+        &root,
+        &ws_graph,
+        captured_units,
+        &captures,
+        false,
+        &base_bin_names,
+        &retained_bridges,
+    );
+    drop(session);
+    if fresh_dir.feature_unification_unsafe {
+        return Err("splice refused: feature unification became unsafe".into());
+    }
+
+    let fresh_map: BTreeMap<&str, (usize, &Cgr1UnitDir, &Cgr1Shard)> = fresh_dir
         .units
         .iter()
         .zip(fresh_shards.iter())
-        .map(|(u, s)| (u.unit_key.as_str(), (u, s)))
+        .enumerate()
+        .map(|(fuid, (u, s))| (u.unit_key.as_str(), (fuid, u, s)))
         .collect();
 
     for &uid in &required_uids {
         let ukey = base_arch.dir.units[uid as usize].unit_key.as_str();
-        let Some((_, fshard)) = fresh_map.get(ukey) else {
+        let Some((_, _, fshard)) = fresh_map.get(ukey) else {
             return Err(format!("splice missing freshly compiled owning unit `{ukey}`"));
         };
         if !fshard.unit_complete {
@@ -528,16 +586,91 @@ pub fn splice_cgr1_archive(
 
     let mut merged_dir = base_arch.dir.clone();
     let mut merged_shards = Vec::with_capacity(merged_dir.units.len());
+    let mut fuid_to_merged: BTreeMap<u32, u32> = BTreeMap::new();
     for uid in 0..merged_dir.units.len() {
         let ukey = merged_dir.units[uid].unit_key.clone();
-        if let Some((fu, fs_shard)) = fresh_map.get(ukey.as_str()) {
+        if let Some(&(fuid, fu, fs_shard)) = fresh_map.get(ukey.as_str()) {
+            // Fail-closed disambiguator-drift guard: every cross-unit `bridge_id` shared between
+            // the old base shard and any retained shard MUST still exist in `fs_shard` (catches
+            // `CARGO_INCREMENTAL` or `-C metadata` crate-disambiguator drift immediately).
+            let old_shard = base_arch.load_shard(uid as u32)?;
+            let fresh_bridges: BTreeSet<[u8; 16]> = fs_shard
+                .nodes
+                .iter()
+                .filter_map(|n| {
+                    if n.bridge_id != [0u8; 16] {
+                        Some(n.bridge_id)
+                    } else if !n.sym_key.is_empty() {
+                        Some(crate::cgr1::wire::blake3_bridge_id(&n.sym_key))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for n in &old_shard.nodes {
+                let bid = if n.bridge_id != [0u8; 16] {
+                    Some(n.bridge_id)
+                } else if !n.sym_key.is_empty() {
+                    Some(crate::cgr1::wire::blake3_bridge_id(&n.sym_key))
+                } else {
+                    None
+                };
+                if let Some(b) = bid
+                    && retained_bridges.contains(&b)
+                    && !fresh_bridges.contains(&b)
+                {
+                    return Err(format!(
+                        "splice bridge_id drift in `{ukey}` (e.g. CARGO_INCREMENTAL/metadata mismatch)"
+                    ));
+                }
+            }
             merged_dir.units[uid].flags = fu.flags;
-            merged_shards.push((*fs_shard).clone());
+            merged_dir.units[uid].target_kind = fu.target_kind;
+            merged_dir.units[uid].inputs = fu.inputs.clone();
+            fuid_to_merged.insert(fuid as u32, uid as u32);
+            merged_shards.push(fs_shard.clone());
         } else {
-            let orig = base_arch.load_shard(uid as u32)?.clone();
+            let orig = retained_shards
+                .remove(&uid)
+                .ok_or_else(|| format!("splice missing retained shard {uid}"))?;
             merged_shards.push(orig);
         }
     }
+    // Rebuild directory inverted input index (`all_inputs` + `input_to_units`) and
+    // `bin_to_consumers` cleanly from retained + fresh units so newly added `include_str!` or
+    // `current_exe()` / `CARGO_BIN_EXE_*` references in spliced units are never lost.
+    let mut merged_input_map: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    for (uid, u) in merged_dir.units.iter().enumerate() {
+        for (p, _) in &u.inputs {
+            merged_input_map.entry(p.clone()).or_default().insert(uid as u32);
+        }
+    }
+    merged_dir.all_inputs = merged_input_map.keys().cloned().collect();
+    let merged_input_adj: Vec<Vec<u32>> = merged_input_map
+        .into_values()
+        .map(|s| s.into_iter().collect())
+        .collect();
+    merged_dir.input_to_units = Csr::from_adj(&merged_input_adj);
+
+    let mut merged_bins: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    for (bname, consumers) in &base_arch.dir.bin_to_consumers {
+        for &cuid in consumers {
+            if !replaced_uids.contains(&(cuid as usize)) {
+                merged_bins.entry(bname.clone()).or_default().insert(cuid);
+            }
+        }
+    }
+    for (bname, consumers) in &fresh_dir.bin_to_consumers {
+        for &fuid in consumers {
+            if let Some(&muid) = fuid_to_merged.get(&fuid) {
+                merged_bins.entry(bname.clone()).or_default().insert(muid);
+            }
+        }
+    }
+    merged_dir.bin_to_consumers = merged_bins
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect();
 
     let total_nodes: usize = merged_shards.iter().map(|s| s.nodes.len()).sum();
     let total_edges: usize = merged_shards.iter().map(|s| s.rev_edges.edges.len()).sum();
@@ -907,11 +1040,31 @@ fn assemble_cgr1(
     captures: &CapturesIndex,
     has_excluded_local_dep: bool,
 ) -> (Cgr1Directory, Vec<Cgr1Shard>) {
+    assemble_cgr1_with_context(
+        root,
+        ws_graph,
+        captured_units,
+        captures,
+        has_excluded_local_dep,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )
+}
+
+fn assemble_cgr1_with_context(
+    root: &Path,
+    ws_graph: &WorkspaceGraph,
+    captured_units: BTreeMap<String, CapturedUnit>,
+    captures: &CapturesIndex,
+    has_excluded_local_dep: bool,
+    extra_bin_names: &BTreeSet<String>,
+    extra_pinned_bridges: &BTreeSet<[u8; 16]>,
+) -> (Cgr1Directory, Vec<Cgr1Shard>) {
     let unit_list: Vec<CapturedUnit> = captured_units.into_values().collect();
     let n_units = unit_list.len();
     let mut crate_to_uids: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     let mut crates_with_rlib: BTreeSet<String> = BTreeSet::new();
-    let mut all_bin_names: BTreeSet<String> = BTreeSet::new();
+    let mut all_bin_names: BTreeSet<String> = extra_bin_names.clone();
     for (uid, cu) in unit_list.iter().enumerate() {
         crate_to_uids
             .entry(cu.crate_name.clone())
@@ -966,13 +1119,16 @@ fn assemble_cgr1(
             for dep in parsed.files {
                 let abs = if dep.is_absolute() { dep } else { root.join(dep) };
                 if let Some(rel) = normalize_rel(root, &abs) {
+                    let is_rs = abs.extension().and_then(|e| e.to_str()) == Some("rs");
                     let role = if cu.is_build_script || rel == "build.rs" || rel.ends_with("/build.rs") {
                         Cgr1InputRole::BuildScript
+                    } else if !is_rs {
+                        Cgr1InputRole::IncludedData
                     } else {
                         Cgr1InputRole::Source
                     };
                     inputs_role.insert(rel, role);
-                    if abs.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    if is_rs {
                         scan_file_for_data_includes_and_bins(
                             root,
                             &abs,
@@ -1071,9 +1227,10 @@ fn assemble_cgr1(
             complete = false;
         }
         let had_shared = reloc_graph.had_shared_section;
+        let target_crate_ident = unit_rust_crate_ident(target_kind, &cu.crate_name, &cu.target_name);
         let shard = build_shard_from_graph(
             &cu.unit_key,
-            &cu.crate_name,
+            &target_crate_ident,
             reloc_graph,
             complete,
             listed_tests,
@@ -1162,12 +1319,19 @@ fn assemble_cgr1(
                 && ws_graph.has_skipped_feature_unification(&closure)
         });
 
-    let ws_crate_idents: BTreeSet<String> = ws_graph
+    let mut ws_crate_idents: BTreeSet<String> = ws_graph
         .members
         .iter()
         .map(|m| m.replace('-', "_"))
         .collect();
-    let shards = crate::cgr1::contract::contract_workspace_shards(shards, &ws_crate_idents);
+    for u in &units {
+        ws_crate_idents.insert(unit_rust_crate_ident(u.target_kind, &u.crate_name, &u.target_name));
+    }
+    let shards = crate::cgr1::contract::contract_workspace_shards_with_bridges(
+        shards,
+        &ws_crate_idents,
+        extra_pinned_bridges,
+    );
 
     let dir = Cgr1Directory {
         units,

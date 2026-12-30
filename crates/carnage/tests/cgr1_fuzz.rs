@@ -870,3 +870,111 @@ fn fuzz_04_graph_contraction_exact_reachability_equivalence_1000_graphs() {
         "expected >2x node contraction across 1,000 graphs: before={total_nodes_before} after={total_nodes_after}"
     );
 }
+
+/// 500 random multi-unit workspaces testing **partial PR shard contraction + splice** equivalence:
+/// contracts a random subset of units in isolation (supplying only retained shards' `bridge_id`s),
+/// splices them into the base contracted archive, and proves 100% reachability equivalence against
+/// the uncontracted full-workspace oracle (regression lock for Gap #10).
+#[test]
+fn fuzz_05_partial_splice_contraction_equivalence() {
+    let mut rng = Rng::new(0x5B11_CE50_C0DE_1234);
+    let build_digest = [88u8; 32];
+
+    for case in 0..500usize {
+        let ws = generate_random_workspace(&mut rng, true);
+        let n_units = ws.shards.len();
+        let base_contracted = contract_workspace_shards(ws.shards.clone(), &ws.ws_idents);
+
+        // Pick a non-empty strict subset of units to re-contract and splice (at least 1 replaced).
+        let mut replaced = vec![false; n_units];
+        let first_pick = rng.gen_range(n_units);
+        replaced[first_pick] = true;
+        for (i, flag) in replaced.iter_mut().enumerate() {
+            if i != first_pick && rng.gen_bool(40) {
+                *flag = true;
+            }
+        }
+
+        // Collect bridge_ids from all RETAINED base shards (mirrors `splice_cgr1_archive`).
+        let mut retained_bridges: BTreeSet<[u8; 16]> = BTreeSet::new();
+        for (uid, shard) in base_contracted.iter().enumerate() {
+            if !replaced[uid] {
+                for n in &shard.nodes {
+                    if n.bridge_id != [0u8; 16] {
+                        retained_bridges.insert(n.bridge_id);
+                    } else if !n.sym_key.is_empty() {
+                        retained_bridges.insert(blake3_bridge_id(&n.sym_key));
+                    }
+                }
+            }
+        }
+
+        // Contract ONLY the replaced raw shards in isolation with `retained_bridges`!
+        let fresh_raw: Vec<Cgr1Shard> = ws
+            .shards
+            .iter()
+            .enumerate()
+            .filter(|(uid, _)| replaced[*uid])
+            .map(|(_, s)| s.clone())
+            .collect();
+        let fresh_contracted = carnage::cgr1::contract::contract_workspace_shards_with_bridges(
+            fresh_raw,
+            &ws.ws_idents,
+            &retained_bridges,
+        );
+
+        let mut fresh_it = fresh_contracted.into_iter();
+        let mut spliced_shards = Vec::with_capacity(n_units);
+        for (uid, base_sh) in base_contracted.into_iter().enumerate() {
+            if replaced[uid] {
+                spliced_shards.push(fresh_it.next().unwrap());
+            } else {
+                spliced_shards.push(base_sh);
+            }
+        }
+
+        let raw_full = encode_cgr1_archive("s0", build_digest, ws.dir.clone(), &ws.shards)
+            .expect("encode full");
+        let raw_spliced = encode_cgr1_archive("s0", build_digest, ws.dir.clone(), &spliced_shards)
+            .expect("encode spliced");
+
+        for _ in 0..3 {
+            let pick = rng.gen_range(ws.editable_fns.len());
+            let (_, _, edited_sym, edited_file) = ws.editable_fns[pick].clone();
+            let req = Cgr1EvalRequest {
+                expected_baseline_sha: "s0".into(),
+                expected_build_digest: build_digest,
+                drift_changes: vec![],
+                pr_changes: vec![Cgr1DiffEntry {
+                    status: "M".into(),
+                    path: edited_file,
+                }],
+                edit_summary: Cgr1EditSummary {
+                    body_only_verified: true,
+                    test_only_verified: false,
+                    edited_symbols: vec![edited_sym.clone()],
+                    edited_tests: vec![],
+                    has_opaque_macro_edit: false,
+                },
+            };
+            let mut a_full = Cgr1Archive::from_bytes(raw_full.clone()).unwrap();
+            let mut a_spl = Cgr1Archive::from_bytes(raw_spliced.clone()).unwrap();
+            let r_full = evaluate_cgr1(&mut a_full, &req);
+            let r_spl = evaluate_cgr1(&mut a_spl, &req);
+
+            let norm = |d: Cgr1Decision| -> Vec<String> {
+                match d {
+                    Cgr1Decision::Full { .. } => vec!["full".into()],
+                    Cgr1Decision::NoTargets => vec![],
+                    Cgr1Decision::Narrow { targets, .. }
+                    | Cgr1Decision::ScopedUnits { targets, .. } => targets,
+                }
+            };
+            assert_eq!(
+                norm(r_spl.decision),
+                norm(r_full.decision),
+                "splice case {case} edit `{edited_sym}` diverged from full uncontracted oracle!"
+            );
+        }
+    }
+}
