@@ -7,8 +7,9 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::process::Command;
+
+use blood_examples::bench_cmd::{find_carnage, percentile, run_status, time_cmd};
 
 struct OssTarget {
     name: &'static str,
@@ -43,41 +44,6 @@ const TARGETS: &[OssTarget] = &[
         fn_marker: "fn fastrand(&mut self) -> u32 {",
     },
 ];
-
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
-
-fn run_status(cmd: &mut Command) -> Result<(bool, f64), String> {
-    let t0 = Instant::now();
-    let status = cmd
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("failed to spawn: {e}"))?;
-    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    Ok((status.success(), ms))
-}
-
-fn time_cmd(cmd: &mut Command) -> Result<f64, String> {
-    let (ok, ms) = run_status(cmd)?;
-    if !ok {
-        return Err("command exited non-zero".to_string());
-    }
-    Ok(ms)
-}
-
-fn find_carnage() -> PathBuf {
-    let local = PathBuf::from("target/release/carnage");
-    if local.exists() {
-        return local;
-    }
-    PathBuf::from("carnage")
-}
 
 fn ensure_clone(target: &OssTarget) -> Result<PathBuf, String> {
     let oss_base = carnage::workspace::cache_base_dir().join("oss");
@@ -134,23 +100,27 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
     let brs = find_carnage();
 
     // 1. Cold check (clean target/ -> cargo check --workspace)
-    let _ = Command::new("cargo").arg("clean").current_dir(&ws).status();
+    let _ = run_status(Command::new("cargo").arg("clean").current_dir(&ws));
     let cold_cargo_ms = time_cmd(
         Command::new("cargo")
             .args(["check", "--workspace"])
             .current_dir(&ws),
-    )?;
+    )?
+    .ms;
 
     // 2. Warm 1-line fn body check
     let mut cargo_times = Vec::with_capacity(n);
     for i in 0..n {
         let mutated = inject_in_body(&orig, target.fn_marker, &format!("let _carnage_probe = {i}u32;"))?;
         fs::write(&file_path, &mutated).map_err(|e| e.to_string())?;
-        cargo_times.push(time_cmd(
-            Command::new("cargo")
-                .args(["check", "--workspace"])
-                .current_dir(&ws),
-        )?);
+        cargo_times.push(
+            time_cmd(
+                Command::new("cargo")
+                    .args(["check", "--workspace"])
+                    .current_dir(&ws),
+            )?
+            .ms,
+        );
     }
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
     cargo_times.sort_by(|a, b| a.total_cmp(b));
@@ -167,7 +137,7 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
             &format!("let _carnage_probe = {}u32;", i + 100),
         )?;
         fs::write(&file_path, &mutated).map_err(|e| e.to_string())?;
-        brs_times.push(time_cmd(Command::new(&brs).args(["check", "-w", ws_str]))?);
+        brs_times.push(time_cmd(Command::new(&brs).args(["check", "-w", ws_str]))?.ms);
     }
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
     brs_times.sort_by(|a, b| a.total_cmp(b));
@@ -179,11 +149,12 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
         Command::new("cargo")
             .args(["check", "--workspace"])
             .current_dir(&ws),
-    )?;
+    )?
+    .ms;
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
     let _ = time_cmd(Command::new(&brs).args(["check", "-w", ws_str]));
     fs::write(&file_path, &sig_mutated).map_err(|e| e.to_string())?;
-    let sig_carnage_ms = time_cmd(Command::new(&brs).args(["check", "-w", ws_str]))?;
+    let sig_carnage_ms = time_cmd(Command::new(&brs).args(["check", "-w", ws_str]))?.ms;
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
 
     // 4. Warm test (cargo test --workspace --no-run vs carnage test)
@@ -194,11 +165,12 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
     );
     let test_mutated = inject_in_body(&orig, target.fn_marker, "let _carnage_test_probe = 7u32;")?;
     fs::write(&file_path, &test_mutated).map_err(|e| e.to_string())?;
-    let (_, test_cargo_ms) = run_status(
+    let test_cargo_ms = run_status(
         Command::new("cargo")
             .args(["test", "--workspace", "--lib"])
             .current_dir(&ws),
-    )?;
+    )?
+    .ms;
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
 
     // Anti-troll check: inject a real type error inside the function body and assert carnage rejects it.
@@ -208,7 +180,7 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
         "let _carnage_type_err: u32 = \"not_a_u32\";",
     )?;
     fs::write(&file_path, &broken).map_err(|e| e.to_string())?;
-    let (broken_ok, _) = run_status(Command::new(&brs).args(["check", "-w", ws_str]))?;
+    let broken_ok = run_status(Command::new(&brs).args(["check", "-w", ws_str]))?.success;
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
     if broken_ok {
         return Err(format!("SOUNDNESS FAILURE: carnage accepted a body type error in {}", target.name));

@@ -14,91 +14,17 @@
 //!   cargo run --release --bin parity_bench -- [iterations=3] [--strict]
 
 use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::path::Path;
+use std::process::Command;
 
-struct RestoreGuard {
-    path: PathBuf,
-    orig: String,
-}
-
-impl RestoreGuard {
-    fn new(path: PathBuf) -> Result<Self, String> {
-        let orig = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        Ok(Self { path, orig })
-    }
-
-    fn write(&self, content: &str) -> Result<(), String> {
-        fs::write(&self.path, content).map_err(|e| format!("write {}: {e}", self.path.display()))
-    }
-
-    fn restore(&self) -> Result<(), String> {
-        self.write(&self.orig)
-    }
-}
-
-impl Drop for RestoreGuard {
-    fn drop(&mut self) {
-        let _ = fs::write(&self.path, &self.orig);
-    }
-}
-
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
-
-fn find_carnage() -> PathBuf {
-    if let Ok(p) = env::var("CARNAGE_BIN")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p);
-    }
-    if let Ok(exe) = env::current_exe() {
-        let sibling = exe.with_file_name("carnage");
-        if sibling.exists() {
-            return sibling;
-        }
-    }
-    let local = PathBuf::from("target/release/carnage");
-    if local.exists() {
-        return local;
-    }
-    PathBuf::from("carnage")
-}
+use blood_examples::bench_cmd::{RestoreGuard, find_carnage, must_replace, percentile, time_cmd};
 
 fn run_timed(cmd: &mut Command) -> Result<(f64, String), String> {
-    let t0 = Instant::now();
-    let out = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("spawn failed: {e}"))?;
-    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if !out.status.success() {
-        let tail: String = combined
-            .lines()
-            .rev()
-            .take(15)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Err(format!("command exited {:?}:\n{tail}", out.status.code()));
-    }
-    let mode = combined
+    let run = time_cmd(cmd)?;
+    let mode = run
+        .stdout
         .lines()
+        .chain(run.stderr.lines())
         .find_map(|l| {
             let start = l.find('[')?;
             let end = l[start + 1..].find(']')?;
@@ -109,18 +35,7 @@ fn run_timed(cmd: &mut Command) -> Result<(f64, String), String> {
             }
         })
         .unwrap_or_default();
-    Ok((ms, mode))
-}
-
-fn must_replace(orig: &str, needle: &str, replacement: &str) -> Result<String, String> {
-    if !orig.contains(needle) {
-        return Err(format!("mutation needle not found: {needle:?}"));
-    }
-    let out = orig.replacen(needle, replacement, 1);
-    if out == orig {
-        return Err(format!("mutation was a no-op for needle: {needle:?}"));
-    }
-    Ok(out)
+    Ok((run.ms, mode))
 }
 
 #[derive(Debug)]
@@ -209,7 +124,7 @@ fn run_suite(n: usize, strict: bool) -> Result<(), String> {
     let target = ws.join("crates/bench-core/src/lib.rs");
     let carnage = find_carnage();
     let guard = RestoreGuard::new(target)?;
-    let orig = guard.orig.clone();
+    let orig = guard.orig().to_string();
 
     // Warm both cargo and carnage completely before timing.
     run_timed(Command::new("cargo").args(["check", "--workspace"]).current_dir(ws))?;

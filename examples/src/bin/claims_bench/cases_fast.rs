@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use blood_examples::bench_cmd::run_checked_output;
 use carnage::gate::{GateDecision, evaluate_gate, fingerprint_source};
 
 use crate::{ClaimResult, HostFloor, measure_dynamic_read_gbs, round2, round3, temp_dir};
@@ -80,17 +81,11 @@ fn compute_inner(v: i64) -> i64 {
             fs::write(src_dir.join("lib.rs"), body).map_err(|e| e.to_string())?;
         }
 
-        let prime = Command::new("cargo")
-            .args(["check", "--workspace"])
-            .current_dir(&dir)
-            .output()
-            .map_err(|e| format!("cargo prime: {e}"))?;
-        if !prime.status.success() {
-            return Err(format!(
-                "cargo prime failed: {}",
-                String::from_utf8_lossy(&prime.stderr)
-            ));
-        }
+        run_checked_output(
+            Command::new("cargo")
+                .args(["check", "--workspace"])
+                .current_dir(&dir),
+        )?;
 
         let core_lib = dir.join("core_lib/src/lib.rs");
         let scratch_rmeta = dir.join("scratch_core.rmeta");
@@ -100,14 +95,11 @@ fn compute_inner(v: i64) -> i64 {
             let edited = generic_v1.replace("a + 7", &format!("a + {}", 10 + i));
             fs::write(&core_lib, edited).map_err(|e| e.to_string())?;
             let t0 = Instant::now();
-            let out = Command::new("cargo")
-                .args(["check", "--workspace"])
-                .current_dir(&dir)
-                .output()
-                .map_err(|e| format!("cargo check: {e}"))?;
-            if !out.status.success() {
-                return Err("cargo check failed".into());
-            }
+            run_checked_output(
+                Command::new("cargo")
+                    .args(["check", "--workspace"])
+                    .current_dir(&dir),
+            )?;
             if i > 0 {
                 full_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
             }
@@ -118,22 +110,19 @@ fn compute_inner(v: i64) -> i64 {
             let edited = concrete_v1.replace("a + 7", &format!("a + {}", 20 + i));
             fs::write(&core_lib, edited).map_err(|e| e.to_string())?;
             let t0 = Instant::now();
-            let out = Command::new("rustc")
-                .args([
-                    "--edition=2021",
-                    "--crate-name=core_lib",
-                    "--crate-type=lib",
-                    "--emit=metadata",
-                    "-o",
-                ])
-                .arg(&scratch_rmeta)
-                .arg(&core_lib)
-                .current_dir(&dir)
-                .output()
-                .map_err(|e| format!("rustc iso: {e}"))?;
-            if !out.status.success() {
-                return Err("isolated rustc check failed".into());
-            }
+            run_checked_output(
+                Command::new("rustc")
+                    .args([
+                        "--edition=2021",
+                        "--crate-name=core_lib",
+                        "--crate-type=lib",
+                        "--emit=metadata",
+                        "-o",
+                    ])
+                    .arg(&scratch_rmeta)
+                    .arg(&core_lib)
+                    .current_dir(&dir),
+            )?;
             if i > 0 {
                 iso_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
             }
@@ -285,35 +274,22 @@ fn count_panic_symbols_in_obj(dir: &Path, name: &str, src: &str) -> Result<usize
     let rs_path = dir.join(format!("{name}.rs"));
     let obj_path = dir.join(format!("{name}.o"));
     fs::write(&rs_path, src).map_err(|e| e.to_string())?;
-    let comp = Command::new("rustc")
-        .args([
-            "--edition=2024",
-            "--crate-type=lib",
-            "--emit=obj",
-            "-C",
-            "opt-level=3",
-            "-C",
-            "codegen-units=1",
-            "-o",
-        ])
-        .arg(&obj_path)
-        .arg(&rs_path)
-        .output()
-        .map_err(|e| format!("rustc obj: {e}"))?;
-    if !comp.status.success() {
-        return Err(format!(
-            "rustc {name} failed: {}",
-            String::from_utf8_lossy(&comp.stderr)
-        ));
-    }
-    let nm = Command::new("nm")
-        .arg("-u")
-        .arg(&obj_path)
-        .output()
-        .map_err(|e| format!("nm: {e}"))?;
-    if !nm.status.success() {
-        return Err(format!("nm failed: {}", String::from_utf8_lossy(&nm.stderr)));
-    }
+    run_checked_output(
+        Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "--emit=obj",
+                "-C",
+                "opt-level=3",
+                "-C",
+                "codegen-units=1",
+                "-o",
+            ])
+            .arg(&obj_path)
+            .arg(&rs_path),
+    )?;
+    let nm = run_checked_output(Command::new("nm").arg("-u").arg(&obj_path))?;
     let stdout = String::from_utf8_lossy(&nm.stdout);
     let count = stdout
         .lines()

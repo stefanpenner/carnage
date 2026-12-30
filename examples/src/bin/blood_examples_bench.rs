@@ -17,6 +17,8 @@ use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::sync::{mpsc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use blood_examples::bench_cmd::format_command;
+
 const SUITES: &[&str] = &["1brc", "wasm", "scheduler-eval", "rbench"];
 const RBENCH_LIB_TEST_COUNT: usize = 51;
 const CMD_TIMEOUT: Duration = Duration::from_secs(180);
@@ -286,7 +288,7 @@ fn run_command_with_timeout(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("{label}: failed to spawn: {e}"))?;
+        .map_err(|e| format!("{label}: failed to spawn {}: {e}", format_command(cmd)))?;
     let stdout_pipe = child
         .stdout
         .take()
@@ -394,12 +396,18 @@ fn build_cargo_release_bin(
     }
     let out = cmd
         .output()
-        .map_err(|e| format!("cargo build {bin_name}: failed to spawn: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "cargo build {bin_name}: failed to spawn {}: {e}",
+                format_command(&cmd)
+            )
+        })?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         return Err(format!(
-            "cargo build {bin_name}: exit {}\n{stderr}",
+            "cargo build {bin_name}: {} exited {}\n{stderr}",
+            format_command(&cmd),
             out.status
         ));
     }
@@ -739,10 +747,11 @@ fn verify_blood_binary(path: &Path) -> Result<String, String> {
             path.display()
         ));
     }
-    let out = Command::new(path)
-        .arg("--version")
+    let mut cmd = Command::new(path);
+    cmd.arg("--version");
+    let out = cmd
         .output()
-        .map_err(|e| format!("--blood {} --version failed to spawn: {e}", path.display()))?;
+        .map_err(|e| format!("--blood failed to spawn {}: {e}", format_command(&cmd)))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
