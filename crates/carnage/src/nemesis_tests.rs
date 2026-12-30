@@ -1644,3 +1644,323 @@ fn model_check_ci_impact_invariants_and_baits() {
         );
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotTier {
+    Tier1Scalar,
+    Tier2PathB,
+    Tier3Cargo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotEditClass {
+    SingleScalar,
+    MultiScalar,
+    SingleNonScalar,
+    MultiNonScalar,
+    AbiMismatch,
+    StaticImpure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotActivePatch {
+    None,
+    ScalarOnly,
+    PathBSameFn,
+    PathBOtherFn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotTestBehavior {
+    PurePass,
+    PureFail,
+    PurePanic,
+    MutatesGlobalThenPass,
+    HiddenIoSwallowed,
+    HiddenIoPanic,
+    EarlyExitZero,
+    AbortOrCrash,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HotWorkerMutants {
+    skip_cow_fork: bool,
+    sandbox_returns_eperm_instead_of_kill: bool,
+    skip_done_sentinel: bool,
+    allow_mixed_path_b_patch: bool,
+    run_in_daemon_process: bool,
+    skip_tier3_retry_on_violation: bool,
+}
+
+fn check_hot_worker_tiers_model(m: HotWorkerMutants) -> Result<usize, String> {
+    let mut checked = 0usize;
+    let edits = [
+        HotEditClass::SingleScalar,
+        HotEditClass::MultiScalar,
+        HotEditClass::SingleNonScalar,
+        HotEditClass::MultiNonScalar,
+        HotEditClass::AbiMismatch,
+        HotEditClass::StaticImpure,
+    ];
+    let patches = [
+        HotActivePatch::None,
+        HotActivePatch::ScalarOnly,
+        HotActivePatch::PathBSameFn,
+        HotActivePatch::PathBOtherFn,
+    ];
+    let behaviors = [
+        HotTestBehavior::PurePass,
+        HotTestBehavior::PureFail,
+        HotTestBehavior::PurePanic,
+        HotTestBehavior::MutatesGlobalThenPass,
+        HotTestBehavior::HiddenIoSwallowed,
+        HotTestBehavior::HiddenIoPanic,
+        HotTestBehavior::EarlyExitZero,
+        HotTestBehavior::AbortOrCrash,
+    ];
+
+    for edit in edits {
+        for active in patches {
+            for behavior in behaviors {
+                for prior_global_dirty in [false, true] {
+                    checked += 1;
+
+                    let oracle_pass = matches!(
+                        behavior,
+                        HotTestBehavior::PurePass
+                            | HotTestBehavior::MutatesGlobalThenPass
+                            | HotTestBehavior::HiddenIoSwallowed
+                    );
+
+                    // Select execution tier under strict monotonicity and single-patch locks.
+                    let blocked_by_active_path_b =
+                        !m.allow_mixed_path_b_patch && active == HotActivePatch::PathBOtherFn;
+                    let tier = match edit {
+                        HotEditClass::SingleScalar | HotEditClass::MultiScalar
+                            if !blocked_by_active_path_b =>
+                        {
+                            HotTier::Tier1Scalar
+                        }
+                        HotEditClass::SingleNonScalar
+                            if m.allow_mixed_path_b_patch
+                                || matches!(
+                                    active,
+                                    HotActivePatch::None | HotActivePatch::PathBSameFn
+                                ) =>
+                        {
+                            HotTier::Tier2PathB
+                        }
+                        _ => HotTier::Tier3Cargo,
+                    };
+
+                    // Invariant 5: ZeroStaleCallee — never run Tier 1/2 with conflicting Path B.
+                    if tier != HotTier::Tier3Cargo && active == HotActivePatch::PathBOtherFn {
+                        return Err("Invariant violated: ZeroStaleCallee".into());
+                    }
+
+                    if tier == HotTier::Tier3Cargo {
+                        // Tier 3 runs real `cargo test` in a fresh process: always exact.
+                        continue;
+                    }
+
+                    // Execute inside worker (or daemon if mutant disabled worker isolation).
+                    let daemon_alive =
+                        !(m.run_in_daemon_process && behavior == HotTestBehavior::AbortOrCrash);
+                    if !daemon_alive {
+                        return Err("Invariant violated: ZeroDaemonCrash".into());
+                    }
+
+                    // CoW fork resets child memory so prior batch mutations never leak.
+                    let sees_stale_global = m.skip_cow_fork && prior_global_dirty;
+                    if sees_stale_global {
+                        return Err("Invariant violated: ZeroCrossRunStateLeak".into());
+                    }
+
+                    // Sandbox kills on any hidden host IO syscall; EPERM mutant lets swallowed IO continue.
+                    let sandbox_killed = !m.sandbox_returns_eperm_instead_of_kill
+                        && matches!(
+                            behavior,
+                            HotTestBehavior::HiddenIoSwallowed | HotTestBehavior::HiddenIoPanic
+                        );
+                    let host_mutated = m.sandbox_returns_eperm_instead_of_kill
+                        && matches!(
+                            behavior,
+                            HotTestBehavior::HiddenIoSwallowed | HotTestBehavior::HiddenIoPanic
+                        );
+                    if host_mutated && behavior == HotTestBehavior::HiddenIoSwallowed {
+                        // Swallowed EPERM can disagree with real cargo test oracle (false green
+                        // when real IO would fail or observe real host state).
+                        return Err("Invariant violated: ZeroSwallowedSandboxEperm".into());
+                    }
+
+                    let child_crashed = behavior == HotTestBehavior::AbortOrCrash;
+                    let early_exit_detected =
+                        !m.skip_done_sentinel && behavior == HotTestBehavior::EarlyExitZero;
+                    let violated = sandbox_killed || child_crashed || early_exit_detected;
+
+                    let final_pass = if violated {
+                        if m.skip_tier3_retry_on_violation {
+                            // Returning false or skipping Tier 3 on violation violates oracle parity.
+                            return Err("Invariant violated: ViolationRoutesToTier3".into());
+                        }
+                        // Automatically evicted and re-executed via Tier 3 (`cargo test`).
+                        oracle_pass
+                    } else {
+                        match behavior {
+                            HotTestBehavior::PurePass
+                            | HotTestBehavior::MutatesGlobalThenPass
+                            | HotTestBehavior::HiddenIoSwallowed => true,
+                            HotTestBehavior::PureFail
+                            | HotTestBehavior::PurePanic
+                            | HotTestBehavior::HiddenIoPanic => false,
+                            HotTestBehavior::EarlyExitZero => true, // Only reachable when sentinel skipped!
+                            HotTestBehavior::AbortOrCrash => false,
+                        }
+                    };
+
+                    if !oracle_pass && final_pass {
+                        return Err("Invariant violated: ZeroFalseGreen".into());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(checked)
+}
+
+#[test]
+fn model_check_hot_worker_tiers_invariants_and_baits() {
+    let states = check_hot_worker_tiers_model(HotWorkerMutants::default())
+        .expect("HotWorker 3-tier + CoW + sandbox model must hold across all reachable states");
+    assert_eq!(states, 6 * 4 * 8 * 2);
+
+    for (name, m, expected) in [
+        (
+            "skip CoW fork",
+            HotWorkerMutants { skip_cow_fork: true, ..Default::default() },
+            "Invariant violated: ZeroCrossRunStateLeak",
+        ),
+        (
+            "EPERM instead of SIGKILL",
+            HotWorkerMutants {
+                sandbox_returns_eperm_instead_of_kill: true,
+                ..Default::default()
+            },
+            "Invariant violated: ZeroSwallowedSandboxEperm",
+        ),
+        (
+            "skip DONE sentinel",
+            HotWorkerMutants { skip_done_sentinel: true, ..Default::default() },
+            "Invariant violated: ZeroFalseGreen",
+        ),
+        (
+            "mixed Path B patch",
+            HotWorkerMutants { allow_mixed_path_b_patch: true, ..Default::default() },
+            "Invariant violated: ZeroStaleCallee",
+        ),
+        (
+            "run in daemon process",
+            HotWorkerMutants { run_in_daemon_process: true, ..Default::default() },
+            "Invariant violated: ZeroDaemonCrash",
+        ),
+        (
+            "skip Tier 3 retry",
+            HotWorkerMutants {
+                skip_tier3_retry_on_violation: true,
+                ..Default::default()
+            },
+            "Invariant violated: ViolationRoutesToTier3",
+        ),
+    ] {
+        assert_eq!(
+            check_hot_worker_tiers_model(m).unwrap_err(),
+            expected,
+            "mutant bait `{name}` must be caught"
+        );
+    }
+
+    // 2-test batch attribution model: verifies READY_BYTE setup failure never blames test[0],
+    // per-test byte counting attributes exact offenders, and solo confirmation catches
+    // intra-batch contamination without mis-evicting an innocent test.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct BatchAttributionMutants {
+        skip_ready_byte: bool,
+        skip_solo_recheck: bool,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BatchCase {
+        SandboxSetupFailed,
+        Test0Violates,
+        Test1ViolatesTruly,
+        Test0ContaminatesTest1,
+        BothClean,
+    }
+    let check_attribution = |m: BatchAttributionMutants| -> Result<(), String> {
+        for case in [
+            BatchCase::SandboxSetupFailed,
+            BatchCase::Test0Violates,
+            BatchCase::Test1ViolatesTruly,
+            BatchCase::Test0ContaminatesTest1,
+            BatchCase::BothClean,
+        ] {
+            let (ready_written, completed_bytes, violated, test1_violates_solo) = match case {
+                BatchCase::SandboxSetupFailed => (false, 0usize, true, false),
+                BatchCase::Test0Violates => (true, 0, true, false),
+                BatchCase::Test1ViolatesTruly => (true, 1, true, true),
+                BatchCase::Test0ContaminatesTest1 => (true, 1, true, false),
+                BatchCase::BothClean => (true, 2, false, false),
+            };
+            if !violated {
+                continue;
+            }
+            let blamed: Option<usize> = if !m.skip_ready_byte && !ready_written {
+                None
+            } else if completed_bytes == 0 {
+                Some(0)
+            } else if completed_bytes == 1 {
+                if !m.skip_solo_recheck && !test1_violates_solo {
+                    None // Proven intra-batch contamination: evict batch, do not frame test[1].
+                } else {
+                    Some(1)
+                }
+            } else {
+                None
+            };
+            match case {
+                BatchCase::SandboxSetupFailed if blamed.is_some() => {
+                    return Err("Invariant violated: SetupFailureNeverBlamesTest".into());
+                }
+                BatchCase::Test0Violates if blamed != Some(0) => {
+                    return Err("Invariant violated: ExactOffenderTest0".into());
+                }
+                BatchCase::Test1ViolatesTruly if blamed != Some(1) => {
+                    return Err("Invariant violated: ExactOffenderTest1".into());
+                }
+                BatchCase::Test0ContaminatesTest1 if blamed == Some(1) => {
+                    return Err("Invariant violated: ContaminationNeverFramesInnocentTest".into());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    check_attribution(BatchAttributionMutants::default())
+        .expect("2-test batch attribution invariants must hold");
+    assert_eq!(
+        check_attribution(BatchAttributionMutants {
+            skip_ready_byte: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: SetupFailureNeverBlamesTest"
+    );
+    assert_eq!(
+        check_attribution(BatchAttributionMutants {
+            skip_solo_recheck: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: ContaminationNeverFramesInnocentTest"
+    );
+}

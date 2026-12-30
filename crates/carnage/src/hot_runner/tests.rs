@@ -449,20 +449,24 @@ fn check_count() {
     assert!(shadow_toml.contains("[profile.dev.package.\"*\"]\nopt-level = 2"));
     assert!(!shadow_toml.contains("__brs_"));
 
-    // Edit root `&str -> usize` body and hot-patch via `compile_rustc_patch`.
+    // Edit root `&str -> usize` body and compile Path B dylib via `compile_rustc_patch_dylib`.
     let edited_lib = initial_lib.replace("s.len()", "s.len() + 10");
     fs::write(crate_src.join("lib.rs"), edited_lib).unwrap();
 
-    let ptr = hr
-        .compile_rustc_patch(&state, "patch_demo", "patch_demo::count_chars")
+    let dylib_path = hr
+        .compile_rustc_patch_dylib(&state, "patch_demo", "patch_demo::count_chars")
         .unwrap();
-    assert_ne!(ptr, 0);
+    assert!(dylib_path.is_file());
     let shadow_root = crate::workspace::ensure_cache_dir(&state.root)
         .unwrap()
         .join("hot_runner");
-    let used_direct_rustc = ["patch_inc_llvm", "patch_inc_cranelift_default", "patch_inc_cranelift_nightly"]
-        .iter()
-        .any(|dir| shadow_root.join("target").join(dir).join("patch_demo").is_dir());
+    let used_direct_rustc = [
+        "patch_inc_llvm",
+        "patch_inc_cranelift_default",
+        "patch_inc_cranelift_nightly",
+    ]
+    .iter()
+    .any(|dir| shadow_root.join("target").join(dir).join("patch_demo").is_dir());
     if !used_direct_rustc {
         let shadow_toml_after_patch = fs::read_to_string(&shadow_toml_path).unwrap();
         assert!(
@@ -470,44 +474,36 @@ fn check_count() {
                 .contains("[profile.dev.package.__carnage_patch]\nopt-level = 0")
         );
     }
-    let patched_fn: fn(&str) -> usize = unsafe { std::mem::transmute(ptr) };
-    assert_eq!(patched_fn("hello"), 15);
 
     // Before activating a slot patch, verify submodule and private submodule fns also compile.
-    let sub_ptr = hr
-        .compile_rustc_patch(&state, "patch_demo", "patch_demo::sub::trimmed_len")
+    let sub_dylib = hr
+        .compile_rustc_patch_dylib(&state, "patch_demo", "patch_demo::sub::trimmed_len")
         .unwrap();
-    assert_ne!(sub_ptr, 0);
-    let sub_fn: fn(&str) -> usize = unsafe { std::mem::transmute(sub_ptr) };
-    assert_eq!(sub_fn("  hi  "), 2);
+    assert!(sub_dylib.is_file());
 
-    let priv_ptr = hr
-        .compile_rustc_patch(&state, "patch_demo", "patch_demo::sub::private_helper")
+    let priv_dylib = hr
+        .compile_rustc_patch_dylib(&state, "patch_demo", "patch_demo::sub::private_helper")
         .unwrap();
-    assert_ne!(priv_ptr, 0);
-    let priv_fn: fn(&str) -> usize = unsafe { std::mem::transmute(priv_ptr) };
-    assert_eq!(priv_fn("hello"), 15);
+    assert!(priv_dylib.is_file());
 
-    // Patching the live slot makes the warm test observe the new implementation immediately.
-    hr.patch("patch_demo::count_chars", ptr).unwrap();
+    // Patching the live slot inside the worker makes the warm test observe the edit immediately.
+    hr.patch_dylib("patch_demo::count_chars", &dylib_path).unwrap();
     assert!(!hr.run_test("patch_demo::tests::check_count").unwrap());
 
     // Re-patching the SAME active function succeeds cleanly.
-    let ptr2 = hr
-        .compile_rustc_patch(&state, "patch_demo", "patch_demo::count_chars")
+    hr.compile_and_patch_rustc(&state, "patch_demo", "patch_demo::count_chars")
         .unwrap();
-    assert_ne!(ptr2, 0);
 
     // P0 #6 soundness lock: once `count_chars` is active-patched, Path B for a DIFFERENT
     // function must fail closed so stale pre-edit `.rlib` slots cannot be called.
     let multi_err = hr
-        .compile_rustc_patch(&state, "patch_demo", "patch_demo::sub::trimmed_len")
+        .compile_rustc_patch_dylib(&state, "patch_demo", "patch_demo::sub::trimmed_len")
         .expect_err("Path B must fail closed when a different function is already active-patched");
     assert!(multi_err.contains("failing closed"), "{multi_err}");
 
     // Missing or wrong-crate functions still fail closed cleanly.
     assert!(
-        hr.compile_rustc_patch(&state, "patch_demo", "patch_demo::sub::missing_fn")
+        hr.compile_rustc_patch_dylib(&state, "patch_demo", "patch_demo::sub::missing_fn")
             .is_err()
     );
 
@@ -876,10 +872,8 @@ fn check_doubled() {
 
     let edited_lib = initial_lib.replace("s.len() * 2", "s.len() * 3");
     fs::write(crate_src.join("lib.rs"), edited_lib).unwrap();
-    let ptr = hr
-        .compile_rustc_patch(&state, "ed24", "ed24::doubled_len")
+    hr.compile_and_patch_rustc(&state, "ed24", "ed24::doubled_len")
         .expect("Edition 2024 + forbid(unsafe_code) + deny(missing_docs) must patch cleanly");
-    hr.patch("ed24::doubled_len", ptr).unwrap();
     assert!(!hr.run_test("ed24::tests::check_doubled").unwrap());
 
     let _ = fs::remove_dir_all(&base);
@@ -958,10 +952,8 @@ fn check_label() {
     // Path B rustc patch on Edition 2024 + workspace lints must also compile and patch cleanly.
     let edited_lib = initial_lib.replace("s.len()", "s.len() + 7");
     fs::write(ws.join("crates/core_lib/src/lib.rs"), &edited_lib).unwrap();
-    let ptr = hr
-        .compile_rustc_patch(&state, "core_lib", "core_lib::label")
-        .expect("compile_rustc_patch must succeed under edition 2024 + workspace unsafe_code forbid");
-    hr.patch("core_lib::label", ptr).unwrap();
+    hr.compile_and_patch_rustc(&state, "core_lib", "core_lib::label")
+        .expect("compile_and_patch_rustc must succeed under edition 2024 + workspace unsafe_code forbid");
     assert!(!hr.run_test("core_lib::tests::check_label").unwrap());
 
     // Real workspace must still enforce `unsafe_code = "forbid"`!
@@ -1046,15 +1038,13 @@ fn check_greet() {
         lib_src.replace("name.len()", "name.len() + 1"),
     )
     .unwrap();
-    let mod_ptr = hr
-        .compile_rustc_patch(&state, "member_forbid", "member_forbid::strict_mod::loud")
-        .expect("compile_rustc_patch must succeed for module-level #[forbid(unsafe_code)]");
-    assert_ne!(mod_ptr, 0);
+    let mod_dylib = hr
+        .compile_rustc_patch_dylib(&state, "member_forbid", "member_forbid::strict_mod::loud")
+        .expect("compile_rustc_patch_dylib must succeed for module-level #[forbid(unsafe_code)]");
+    assert!(mod_dylib.is_file());
 
-    let ptr = hr
-        .compile_rustc_patch(&state, "member_forbid", "member_forbid::greet")
-        .expect("compile_rustc_patch must succeed under #![forbid(unsafe_code)] via --cap-lints=allow");
-    hr.patch("member_forbid::greet", ptr).unwrap();
+    hr.compile_and_patch_rustc(&state, "member_forbid", "member_forbid::greet")
+        .expect("compile_and_patch_rustc must succeed under #![forbid(unsafe_code)] via --cap-lints=allow");
     assert!(!hr.run_test("member_forbid::tests::check_greet").unwrap());
 
     let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
@@ -1426,18 +1416,19 @@ pub mod pathed {
         .expect("pathed module scalar fn must resolve accurately");
     assert_eq!(pathed_bar.sig.inputs.len(), 1);
 
-    // P0-2: once Path B patches `dup_mod::non_scalar`, Tier-1 scalar resolution AND `hr.patch`
+    // P0-2: once Path B patches `dup_mod::non_scalar`, Tier-1 scalar resolution AND `patch_scalar`
     // for any DIFFERENT function (`dup_mod::foo::foo::bar`) must fail closed!
-    let pb_ptr = hr
-        .compile_rustc_patch(&state, "dup_mod", "dup_mod::non_scalar")
+    hr.compile_and_patch_rustc(&state, "dup_mod", "dup_mod::non_scalar")
         .unwrap();
-    hr.patch("dup_mod::non_scalar", pb_ptr).unwrap();
     assert!(!hr.can_accept_patch("dup_mod::foo::foo::bar"));
     assert!(
         hr.resolve_scalar_patch_fn(&state, "dup_mod", "dup_mod::foo::foo::bar")
             .is_err()
     );
-    assert!(hr.patch("dup_mod::foo::foo::bar", 1234).is_err());
+    assert!(
+        hr.patch_scalar(&state, "dup_mod", "dup_mod::foo::foo::bar", "h1")
+            .is_err()
+    );
 
     let _ = fs::remove_dir_all(crate::workspace::cache_dir(&base));
     let _ = fs::remove_dir_all(&base);
@@ -1551,7 +1542,7 @@ pub mod inline_pathed {
     )
     .unwrap();
     let abi_err = hr
-        .compile_rustc_patch(&state, "path_lock", "path_lock::scalar_fn")
+        .compile_rustc_patch_dylib(&state, "path_lock", "path_lock::scalar_fn")
         .expect_err("ABI flip from CUnwindScalar to scalar-shadowed must fail closed");
     assert!(abi_err.contains("slot ABI"), "{abi_err}");
 

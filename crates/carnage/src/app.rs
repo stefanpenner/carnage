@@ -124,6 +124,9 @@ pub fn run() -> ExitCode {
     if let Some(code) = check::maybe_run_rustc_wrapper() {
         return code;
     }
+    if let Some(code) = crate::hot_runner::maybe_run_hot_worker() {
+        return code;
+    }
     let raw_args: Vec<String> = env::args().collect();
     let default_ws_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let default_verbose =

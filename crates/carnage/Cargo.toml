@@ -56,6 +56,7 @@ allow_io = [
     "driver_client",
     "header",
     "hot_runner",
+    "hot_runner::worker",
     "impact",
     "init",
     "seed",
@@ -63,5 +64,5 @@ allow_io = [
     "seed::ws",
     "workspace",
 ]
-allow_ffi = ["app", "daemon", "hot_runner", "seed::os"]
+allow_ffi = ["app", "daemon", "hot_runner::worker", "seed::os"]
 allow_native = ["libc", "mach2"]
