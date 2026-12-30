@@ -64,6 +64,7 @@ pub struct CiOptions {
     pub save_seed: bool,
     pub cache_hit: bool,
     pub json_out: bool,
+    pub quiet: bool,
 }
 
 fn env_bool(key: &str) -> bool {
@@ -86,6 +87,7 @@ impl Default for CiOptions {
             save_seed: false,
             cache_hit: false,
             json_out: false,
+            quiet: false,
         }
     }
 }
@@ -140,6 +142,7 @@ fn setup_rust_and_linker(
     root: &Path,
     need_clippy: bool,
     extra_rustflags: Option<&str>,
+    quiet_stdio: bool,
 ) -> Result<(String, String, String, String), String> {
     let mut rust_source = "preinstalled".to_string();
     let rustc_ok = cmd_stdout(root, "rustc", &["--version"]).is_some_and(|line| {
@@ -155,14 +158,26 @@ fn setup_rust_and_linker(
         if need_clippy {
             cmd.args(["--component", "clippy"]);
         }
+        if quiet_stdio {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
         if !cmd.status().map_err(|e| format!("rustup install: {e}"))?.success() {
             return Err("rustup toolchain install stable failed".into());
         }
-        let _ = Command::new("rustup").args(["default", "stable"]).status();
+        let mut def_cmd = Command::new("rustup");
+        def_cmd.args(["default", "stable"]);
+        if quiet_stdio {
+            def_cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        let _ = def_cmd.status();
     } else if need_clippy && cmd_stdout(root, "cargo", &["clippy", "--version"]).is_none() {
         rust_source = "preinstalled+component".into();
-        if !Command::new("rustup")
-            .args(["component", "add", "clippy"])
+        let mut add_cmd = Command::new("rustup");
+        add_cmd.args(["component", "add", "clippy"]);
+        if quiet_stdio {
+            add_cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        if !add_cmd
             .status()
             .map_err(|e| format!("rustup component add clippy: {e}"))?
             .success()
@@ -244,8 +259,12 @@ fn build_ci_plan_inner(opts: &CiOptions, pre_cache: bool) -> Result<CiPlan, Stri
         });
     }
 
-    let (rustc_version, rust_source, linker, resolved_rustflags) =
-        setup_rust_and_linker(&root, !opts.skip_clippy, opts.extra_rustflags.as_deref())?;
+    let (rustc_version, rust_source, linker, resolved_rustflags) = setup_rust_and_linker(
+        &root,
+        !opts.skip_clippy,
+        opts.extra_rustflags.as_deref(),
+        opts.quiet || opts.json_out,
+    )?;
     let (env_key, deps_hash) = seed::resolve_seed_keys_with_rustflags(&root, &opts.profile, &resolved_rustflags);
     let os_tag = env::var("RUNNER_OS").unwrap_or_else(|_| env::consts::OS.into());
     let arch_tag = env::var("RUNNER_ARCH").unwrap_or_else(|_| env::consts::ARCH.into());
@@ -313,15 +332,15 @@ fn materialize_seed(
     root: &Path,
     profile: &str,
     resolved_rustflags: &str,
-    json_out: bool,
+    silent: bool,
 ) -> Result<seed::SeedReport, String> {
-    let gha = is_gha(json_out);
+    let gha = is_gha(silent);
     if gha {
         println!("::group::Restore Registry-Only CoW Seed ({profile})");
     }
     let res = seed::restore_seed_with_rustflags(root, None, profile, resolved_rustflags);
     match &res {
-        Ok(sr) if !json_out => {
+        Ok(sr) if !silent => {
             let card = seed::format_seed_card(sr);
             println!("{card}");
             if gha {
@@ -340,16 +359,27 @@ fn materialize_seed(
     res
 }
 
-fn run_stage(label: &str, root: &Path, prog: &str, args: &[String], rustflags: &str, json_out: bool) -> CiStageResult {
-    let gha = is_gha(json_out);
+fn run_stage(
+    label: &str,
+    root: &Path,
+    prog: &str,
+    args: &[String],
+    rustflags: &str,
+    json_out: bool,
+    quiet: bool,
+) -> CiStageResult {
+    let silent = json_out || quiet;
+    let gha = is_gha(silent);
     let t0 = Instant::now();
     if gha {
         println!("::group::{label}");
     }
-    if json_out {
-        eprintln!("$ {prog} {}", args.join(" "));
-    } else {
-        println!("$ {prog} {}", args.join(" "));
+    if !quiet {
+        if json_out {
+            eprintln!("$ {prog} {}", args.join(" "));
+        } else {
+            println!("$ {prog} {}", args.join(" "));
+        }
     }
     let mut cmd = Command::new(prog);
     cmd.args(args).current_dir(root);
@@ -359,8 +389,8 @@ fn run_stage(label: &str, root: &Path, prog: &str, args: &[String], rustflags: &
     if disable_incremental_in_ci() {
         cmd.env("CARGO_INCREMENTAL", "0");
     }
-    if json_out {
-        cmd.stdout(Stdio::null());
+    if silent {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
     let status = cmd.status();
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -369,7 +399,7 @@ fn run_stage(label: &str, root: &Path, prog: &str, args: &[String], rustflags: &
     }
     match status {
         Ok(st) if st.success() => {
-            if !json_out {
+            if !silent {
                 println!("✓ {label} ({:.2}s)", elapsed_ms / 1000.0);
             }
             CiStageResult { label: label.into(), ok: true, exit_code: 0, elapsed_ms }
@@ -379,14 +409,18 @@ fn run_stage(label: &str, root: &Path, prog: &str, args: &[String], rustflags: &
             if gha {
                 println!("::error title={label} failed::Exit {code}: {prog} {}", args.join(" "));
             }
-            eprintln!("✗ {label} failed (exit {code}, {:.2}s)", elapsed_ms / 1000.0);
+            if !quiet {
+                eprintln!("✗ {label} failed (exit {code}, {:.2}s)", elapsed_ms / 1000.0);
+            }
             CiStageResult { label: label.into(), ok: false, exit_code: code, elapsed_ms }
         }
         Err(e) => {
             if gha {
                 println!("::error title={label} failed::Spawn {prog}: {e}");
             }
-            eprintln!("✗ {label} failed to spawn {prog}: {e}");
+            if !quiet {
+                eprintln!("✗ {label} failed to spawn {prog}: {e}");
+            }
             CiStageResult { label: label.into(), ok: false, exit_code: 1, elapsed_ms }
         }
     }
@@ -436,15 +470,16 @@ fn write_run_summary(report: &CiRunReport) {
 
 pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     let total_t0 = Instant::now();
+    let silent = opts.json_out || opts.quiet;
     let root = fs::canonicalize(&opts.workspace_dir).unwrap_or_else(|_| opts.workspace_dir.clone());
     let plan = build_ci_plan(opts)?;
-    if !opts.json_out {
+    if !silent {
         append_env_file("GITHUB_OUTPUT", &format!("packages={}\n", plan.packages.join(" ")));
         log_plan_scope(&plan);
     }
     if plan.skip {
         let report = CiRunReport { plan, stages: Vec::new(), ok: true, total_ms: total_t0.elapsed().as_secs_f64() * 1000.0 };
-        if !opts.json_out {
+        if !silent {
             write_run_summary(&report);
         }
         return Ok(report);
@@ -455,26 +490,35 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     let mut all_ok = true;
 
     if root.join("Cargo.lock").is_file()
-        && let Err(e) = materialize_seed(&root, &opts.profile, &plan.resolved_rustflags, opts.json_out)
+        && let Err(e) = materialize_seed(&root, &opts.profile, &plan.resolved_rustflags, silent)
+        && !opts.quiet
     {
         eprintln!("⚠ CoW Seed restore skipped: {e}");
     }
 
     let test_label = if plan.packages.is_empty() { "Workspace tests" } else { "Scoped crate tests" };
-    let r = run_stage(test_label, &root, "cargo", &cargo_scoped_args("test", is_release, &plan.packages, &[]), &plan.resolved_rustflags, opts.json_out);
+    let r = run_stage(
+        test_label,
+        &root,
+        "cargo",
+        &cargo_scoped_args("test", is_release, &plan.packages, &[]),
+        &plan.resolved_rustflags,
+        opts.json_out,
+        opts.quiet,
+    );
     all_ok &= r.ok;
     stages.push(r);
 
     if all_ok && !opts.skip_clippy {
         let args = cargo_scoped_args("clippy", is_release, &plan.packages, &["--all-targets", "--", "-D", "warnings"]);
-        let r = run_stage("Clippy (-D warnings)", &root, "cargo", &args, &plan.resolved_rustflags, opts.json_out);
+        let r = run_stage("Clippy (-D warnings)", &root, "cargo", &args, &plan.resolved_rustflags, opts.json_out, opts.quiet);
         all_ok &= r.ok;
         stages.push(r);
     }
 
     if all_ok && opts.save_seed && !opts.cache_hit && root.join("Cargo.lock").is_file() {
         let t0 = Instant::now();
-        let gha = is_gha(opts.json_out);
+        let gha = is_gha(silent);
         if gha {
             println!("::group::Save Registry-Only CoW Seed ({})", opts.profile);
         }
@@ -489,8 +533,8 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
             if !plan.resolved_rustflags.is_empty() {
                 cmd.env("RUSTFLAGS", &plan.resolved_rustflags);
             }
-            if opts.json_out {
-                cmd.stdout(Stdio::null());
+            if silent {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
             }
             cmd.status().is_ok_and(|s| s.success())
         };
@@ -505,13 +549,15 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
         }
         let ok = match res {
             Ok(sr) => {
-                if !opts.json_out {
+                if !silent {
                     println!("{}\n✓ CoW Seed saved ({}) in {:.2}s", seed::format_seed_card(&sr), opts.profile, elapsed_ms / 1000.0);
                 }
                 true
             }
             Err(e) => {
-                eprintln!("✗ Save CoW seed failed: {e}");
+                if !opts.quiet {
+                    eprintln!("✗ Save CoW seed failed: {e}");
+                }
                 false
             }
         };
@@ -529,19 +575,19 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     .into_owned();
 
     if all_ok && opts.dogfood_check {
-        let r = run_stage("Dogfood carnage check", &root, &carnage_str, &["check".into(), "-w".into(), ".".into()], &plan.resolved_rustflags, opts.json_out);
+        let r = run_stage("Dogfood carnage check", &root, &carnage_str, &["check".into(), "-w".into(), ".".into()], &plan.resolved_rustflags, opts.json_out, opts.quiet);
         all_ok &= r.ok;
         stages.push(r);
     }
 
     if all_ok && !opts.skip_ratchet && root.join(".carnage/ratchet.txt").is_file() {
-        let r = run_stage("Carnage ratchet (--check)", &root, &carnage_str, &["ratchet".into(), "-w".into(), ".".into(), "--check".into()], &plan.resolved_rustflags, opts.json_out);
+        let r = run_stage("Carnage ratchet (--check)", &root, &carnage_str, &["ratchet".into(), "-w".into(), ".".into(), "--check".into()], &plan.resolved_rustflags, opts.json_out, opts.quiet);
         all_ok &= r.ok;
         stages.push(r);
     }
 
     let report = CiRunReport { plan, stages, ok: all_ok, total_ms: total_t0.elapsed().as_secs_f64() * 1000.0 };
-    if !opts.json_out {
+    if !silent {
         write_run_summary(&report);
         if report.ok {
             println!("✓ All verification stages passed in {:.2}s", report.total_ms / 1000.0);
