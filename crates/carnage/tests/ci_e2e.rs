@@ -287,10 +287,9 @@ fn cli_plan_restore_json_missing_lockfile_and_flag_merge() {
     let plan = build_ci_plan(&CiOptions { workspace_dir: dir.clone(), event: "push".into(), base_sha: Some(base), ..CiOptions::default() }).unwrap();
     assert!(!plan.skip && plan.cache_key.starts_with(&plan.restore_key) && plan.env_key.len() == 16 && plan.deps_hash.len() == 16);
 
-    // Lockstep check: action.yml fallback release tag MUST match Cargo.toml package version.
+    // SSOT check: action.yml never duplicates Cargo.toml's package version.
     let action_yml = fs::read_to_string(repo_root().join("action.yml")).unwrap();
-    let expected_tag = format!("--version v{}", env!("CARGO_PKG_VERSION"));
-    assert!(action_yml.contains(&expected_tag), "action.yml must contain `{expected_tag}` for lockstep releases");
+    assert!(!action_yml.contains("--version "), "action.yml must read version from Cargo.toml SSOT instead of hardcoding --version");
 
     // Pre-cache `carnage ci plan` on code diff emits CARGO_INCREMENTAL=0 on GitHub Actions
     // without calling full crates.io network metadata.
