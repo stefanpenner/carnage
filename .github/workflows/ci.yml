@@ -16,13 +16,13 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_TERM_COLOR: always
-      CARNAGE_CI_DOGFOOD_CHECK: "true"
     steps:
       - uses: actions/checkout@v7
-      - uses: stefanpenner/carnage@v0.3.2
+      - uses: stefanpenner/carnage@v0.4.0
         id: carnage
         with:
           rustflags: -D warnings
+          explain: "true"
       - name: Bench check + fault injection
         if: steps.carnage.outputs.skip != 'true'
         run: cargo run --bin bench -- check 2
