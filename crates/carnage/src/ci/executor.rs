@@ -933,7 +933,7 @@ mod tests {
     #[test]
     fn unknown_label_fails_closed_to_full() {
         let p = TargetPlan::parse(&["weird:target".into()]);
-        assert!(p.full);
+        assert!(p.full && !p.is_empty());
     }
 
     #[test]
