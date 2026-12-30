@@ -451,6 +451,11 @@ pub fn cache_dir(ws_root: &Path) -> PathBuf {
     cache_base_dir().join(workspace_hash(ws_root))
 }
 
+/// Canonical path to the daemon stderr log file for a workspace (`<cache_dir>/daemon.log`).
+pub fn daemon_log_path(ws_root: &Path) -> PathBuf {
+    cache_dir(ws_root).join("daemon.log")
+}
+
 fn ensure_cache_dir_in_base(base: &Path, ws_root: &Path) -> Result<PathBuf, String> {
     let dir = base.join(workspace_hash(ws_root));
     fs::create_dir_all(&dir).map_err(|e| format!("create cache dir {}: {e}", dir.display()))?;

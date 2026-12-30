@@ -1,7 +1,126 @@
 //! Argument parsing and text rendering without terminal or filesystem access.
 use crate::{analyze, check, daemon, rules_tiered};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Subcommand {
+    Check,
+    Test,
+    Run,
+    Clippy,
+    Status,
+    Doctor,
+    Daemon,
+    Stop,
+    Init,
+    InstallDriver,
+    Compare,
+    ClassifyDiff,
+    Seed,
+    Ci,
+    Analyze,
+    Profile,
+    Ratchet,
+    InternalSeed,
+    InternalBacktest,
+}
+
+impl Subcommand {
+    pub const ALL: &'static [Self] = &[
+        Self::Check,
+        Self::Test,
+        Self::Run,
+        Self::Clippy,
+        Self::Status,
+        Self::Doctor,
+        Self::Daemon,
+        Self::Stop,
+        Self::Init,
+        Self::InstallDriver,
+        Self::Compare,
+        Self::ClassifyDiff,
+        Self::Seed,
+        Self::Ci,
+        Self::Analyze,
+        Self::Profile,
+        Self::Ratchet,
+        Self::InternalSeed,
+        Self::InternalBacktest,
+    ];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "check" => Some(Self::Check),
+            "test" => Some(Self::Test),
+            "run" => Some(Self::Run),
+            "clippy" => Some(Self::Clippy),
+            "status" => Some(Self::Status),
+            "doctor" => Some(Self::Doctor),
+            "daemon" => Some(Self::Daemon),
+            "stop" => Some(Self::Stop),
+            "init" => Some(Self::Init),
+            "install-driver" => Some(Self::InstallDriver),
+            "compare" => Some(Self::Compare),
+            "classify-diff" => Some(Self::ClassifyDiff),
+            "seed" => Some(Self::Seed),
+            "ci" => Some(Self::Ci),
+            "analyze" => Some(Self::Analyze),
+            "profile" => Some(Self::Profile),
+            "ratchet" => Some(Self::Ratchet),
+            "_seed" => Some(Self::InternalSeed),
+            "_backtest" => Some(Self::InternalBacktest),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Test => "test",
+            Self::Run => "run",
+            Self::Clippy => "clippy",
+            Self::Status => "status",
+            Self::Doctor => "doctor",
+            Self::Daemon => "daemon",
+            Self::Stop => "stop",
+            Self::Init => "init",
+            Self::InstallDriver => "install-driver",
+            Self::Compare => "compare",
+            Self::ClassifyDiff => "classify-diff",
+            Self::Seed => "seed",
+            Self::Ci => "ci",
+            Self::Analyze => "analyze",
+            Self::Profile => "profile",
+            Self::Ratchet => "ratchet",
+            Self::InternalSeed => "_seed",
+            Self::InternalBacktest => "_backtest",
+        }
+    }
+
+    pub const fn is_public(self) -> bool {
+        match self {
+            Self::Check
+            | Self::Test
+            | Self::Run
+            | Self::Clippy
+            | Self::Status
+            | Self::Doctor
+            | Self::Daemon
+            | Self::Stop
+            | Self::Init
+            | Self::InstallDriver
+            | Self::Compare
+            | Self::ClassifyDiff
+            | Self::Seed
+            | Self::Ci
+            | Self::Analyze
+            | Self::Profile
+            | Self::Ratchet => true,
+            Self::InternalSeed | Self::InternalBacktest => false,
+        }
+    }
+}
 
 pub const USAGE: &str = "carnage — sub-second Rust check, hot-patched test, and velocity ratchet
 
@@ -12,7 +131,11 @@ Commands:
   test           Hot-patched, call-graph-scoped tests (auto-starts daemon)
   run            Fast fail-fast / cached dev binary runner (falls back to cargo run)
   clippy         Run cargo clippy with workspace sans-IO clippy.toml (-D warnings)
-  status         Show daemon cache stats and driver status (driver=ready)
+  status         Show daemon cache stats, hot_runner diagnostics, and driver status
+  doctor         Inspect rustc, carnage-driver, daemon, hot_runner, and daemon.log
+  daemon         Start the resident workspace daemon in the foreground
+  stop           Shut down the running workspace daemon
+  init           Initialize workspace carnage config and sans-IO clippy.toml
   install-driver Install nightly carnage-driver (15-30 ms RAM checks + call graph)
   compare        Benchmark cargo vs carnage side-by-side on this workspace
   classify-diff  Classify git diff blast_radius as `isolated` or `pub-interface`
@@ -150,8 +273,11 @@ pub fn format_check_output_with_driver(
     out
 }
 
-fn format_test_verbose_footer(report: &daemon::TestReport) -> String {
-    format!(
+pub fn format_test_verbose_footer(
+    report: &daemon::TestReport,
+    daemon_log_path: Option<&Path>,
+) -> String {
+    let mut line = format!(
         "carnage test [{}] {:.2} ms (gate {:.2}, rustc {:.2}, clif {:.2}, patch {:.3}, run {:.2}) ok={} run={} pass={} fail={} skip={}",
         report.mode,
         report.elapsed_ms,
@@ -165,7 +291,29 @@ fn format_test_verbose_footer(report: &daemon::TestReport) -> String {
         report.tests_passed.len(),
         report.tests_failed.len(),
         report.tests_skipped.len(),
-    )
+    );
+    if let Some(reason) = report.fallback_reason.as_deref() {
+        let _ = write!(line, " reason=\"{reason}\"");
+        if reason.contains("hot_runner")
+            && let Some(log_path) = daemon_log_path
+        {
+            let _ = write!(line, " daemon_log={}", log_path.display());
+        }
+    }
+    line
+}
+
+pub fn format_fast_path_test_output_with_log(
+    report: &daemon::TestReport,
+    color: bool,
+    verbose: bool,
+    daemon_log_path: Option<&Path>,
+) -> String {
+    let mut out = daemon::format_fast_path_test_output(report, color).unwrap_or_default();
+    if verbose {
+        let _ = writeln!(out, "{}", format_test_verbose_footer(report, daemon_log_path));
+    }
+    out
 }
 
 pub fn format_fast_path_test_output(
@@ -173,11 +321,85 @@ pub fn format_fast_path_test_output(
     color: bool,
     verbose: bool,
 ) -> String {
-    let mut out = daemon::format_fast_path_test_output(report, color).unwrap_or_default();
-    if verbose {
-        let _ = writeln!(out, "{}", format_test_verbose_footer(report));
+    format_fast_path_test_output_with_log(report, color, verbose, None)
+}
+
+pub fn format_status_output(
+    st: &daemon::DaemonStatus,
+    driver_state: &str,
+    driver_hint: &str,
+    fallback_log_path: &Path,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "carnage daemon pid={} up={:.1}s edits={} clif_cache={} (hits={} miss={}) hot_runner={} driver={} rss={:.2} MB",
+        st.pid,
+        st.uptime_secs,
+        st.edits_handled,
+        st.clif_cache_entries,
+        st.clif_cache_hits,
+        st.clif_cache_misses,
+        st.hot_runner_ready,
+        driver_state,
+        st.rss_mb
+    );
+    let _ = writeln!(out, "{driver_hint}");
+    if !st.hot_runner_ready {
+        if let Some(err) = st.hot_runner_error.as_deref() {
+            let _ = writeln!(out, "hot_runner_error: {err}");
+        } else {
+            let _ = writeln!(out, "hot_runner: pending (builds on first `carnage test`)");
+        }
+        let log_path = st
+            .daemon_log_path
+            .as_deref()
+            .unwrap_or_else(|| fallback_log_path.to_str().unwrap_or("daemon.log"));
+        let _ = writeln!(out, "daemon_log: {log_path}");
     }
     out
+}
+
+pub fn format_doctor_output(
+    rustc_ver: &str,
+    driver_status: &str,
+    daemon_status: Option<&daemon::DaemonStatus>,
+    ws_dir: &Path,
+    log_path: &Path,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "rustc:          {rustc_ver}");
+    let _ = writeln!(out, "{driver_status}");
+    let _ = writeln!(out, "daemon_running: {}", daemon_status.is_some());
+    if let Some(st) = daemon_status {
+        let _ = writeln!(out, "hot_runner:     {}", st.hot_runner_ready);
+        if let Some(err) = st.hot_runner_error.as_deref() {
+            let _ = writeln!(out, "hot_runner_err: {err}");
+        }
+    }
+    let _ = writeln!(out, "daemon_log:     {}", log_path.display());
+    let _ = writeln!(out, "workspace:      {}", ws_dir.display());
+    out
+}
+
+pub fn format_doctor_json(
+    rustc_ver: &str,
+    driver_bin: &str,
+    driver_status: &str,
+    daemon_status: Option<&daemon::DaemonStatus>,
+    ws_dir: &Path,
+    log_path: &Path,
+) -> serde_json::Value {
+    serde_json::json!({
+        "rustc": rustc_ver,
+        "carnage_driver": driver_bin,
+        "driver_status": driver_status,
+        "daemon_running": daemon_status.is_some(),
+        "hot_runner_ready": daemon_status.map(|st| st.hot_runner_ready),
+        "hot_runner_error": daemon_status.and_then(|st| st.hot_runner_error.as_deref()),
+        "daemon_log": log_path.display().to_string(),
+        "workspace": ws_dir,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1014,5 +1236,132 @@ mod tests {
         let analyze_out = format_analyze_output(&report, false, false);
         assert!(analyze_out.contains("Impure Unit Tests (HotRunner slow-path):"));
         assert!(analyze_out.contains("crates/foo/src/lib.rs::tests::reads_file::process_or_io ->"));
+    }
+
+    fn sample_daemon_status(
+        hot_runner_ready: bool,
+        hot_runner_error: Option<&str>,
+    ) -> daemon::DaemonStatus {
+        daemon::DaemonStatus {
+            pid: 4242,
+            uptime_secs: 12.3,
+            edits_handled: 5,
+            clif_cache_entries: 2,
+            clif_cache_hits: 3,
+            clif_cache_misses: 1,
+            hot_runner_ready,
+            hot_runner_error: hot_runner_error.map(str::to_string),
+            daemon_log_path: Some("/tmp/carnage-cache/abc/daemon.log".into()),
+            driver_ready: true,
+            driver_issue: None,
+            driver_path: Some("/usr/local/bin/carnage-driver".into()),
+            rss_mb: 48.5,
+            crates: 3,
+            tracked_files: 12,
+            binary_id: "123:456".into(),
+        }
+    }
+
+    #[test]
+    fn usage_lists_all_public_subcommands_structural_lock() {
+        for &cmd in Subcommand::ALL {
+            assert_eq!(
+                Subcommand::parse(cmd.as_str()),
+                Some(cmd),
+                "Subcommand::parse must round-trip `{}`",
+                cmd.as_str()
+            );
+            let name = cmd.as_str();
+            let listed = USAGE.lines().any(|line| {
+                line.strip_prefix("  ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    == Some(name)
+            });
+            if cmd.is_public() {
+                assert!(listed, "USAGE missing public subcommand `{name}`");
+            } else {
+                assert!(!listed, "USAGE should not list hidden subcommand `{name}`");
+            }
+        }
+        assert!(Subcommand::parse("doctor").is_some_and(Subcommand::is_public));
+        assert!(Subcommand::parse("stop").is_some_and(Subcommand::is_public));
+    }
+
+    #[test]
+    fn test_verbose_footer_includes_fallback_reason_and_daemon_log() {
+        let mut rep = sample_test_report("fallback-full-test");
+        rep.fallback_reason =
+            Some("hot_runner disabled: cdylib link failed; ran package cargo test".into());
+        let log_path = Path::new("/tmp/carnage-cache/abc/daemon.log");
+        let out = format_fast_path_test_output_with_log(&rep, false, true, Some(log_path));
+        assert!(
+            out.contains("reason=\"hot_runner disabled: cdylib link failed; ran package cargo test\""),
+            "verbose test footer must include fallback_reason, got: {out}"
+        );
+        assert!(
+            out.contains("daemon_log=/tmp/carnage-cache/abc/daemon.log"),
+            "verbose test footer must include daemon_log path when hot_runner fails, got: {out}"
+        );
+    }
+
+    #[test]
+    fn status_text_output_includes_hot_runner_error_and_daemon_log() {
+        let fallback_log = Path::new("/fallback/daemon.log");
+        let err_st = sample_daemon_status(false, Some("cdylib link failed: missing -lfoo"));
+        let err_out = format_status_output(&err_st, "ready", "driver: ready", fallback_log);
+        assert!(err_out.contains("hot_runner=false"), "got: {err_out}");
+        assert!(
+            err_out.contains("hot_runner_error: cdylib link failed: missing -lfoo"),
+            "status text must print hot_runner_error, got: {err_out}"
+        );
+        assert!(
+            err_out.contains("daemon_log: /tmp/carnage-cache/abc/daemon.log"),
+            "status text must print daemon.log path, got: {err_out}"
+        );
+
+        let pending_st = sample_daemon_status(false, None);
+        let pending_out = format_status_output(&pending_st, "ready", "driver: ready", fallback_log);
+        assert!(pending_out.contains("hot_runner: pending"), "got: {pending_out}");
+        assert!(
+            pending_out.contains("daemon_log: /tmp/carnage-cache/abc/daemon.log"),
+            "got: {pending_out}"
+        );
+
+        let ready_st = sample_daemon_status(true, None);
+        let ready_out = format_status_output(&ready_st, "ready", "driver: ready", fallback_log);
+        assert!(!ready_out.contains("hot_runner_error"), "got: {ready_out}");
+        assert!(!ready_out.contains("hot_runner: pending"), "got: {ready_out}");
+    }
+
+    #[test]
+    fn doctor_reports_hot_runner_error_and_daemon_log_in_text_and_json() {
+        let ws = Path::new("/tmp/ws");
+        let log_path = Path::new("/tmp/carnage-cache/abc/daemon.log");
+        let st = sample_daemon_status(false, Some("cdylib build failed"));
+
+        let text = format_doctor_output("rustc 1.88.0", "driver: ready", Some(&st), ws, log_path);
+        assert!(text.contains("daemon_running: true"), "got: {text}");
+        assert!(text.contains("hot_runner:     false"), "got: {text}");
+        assert!(
+            text.contains("hot_runner_err: cdylib build failed"),
+            "doctor text must include hot_runner_error, got: {text}"
+        );
+        assert!(
+            text.contains("daemon_log:     /tmp/carnage-cache/abc/daemon.log"),
+            "doctor text must include daemon.log path, got: {text}"
+        );
+
+        let json = format_doctor_json(
+            "rustc 1.88.0",
+            "/usr/local/bin/carnage-driver",
+            "driver: ready",
+            Some(&st),
+            ws,
+            log_path,
+        );
+        assert_eq!(json["daemon_running"], true);
+        assert_eq!(json["hot_runner_ready"], false);
+        assert_eq!(json["hot_runner_error"], "cdylib build failed");
+        assert_eq!(json["daemon_log"], "/tmp/carnage-cache/abc/daemon.log");
     }
 }
