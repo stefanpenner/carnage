@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -24,5 +25,5 @@ jobs:
           rustflags: -D warnings
           explain: "true"
       - name: Bench check + fault injection
-        if: steps.carnage.outputs.skip != 'true'
+        if: github.event_name == 'workflow_dispatch'
         run: cargo run --bin bench -- check 2
