@@ -97,6 +97,9 @@ pub struct TokenGraph {
     orig_to_aliases: BTreeMap<String, BTreeSet<String>>,
     /// Local `macro_rules!` names declared per crate.
     local_macros: BTreeMap<String, BTreeSet<String>>,
+    /// Any `macro_rules!` name whose body contains nonlocal items, asset/env macros, or meta-var
+    /// macro calls (`$m!`) — always fails closed even if another harmless macro shares the name.
+    unsafe_local_macros: BTreeSet<String>,
     /// Shadowed std builtin macro names per crate.
     shadowed_builtins: BTreeMap<String, BTreeSet<String>>,
     /// Unresolved macro invocations deferred until all crate files are added: `(crate, macro_name, file, line)`.
@@ -114,6 +117,10 @@ pub struct TokenGraph {
     pending_path_mounts: Vec<(String, String, String, usize)>,
     /// Files mounted via `#[cfg(test)] #[path = "..."]` whose nodes fail closed if reached by BFS.
     path_mounted_files: BTreeSet<String>,
+    /// Binary names referenced via `CARGO_BIN_EXE_<bin>` mapped to consuming `(crate_name, target_label)`.
+    bin_exe_consumers: BTreeMap<String, BTreeSet<(String, String)>>,
+    /// Set when any ingested file references a dynamic/bare `"CARGO_BIN_EXE_"` prefix.
+    has_dynamic_bin_exe: bool,
 }
 
 fn is_safe_builtin_macro(name: &str) -> bool {
@@ -200,6 +207,99 @@ fn collect_all_idents(stream: TokenStream, out: &mut BTreeSet<String>) {
                 out.insert(id.to_string());
             }
             TokenTree::Group(g) => collect_all_idents(g.stream(), out),
+            _ => {}
+        }
+    }
+}
+
+/// Returns `true` if a `macro_rules!` body can inject nonlocal items (`impl`, `extern`, FFI,
+/// `ctor`/`dtor`, nested `macro_rules!`), hide asset/env reads (`include*`, `env`, `option_env`),
+/// or invoke a macro via a metavariable (`$m!(...)`).
+fn macro_body_is_opaque(stream: TokenStream) -> bool {
+    let tts: Vec<TokenTree> = stream.into_iter().collect();
+    for (i, tt) in tts.iter().enumerate() {
+        match tt {
+            TokenTree::Ident(id)
+                if matches!(
+                    id.to_string().as_str(),
+                    "fn"
+                        | "impl"
+                        | "mod"
+                        | "static"
+                        | "const"
+                        | "trait"
+                        | "extern"
+                        | "no_mangle"
+                        | "export_name"
+                        | "link_section"
+                        | "ctor"
+                        | "dtor"
+                        | "macro_rules"
+                        | "include"
+                        | "include_str"
+                        | "include_bytes"
+                        | "env"
+                        | "option_env"
+                ) =>
+            {
+                return true;
+            }
+            TokenTree::Punct(p)
+                if p.as_char() == '$'
+                    && matches!(tts.get(i + 1), Some(TokenTree::Ident(_)))
+                    && matches!(tts.get(i + 2), Some(TokenTree::Punct(q)) if q.as_char() == '!') =>
+            {
+                return true;
+            }
+            TokenTree::Group(g) if macro_body_is_opaque(g.stream()) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Scans tokens for `CARGO_BIN_EXE_<bin>` string literals AND non-literal `env!`/`option_env!`
+/// arguments (e.g. `env!(concat!("CARGO_", "BIN_EXE_mycli"))`) so invisible child-process test
+/// dependencies on workspace binaries are preserved even without direct Rust call edges.
+fn collect_bin_exe_refs(stream: TokenStream, bins: &mut BTreeSet<String>, dynamic: &mut bool) {
+    let tts: Vec<TokenTree> = stream.into_iter().collect();
+    for (i, tt) in tts.iter().enumerate() {
+        match tt {
+            TokenTree::Ident(id)
+                if matches!(id.to_string().as_str(), "env" | "option_env")
+                    && matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                    && let Some(TokenTree::Group(g)) = tts.get(i + 2) =>
+            {
+                // First argument of `env!(name [, msg])` must be a literal string; otherwise
+                // treat as dynamic (e.g. `env!(concat!(...))`) and fail closed.
+                let first_arg: TokenStream = g
+                    .stream()
+                    .into_iter()
+                    .take_while(|t| !matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
+                    .collect();
+                if syn::parse2::<syn::LitStr>(first_arg).is_err() {
+                    *dynamic = true;
+                }
+            }
+            TokenTree::Literal(lit) => {
+                if let Ok(s) = syn::parse2::<syn::LitStr>(TokenTree::Literal(lit.clone()).into()) {
+                    let val = s.value();
+                    if let Some(rest) = val.strip_prefix("CARGO_BIN_EXE_") {
+                        if rest.is_empty()
+                            || !rest
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        {
+                            *dynamic = true;
+                        } else {
+                            bins.insert(rest.to_string());
+                        }
+                    } else if val.contains("CARGO_BIN_EXE_") || val.contains("BIN_EXE_") {
+                        *dynamic = true;
+                    }
+                }
+            }
+            TokenTree::Group(g) => collect_bin_exe_refs(g.stream(), bins, dynamic),
             _ => {}
         }
     }
@@ -486,6 +586,29 @@ impl TokenGraph {
         self.ingested_file_crates
             .insert(rel_path.to_string(), crate_name.to_string());
 
+        if (src.contains("BIN_EXE") || src.contains("env"))
+            && let Ok(raw_ts) = src.parse::<TokenStream>()
+        {
+            let mut bin_refs = BTreeSet::new();
+            let mut dyn_ref = false;
+            collect_bin_exe_refs(raw_ts, &mut bin_refs, &mut dyn_ref);
+            if dyn_ref {
+                self.has_dynamic_bin_exe = true;
+            }
+            let consumer_lbl = match target {
+                TargetKind::Integration(t) if t != "lib" && t != "all" => {
+                    format!("test:{crate_name}:{t}")
+                }
+                _ => format!("test:{crate_name}:all"),
+            };
+            for b in bin_refs {
+                self.bin_exe_consumers
+                    .entry(b)
+                    .or_default()
+                    .insert((crate_name.to_string(), consumer_lbl.clone()));
+            }
+        }
+
         let shadowed = self.shadowed_builtins.entry(crate_name.to_string()).or_default();
         AliasAndShadowVisitor {
             orig_to_aliases: &mut self.orig_to_aliases,
@@ -510,6 +633,24 @@ impl TokenGraph {
 
     pub fn has_line_reflection(&self, rel_path: &str) -> bool {
         self.line_reflection_files.contains(rel_path)
+    }
+
+    pub fn bin_exe_consumers_for(
+        &self,
+        bin_names: &BTreeSet<String>,
+    ) -> Result<Vec<(String, String, String)>, &'static str> {
+        if self.has_dynamic_bin_exe {
+            return Err("dynamic CARGO_BIN_EXE_ prefix reference requires crate-level tests");
+        }
+        let mut out = Vec::new();
+        for b in bin_names {
+            if let Some(consumers) = self.bin_exe_consumers.get(b) {
+                for (crate_name, target_lbl) in consumers {
+                    out.push((b.clone(), crate_name.clone(), target_lbl.clone()));
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn integration_target_has_tests(&self, crate_name: &str, target_name: &str) -> bool {
@@ -833,7 +974,11 @@ impl TokenGraph {
         if let Some(ident) = &m.ident {
             let name = ident.to_string();
             let line = ident.span().start().line;
-            self.local_macros.entry(crate_name.to_string()).or_default().insert(name.clone());
+            if macro_body_is_opaque(m.mac.tokens.clone()) {
+                self.unsafe_local_macros.insert(name.clone());
+            } else {
+                self.local_macros.entry(crate_name.to_string()).or_default().insert(name.clone());
+            }
             let id = format!("macro:{crate_name}::{name}@{rel_path}:{line}");
             self.insert_node(
                 NodeInfo {
@@ -949,7 +1094,10 @@ impl TokenGraph {
                 .shadowed_builtins
                 .get(crate_name)
                 .is_some_and(|s| s.contains(mac));
-            if shadowed || (!is_safe_builtin_macro(mac) && !all_local.contains(mac.as_str())) {
+            if shadowed
+                || self.unsafe_local_macros.contains(mac)
+                || (!is_safe_builtin_macro(mac) && !all_local.contains(mac.as_str()))
+            {
                 return Some(BoundaryWitness {
                     boundary: BoundaryKind::HiddenSyntax,
                     symbol: format!("{mac}!"),

@@ -486,12 +486,14 @@ pub(crate) fn any_file_includes_or_paths_rs(
 ) -> bool {
     let canon_target = resolve_asset_path(root, &target_path.to_string_lossy());
     scan_workspace_assets(root, graph, true, &mut |rs, scan| {
-        let rs_canon = fs::canonicalize(rs).unwrap_or_else(|_| rs.to_path_buf());
-        if rs_canon == canon_target {
-            return false;
+        if scan.unresolved_include || scan.unresolved_path_attr {
+            return true;
         }
-        scan.unresolved_path_attr
-            || scan.includes.iter().chain(&scan.path_attrs).any(|p| *p == canon_target)
+        if scan.includes.contains(&canon_target) {
+            return true;
+        }
+        let rs_canon = fs::canonicalize(rs).unwrap_or_else(|_| rs.to_path_buf());
+        rs_canon != canon_target && scan.path_attrs.contains(&canon_target)
     })
 }
 

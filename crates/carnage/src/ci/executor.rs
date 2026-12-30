@@ -586,10 +586,49 @@ fn parse_failed_test_labels(bin: &CompiledTestBin, combined: &str) -> Vec<String
     if failed.is_empty() { bin.labels.clone() } else { failed }
 }
 
-fn run_one_test_bin(
-    bin: &CompiledTestBin,
-    crate_bins: &CrateBinMap,
-) -> (bool, i32, String, Vec<String>, Vec<String>) {
+fn parse_libtest_list_names(stdout: &str) -> BTreeSet<String> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .strip_suffix(": test")
+                .or_else(|| trimmed.strip_suffix(": benchmark"))
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn parse_libtest_summary_executed(combined: &str) -> Option<usize> {
+    let mut total = 0usize;
+    let mut found = false;
+    for line in combined.lines() {
+        let Some(rest) = line.trim().strip_prefix("test result:") else {
+            continue;
+        };
+        let mut line_total = 0usize;
+        let mut matched_field = false;
+        for part in rest.split(';') {
+            let toks: Vec<&str> = part.split_whitespace().collect();
+            if toks.len() >= 2 {
+                let kind = toks[toks.len() - 1];
+                if matches!(kind, "passed" | "failed" | "ignored")
+                    && let Ok(n) = toks[toks.len() - 2].parse::<usize>()
+                {
+                    line_total += n;
+                    matched_field = true;
+                }
+            }
+        }
+        if matched_field {
+            total += line_total;
+            found = true;
+        }
+    }
+    found.then_some(total)
+}
+
+fn build_test_bin_cmd(bin: &CompiledTestBin, crate_bins: &CrateBinMap) -> Command {
     let mut cmd = Command::new(&bin.exe);
     cmd.current_dir(&bin.manifest_dir)
         .env("CARGO_MANIFEST_DIR", &bin.manifest_dir)
@@ -601,9 +640,81 @@ fn run_one_test_bin(
             .collect();
         cmd.envs(envs);
     }
-    if !bin.exact_filters.is_empty() {
-        cmd.arg("--exact").args(&bin.exact_filters);
+    cmd
+}
+
+fn run_unfiltered_test_bin(
+    bin: &CompiledTestBin,
+    crate_bins: &CrateBinMap,
+    prefix_note: &str,
+) -> (bool, i32, String, Vec<String>, Vec<String>) {
+    let mut cmd = build_test_bin_cmd(bin, crate_bins);
+    match cmd.output() {
+        Ok(out) => {
+            let mut combined = String::from(prefix_note);
+            combined.push_str(&String::from_utf8_lossy(&out.stdout));
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.is_empty() {
+                combined.push_str(&err);
+            }
+            if out.status.success() {
+                (true, 0, combined, bin.labels.clone(), Vec::new())
+            } else {
+                let failed = parse_failed_test_labels(bin, &combined);
+                (false, out.status.code().unwrap_or(1), combined, Vec::new(), failed)
+            }
+        }
+        Err(e) => (
+            false,
+            1,
+            format!("{prefix_note}spawn {} failed: {e}\n", bin.exe.display()),
+            Vec::new(),
+            bin.labels.clone(),
+        ),
     }
+}
+
+fn run_one_test_bin(
+    bin: &CompiledTestBin,
+    crate_bins: &CrateBinMap,
+) -> (bool, i32, String, Vec<String>, Vec<String>) {
+    if bin.exact_filters.is_empty() {
+        return run_unfiltered_test_bin(bin, crate_bins, "");
+    }
+
+    // Fail-closed pre-check: verify every requested `--exact` filter exists in the binary's
+    // actual `--list --format terse` inventory so drifted filter names can never false-green.
+    let list_out = build_test_bin_cmd(bin, crate_bins)
+        .args(["--list", "--format", "terse"])
+        .output();
+    match list_out {
+        Ok(out) if out.status.success() => {
+            let listed = parse_libtest_list_names(&String::from_utf8_lossy(&out.stdout));
+            let missing: Vec<&str> = bin
+                .exact_filters
+                .iter()
+                .filter(|f| !listed.contains(f.as_str()))
+                .map(String::as_str)
+                .collect();
+            if !missing.is_empty() {
+                let note = format!(
+                    "⚠ exact filter(s) [{}] missing from `--list`; failing closed to full binary\n",
+                    missing.join(", ")
+                );
+                return run_unfiltered_test_bin(bin, crate_bins, &note);
+            }
+        }
+        _ => {
+            return run_unfiltered_test_bin(
+                bin,
+                crate_bins,
+                "⚠ `--list --format terse` failed; failing closed to full binary\n",
+            );
+        }
+    }
+
+    let mut cmd = build_test_bin_cmd(bin, crate_bins);
+    cmd.arg("--exact").args(&bin.exact_filters);
     match cmd.output() {
         Ok(out) => {
             let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -612,6 +723,14 @@ fn run_one_test_bin(
                 combined.push_str(&err);
             }
             if out.status.success() {
+                let executed = parse_libtest_summary_executed(&combined).unwrap_or(0);
+                if executed < bin.exact_filters.len() {
+                    let note = format!(
+                        "⚠ exact filters executed {executed}/{} tests; failing closed to full binary\n",
+                        bin.exact_filters.len()
+                    );
+                    return run_unfiltered_test_bin(bin, crate_bins, &note);
+                }
                 (true, 0, combined, bin.labels.clone(), Vec::new())
             } else {
                 let failed = parse_failed_test_labels(bin, &combined);

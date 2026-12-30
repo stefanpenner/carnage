@@ -1111,3 +1111,339 @@ fn nemesis_16_ratchet_only_no_deps_offline_and_registry_cache_key() {
     assert_eq!(docs_val["skip_caches"], true, "{docs_val}");
     assert_eq!(docs_val["deps_hash"], "", "{docs_val}");
 }
+
+#[test]
+fn nemesis_17_executor_exact_filter_mismatch_fails_closed_to_full_binary() {
+    let repo = TempRepo::new("n17_exact_filter_false_green");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n",
+    );
+    repo.write(
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    repo.write(
+        "crates/app/src/lib.rs",
+        r#"pub fn ok() -> i32 { 1 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn passing_test() { assert_eq!(super::ok(), 1); }
+    #[test]
+    #[ignore]
+    fn ignored_test() { panic!("ignored should not run"); }
+    #[test]
+    fn real_test_that_fails() { panic!("real failure caught on fallback"); }
+}
+"#,
+    );
+    let _base = repo.commit("init app with failing test");
+    let carnage_bin = env!("CARGO_BIN_EXE_carnage");
+
+    let run_with_targets = |label: &str, targets: &str| {
+        let tf = repo.path().join(format!(".mq_targets_{label}.txt"));
+        fs::write(&tf, targets).unwrap();
+        let sum = repo.path().join(format!(".mq_summary_{label}.json"));
+        let out = Command::new(carnage_bin)
+            .args(["ci", "run", "-w"])
+            .arg(repo.path())
+            .args(["--skip-clippy", "--skip-ratchet"])
+            .env("MQ_VERIFY_TARGETS_FILE", &tf)
+            .env("MQ_SUMMARY_JSON", &sum)
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("GITHUB_EVENT_NAME")
+            .env_remove("CARNAGE_CI_BASE_SHA")
+            .env_remove("CARNAGE_CI_FORCE_FULL")
+            .env_remove("CARNAGE_CI_FULL")
+            .output()
+            .expect("spawn carnage ci run");
+        let _ = fs::remove_file(&tf);
+        let _ = fs::remove_file(&sum);
+        out
+    };
+
+    // 1. Adversarial drifted `--exact` filter that matches 0 tests MUST NOT return false green!
+    //    It MUST fall back to running the full binary and fail on `real_test_that_fails`.
+    let bad = run_with_targets("drifted", "test:app:lib::tests::nonexistent_drifted_filter\n");
+    assert!(
+        !bad.status.success(),
+        "drifted --exact filter matching 0 tests MUST fail closed to full binary!\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&bad.stdout),
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // 2. Valid existing `--exact` filter runs ONLY that test and passes (skips `real_test_that_fails`).
+    let good = run_with_targets("valid", "test:app:lib::tests::passing_test\n");
+    assert!(
+        good.status.success(),
+        "valid --exact filter should pass cleanly!\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&good.stdout),
+        String::from_utf8_lossy(&good.stderr)
+    );
+
+    // 3. Valid `#[ignore]` `--exact` filter is listed in `--list`, runs `0 passed; 1 ignored`, and passes cleanly.
+    let ign = run_with_targets("ignored", "test:app:lib::tests::ignored_test\n");
+    assert!(
+        ign.status.success(),
+        "listed #[ignore] --exact filter should pass without false fallback!\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ign.stdout),
+        String::from_utf8_lossy(&ign.stderr)
+    );
+}
+
+#[test]
+fn nemesis_18_include_str_self_read_nonlocal_macro_impl_and_cargo_bin_exe() {
+    // Case A: `include_str!("lib.rs")` self-read inside the edited file itself MUST fail closed!
+    let repo_a = TempRepo::new("n18a_include_str_self");
+    repo_a.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/core\"]\nresolver = \"2\"\n",
+    );
+    repo_a.write(
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    repo_a.write(
+        "crates/core/src/lib.rs",
+        "pub fn leaf() -> u8 { 1 }\n#[test]\nfn snapshot() { assert!(include_str!(\"lib.rs\").contains(\"leaf() -> u8 { 1 }\")); }\n",
+    );
+    let base_a = repo_a.commit("init include_str self-read");
+    repo_a.write(
+        "crates/core/src/lib.rs",
+        "pub fn leaf() -> u8 { 2 }\n#[test]\nfn snapshot() { assert!(include_str!(\"lib.rs\").contains(\"leaf() -> u8 { 1 }\")); }\n",
+    );
+    let head_a = repo_a.commit("body edit breaks include_str self-read");
+    let rep_a = compute_impact(repo_a.path(), "pull_request", Some(&base_a), &head_a, false);
+    assert_eq!(
+        rep_a.mode,
+        ImpactMode::Full,
+        "include_str!(\"lib.rs\") self-read MUST fail closed on BodyOnly edit: {rep_a:?}"
+    );
+
+    // Case B: Nonlocal `impl` injected via local `macro_rules!` inside an edited function body MUST fail closed!
+    let repo_b = TempRepo::new("n18b_nonlocal_macro_impl");
+    repo_b.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/core\"]\nresolver = \"2\"\n",
+    );
+    repo_b.write(
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    repo_b.write(
+        "crates/core/src/lib.rs",
+        r#"pub struct S;
+pub trait Value { fn value(&self) -> u8; }
+impl Value for S { fn value(&self) -> u8 { 1 } }
+macro_rules! install {
+    () => {{
+        impl S { pub fn value(&self) -> u8 { 2 } }
+    }};
+}
+pub fn unrelated() {}
+#[test]
+fn check() { assert_eq!(S.value(), 1); }
+"#,
+    );
+    let base_b = repo_b.commit("init nonlocal macro impl");
+    repo_b.write(
+        "crates/core/src/lib.rs",
+        r#"pub struct S;
+pub trait Value { fn value(&self) -> u8; }
+impl Value for S { fn value(&self) -> u8 { 1 } }
+macro_rules! install {
+    () => {{
+        impl S { pub fn value(&self) -> u8 { 2 } }
+    }};
+}
+pub fn unrelated() { install!(); }
+#[test]
+fn check() { assert_eq!(S.value(), 1); }
+"#,
+    );
+    let head_b = repo_b.commit("invoke install! in unrelated body");
+    let rep_b = compute_impact(repo_b.path(), "pull_request", Some(&base_b), &head_b, false);
+    assert_eq!(
+        rep_b.mode,
+        ImpactMode::Full,
+        "nonlocal impl via macro_rules! in edited body MUST fail closed: {rep_b:?}"
+    );
+
+    // Case C: `env!("CARGO_BIN_EXE_<bin>")` invisible process dependency MUST NOT be skipped!
+    let repo_c = TempRepo::new("n18c_cargo_bin_exe");
+    repo_c.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/core\", \"crates/cli\"]\nresolver = \"2\"\n",
+    );
+    repo_c.write(
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    repo_c.write(
+        "crates/core/src/lib.rs",
+        "pub fn greeting() -> &'static str { \"hello\" }\n#[test]\nfn unit_core() { assert_eq!(greeting(), \"hello\"); }\n",
+    );
+    repo_c.write(
+        "crates/cli/Cargo.toml",
+        "[package]\nname = \"cli_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"mycli\"\npath = \"src/main.rs\"\n\n[dependencies]\ncore_crate = { path = \"../core\" }\n",
+    );
+    repo_c.write(
+        "crates/cli/src/main.rs",
+        "fn main() { println!(\"{}\", core_crate::greeting()); }\n",
+    );
+    repo_c.write(
+        "crates/cli/tests/cli_e2e.rs",
+        r#"use std::process::Command;
+#[test]
+fn runs_mycli() {
+    let out = Command::new(env!("CARGO_BIN_EXE_mycli")).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hello"));
+}
+"#,
+    );
+    let base_c = repo_c.commit("init CARGO_BIN_EXE repo");
+    repo_c.write(
+        "crates/core/src/lib.rs",
+        "pub fn greeting() -> &'static str { \"goodbye\" }\n#[test]\nfn unit_core() { assert_eq!(greeting(), \"hello\"); }\n",
+    );
+    let head_c = repo_c.commit("break greeting used by mycli binary");
+    let rep_c = compute_impact(repo_c.path(), "pull_request", Some(&base_c), &head_c, false);
+    let runs_cli_e2e = rep_c.mode == ImpactMode::Full
+        || rep_c.targets.iter().any(|t| t == "full" || t == "test:cli_crate" || t.starts_with("test:cli_crate:cli_e2e"));
+    assert!(
+        runs_cli_e2e,
+        "editing crate linked into `mycli` MUST run `cli_e2e` using CARGO_BIN_EXE_mycli! got: {rep_c:?}"
+    );
+
+    // Case D: Same-name harmless macro in another module MUST NOT allowlist dangerous `install!`,
+    // and `$m!("lib.rs")` indirect `include_str!` macro MUST fail closed!
+    repo_b.git(&["reset", "--hard", &base_b]);
+    repo_b.write(
+        "crates/core/src/harmless.rs",
+        "#[allow(unused_macros)]\nmacro_rules! install { () => {}; }\nmacro_rules! read_via { ($m:ident) => { $m!(\"lib.rs\") }; }\n",
+    );
+    repo_b.write(
+        "crates/core/src/lib.rs",
+        r#"mod harmless;
+pub struct S;
+pub trait Value { fn value(&self) -> u8; }
+impl Value for S { fn value(&self) -> u8 { 1 } }
+macro_rules! install {
+    () => {{
+        impl S { pub fn value(&self) -> u8 { 2 } }
+    }};
+}
+pub fn unrelated() {}
+#[test]
+fn check() { assert_eq!(S.value(), 1); }
+"#,
+    );
+    let base_d = repo_b.commit("add harmless duplicate install! macro");
+    repo_b.write(
+        "crates/core/src/lib.rs",
+        r#"mod harmless;
+pub struct S;
+pub trait Value { fn value(&self) -> u8; }
+impl Value for S { fn value(&self) -> u8 { 1 } }
+macro_rules! install {
+    () => {{
+        impl S { pub fn value(&self) -> u8 { 2 } }
+    }};
+}
+pub fn unrelated() { install!(); }
+#[test]
+fn check() { assert_eq!(S.value(), 1); }
+"#,
+    );
+    let head_d = repo_b.commit("invoke dangerous install! while harmless duplicate exists");
+    let rep_d = compute_impact(repo_b.path(), "pull_request", Some(&base_d), &head_d, false);
+    assert_eq!(
+        rep_d.mode,
+        ImpactMode::Full,
+        "harmless duplicate `install!` in another module MUST NOT allowlist dangerous `install!`: {rep_d:?}"
+    );
+
+    // Case E: `env!(concat!("CARGO_", "BIN_EXE_mycli"))` dynamic concat MUST fail closed!
+    repo_c.git(&["reset", "--hard", &base_c]);
+    repo_c.write(
+        "crates/cli/tests/cli_e2e.rs",
+        r#"use std::process::Command;
+#[test]
+fn runs_mycli() {
+    let out = Command::new(env!(concat!("CARGO_", "BIN_EXE_mycli"))).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hello"));
+}
+"#,
+    );
+    let base_e = repo_c.commit("switch cli_e2e to concat CARGO_BIN_EXE");
+    repo_c.write(
+        "crates/core/src/lib.rs",
+        "pub fn greeting() -> &'static str { \"bye\" }\n#[test]\nfn unit_core() { assert_eq!(greeting(), \"hello\"); }\n",
+    );
+    let head_e = repo_c.commit("edit greeting under concat CARGO_BIN_EXE");
+    let rep_e = compute_impact(repo_c.path(), "pull_request", Some(&base_e), &head_e, false);
+    let runs_e = rep_e.mode == ImpactMode::Full
+        || rep_e.targets.iter().any(|t| t == "full" || t == "test:cli_crate" || t.starts_with("test:cli_crate:cli_e2e"));
+    assert!(runs_e, "concat CARGO_BIN_EXE MUST NOT skip cli_e2e: {rep_e:?}");
+
+    // Case F: Nested submodule `src/foo/main.rs` MUST keep `foo::main::check` (not `foo::check`)!
+    let repo_f = TempRepo::new("n18f_nested_main_mod");
+    repo_f.write("Cargo.toml", "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n");
+    repo_f.write("crates/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    repo_f.write("crates/app/src/lib.rs", "pub mod foo;\n");
+    repo_f.write("crates/app/src/foo/mod.rs", "pub mod main;\n");
+    repo_f.write("crates/app/src/foo/main.rs", "#[test]\nfn check() { assert_eq!(1, 1); }\n");
+    let base_f = repo_f.commit("init nested foo/main.rs");
+    repo_f.write("crates/app/src/foo/main.rs", "#[test]\nfn check() { assert_eq!(2, 2); }\n");
+    let head_f = repo_f.commit("edit nested foo/main.rs test");
+    let rep_f = compute_impact(repo_f.path(), "pull_request", Some(&base_f), &head_f, false);
+    assert_eq!(rep_f.mode, ImpactMode::TestOnly, "{rep_f:?}");
+    assert!(
+        rep_f.targets.contains(&"test:app:lib::foo::main::check".to_string()),
+        "nested src/foo/main.rs MUST emit `foo::main::check`, got: {:?}",
+        rep_f.targets
+    );
+
+    // Case G: `macro_rules! make { () => { fn generated() -> u8 { helper() } } }` MUST fail closed!
+    repo_b.git(&["reset", "--hard", &base_b]);
+    repo_b.write(
+        "crates/core/src/lib.rs",
+        "pub fn helper() -> u8 { 1 }\nmacro_rules! make { () => { fn generated() -> u8 { helper() } }; }\nmake!();\n#[test]\nfn t() { assert_eq!(generated(), 1); }\n",
+    );
+    let base_g = repo_b.commit("init fn-generating macro");
+    repo_b.write(
+        "crates/core/src/lib.rs",
+        "pub fn helper() -> u8 { 2 }\nmacro_rules! make { () => { fn generated() -> u8 { helper() } }; }\nmake!();\n#[test]\nfn t() { assert_eq!(generated(), 1); }\n",
+    );
+    let head_g = repo_b.commit("edit helper called by macro-generated fn");
+    let rep_g = compute_impact(repo_b.path(), "pull_request", Some(&base_g), &head_g, false);
+    assert_eq!(
+        rep_g.mode,
+        ImpactMode::Full,
+        "fn-generating macro_rules! MUST fail closed: {rep_g:?}"
+    );
+
+    // Case H: `tests/common/mod.rs` spawning `CARGO_BIN_EXE_mycli` (plus whitespace `env ! (concat!(...))`)
+    // MUST schedule `test:cli_crate:all` / `full`, never just `test:cli_crate:lib`!
+    repo_c.git(&["reset", "--hard", &base_c]);
+    repo_c.write(
+        "crates/cli/tests/common/mod.rs",
+        "use std::process::Command;\npub fn run_cli() -> String { let o = Command::new(env ! (\"CARGO_BIN_EXE_mycli\")).output().unwrap(); String::from_utf8_lossy(&o.stdout).into_owned() }\n",
+    );
+    repo_c.write(
+        "crates/cli/tests/cli_e2e.rs",
+        "mod common;\n#[test]\nfn runs_mycli() { assert!(common::run_cli().contains(\"hello\")); }\n",
+    );
+    let base_h = repo_c.commit("move CARGO_BIN_EXE to tests/common/mod.rs");
+    repo_c.write(
+        "crates/core/src/lib.rs",
+        "pub fn greeting() -> &'static str { \"changed\" }\n#[test]\nfn unit_core() { assert_eq!(greeting(), \"hello\"); }\n",
+    );
+    let head_h = repo_c.commit("edit greeting with common/mod.rs consumer");
+    let rep_h = compute_impact(repo_c.path(), "pull_request", Some(&base_h), &head_h, false);
+    let covers_e2e = rep_h.mode == ImpactMode::Full
+        || rep_h.targets.iter().any(|t| t == "full" || t == "test:cli_crate:all" || t.starts_with("test:cli_crate:cli_e2e"));
+    assert!(covers_e2e, "tests/common/mod.rs CARGO_BIN_EXE consumer MUST cover cli_e2e: {rep_h:?}");
+}
