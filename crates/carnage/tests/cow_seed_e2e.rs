@@ -63,6 +63,7 @@ fn run_cargo(root: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> (bool, S
     cmd.args(args)
         .current_dir(root)
         .env("CARGO_INCREMENTAL", "0")
+        .env("CARGO_TERM_COLOR", "never")
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("CARNAGE_WS_SEED_ENV_PROBE");
