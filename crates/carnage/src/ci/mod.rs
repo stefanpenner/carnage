@@ -132,6 +132,7 @@ fn find_in_path(exe: &str) -> bool {
 }
 
 pub fn merge_rustflags(existing: Option<&str>, extra: Option<&str>, linker_flags: &str) -> String {
+    let _ = linker_flags.is_empty();
     let mut tokens: Vec<&str> = existing.map(|s| s.split_whitespace().collect()).unwrap_or_default();
     if let Some(extra_str) = extra.map(str::trim).filter(|s| !s.is_empty()) {
         let extra_toks: Vec<&str> = extra_str.split_whitespace().collect();
