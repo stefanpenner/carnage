@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::ci::scope::{
     WorkspaceGraph, any_crate_includes_doc_files, any_cross_crate_source_consumer,
     any_file_includes_or_paths_rs, any_file_references_rs, collect_crate_rs_files, is_doc_path,
-    is_ratchet_path, load_workspace_graph, read_pr_diff_entries,
+    is_non_code_path, is_ratchet_path, load_workspace_graph, read_pr_diff_entries,
 };
 use crate::gate::{GateDecision, evaluate_gate, fingerprint_source};
 use format::{
@@ -691,7 +691,7 @@ fn collect_edited_crates(
     let (mut edited_crates, mut changed_rs, mut all_modified_only) =
         (BTreeSet::new(), BTreeSet::new(), true);
     for (status, rel) in entries {
-        if is_doc_path(rel) || is_ratchet_path(rel) {
+        if is_non_code_path(rel) {
             continue;
         }
         if !rel.ends_with(".rs") {
@@ -736,7 +736,7 @@ fn check_head_overlay_boundaries(
 ) -> Option<BoundaryWitness> {
     let mut changed_tg = TokenGraph::default();
     for (_, rel) in entries {
-        if !is_doc_path(rel)
+        if !is_non_code_path(rel)
             && rel.ends_with(".rs")
             && let Some(owner) = graph.owner_for_file(&root.join(rel))
             && let Some(src) = git_show_file(root, head_rev, rel)
@@ -791,7 +791,7 @@ fn evaluate_entries_against_graph(
 ) -> ImpactReport {
     let non_code_paths: Vec<String> = entries
         .iter()
-        .filter(|(_, p)| is_doc_path(p) || is_ratchet_path(p))
+        .filter(|(_, p)| is_non_code_path(p))
         .map(|(_, p)| p.clone())
         .collect();
     let ratchet_touched = entries.iter().any(|(_, p)| is_ratchet_path(p));
@@ -866,7 +866,7 @@ fn evaluate_entries_against_graph(
             reason: None,
         };
     }
-    if entries.iter().any(|(st, p)| !is_doc_path(p) && !is_ratchet_path(p) && (st == "A" || st == "D"))
+    if entries.iter().any(|(st, p)| !is_non_code_path(p) && (st == "A" || st == "D"))
         && let Some(rep) = try_standalone_test_add_or_remove(root, graph, entries)
     {
         return attach_ratchet_target(rep, ratchet_touched);
@@ -933,7 +933,7 @@ fn evaluate_entries_against_graph(
     if let Some(ref_rel) = entries
         .iter()
         .map(|(_, rel)| rel)
-        .find(|rel| !is_doc_path(rel) && !is_ratchet_path(rel) && any_file_includes_or_paths_rs(root, graph, &root.join(rel)))
+        .find(|rel| !is_non_code_path(rel) && any_file_includes_or_paths_rs(root, graph, &root.join(rel)))
     {
         let witness = BoundaryWitness {
             boundary: BoundaryKind::HiddenSyntax,
@@ -1236,8 +1236,8 @@ pub fn compute_impact(
         Ok(e) => e,
         Err(reason) => return full_report(reason, Vec::new()),
     };
-    let all_docs = !entries.is_empty() && entries.iter().all(|(_, p)| is_doc_path(p));
-    let graph = match load_workspace_graph(root, all_docs) {
+    let all_non_code = !entries.is_empty() && entries.iter().all(|(_, p)| is_non_code_path(p));
+    let graph = match load_workspace_graph(root, all_non_code) {
         Ok(g) => g,
         Err(reason) => return full_report(reason, Vec::new()),
     };
@@ -1251,7 +1251,16 @@ pub fn compute_git_mq_batch(root: &Path, req: &GitMqImpactRequest) -> GitMqImpac
     let root = root_buf.as_path();
     let mut results = BTreeMap::new();
 
-    let graph = match load_workspace_graph(root, false) {
+    let all_batch_non_code = !req.changes.is_empty()
+        && req.changes.iter().all(|c| {
+            if !c.file_changes.is_empty() {
+                c.file_changes.iter().all(|fc| is_non_code_path(&fc.path))
+            } else {
+                !c.paths.is_empty() && c.paths.iter().all(|p| is_non_code_path(p))
+            }
+        });
+
+    let graph = match load_workspace_graph(root, all_batch_non_code) {
         Ok(g) => g,
         Err(reason) => {
             for c in &req.changes {
@@ -1267,8 +1276,10 @@ pub fn compute_git_mq_batch(root: &Path, req: &GitMqImpactRequest) -> GitMqImpac
         }
     };
 
-    let all_members = graph.members.clone();
-    let shared_tg = build_workspace_token_graph(root, &graph, &all_members);
+    let shared_tg = (!all_batch_non_code).then(|| {
+        let all_members = graph.members.clone();
+        build_workspace_token_graph(root, &graph, &all_members)
+    });
 
     for change in &req.changes {
         let entries: Vec<(String, String)> = if !change.file_changes.is_empty() {
@@ -1293,7 +1304,7 @@ pub fn compute_git_mq_batch(root: &Path, req: &GitMqImpactRequest) -> GitMqImpac
                 &req.base_sha,
                 change.head_sha.as_deref(),
                 &entries,
-                Some(&shared_tg),
+                shared_tg.as_ref(),
             )
         };
         results.insert(change.id.clone(), GitMqItemImpact::from_report(&rep));

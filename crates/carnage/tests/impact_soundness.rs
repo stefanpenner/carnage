@@ -951,3 +951,163 @@ fn nemesis_15_cfg_test_path_mount_allows_unrelated_edits_and_fails_closed_on_eve
     let rep_out = compute_impact(repo.path(), "pull_request", Some(&base_out), &h_out, false);
     assert_eq!(rep_out.mode, ImpactMode::Full, "outside-src #[path] MUST fail closed: {rep_out:?}");
 }
+
+#[test]
+fn nemesis_16_ratchet_only_no_deps_offline_and_registry_cache_key() {
+    let repo = TempRepo::new("n16_ratchet_offline_nodeps");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n",
+    );
+    // Declare a nonexistent crates.io dependency + Cargo.lock so ANY non-`--no-deps`
+    // `cargo metadata` call fails hard under an empty CARGO_HOME + CARGO_NET_OFFLINE=true.
+    repo.write(
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nnonexistent_nemesis_dep_xyz = \"99.0.0\"\n",
+    );
+    repo.write(
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"nonexistent_nemesis_dep_xyz\",\n]\n\n[[package]]\nname = \"nonexistent_nemesis_dep_xyz\"\nversion = \"99.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    );
+    repo.write("crates/app/src/lib.rs", "pub fn ok() -> i32 { 1 }\n");
+    repo.write("README.md", "# Demo\n");
+    repo.write(".carnage/ratchet.txt", "# carnage ratchet allowlist\n");
+    let base = repo.commit("init offline repo with external lock dep");
+
+    // Empty CARGO_HOME + CARGO_NET_OFFLINE=true guarantees zero network access and fails any
+    // accidental `cargo metadata` without `--no-deps`.
+    let empty_cargo_home = repo.path().join(".empty_cargo_home");
+    fs::create_dir_all(&empty_cargo_home).unwrap();
+    let carnage_bin = env!("CARGO_BIN_EXE_carnage");
+    let isolated_cmd = || {
+        let mut cmd = Command::new(carnage_bin);
+        cmd.env("CARGO_HOME", &empty_cargo_home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("GITHUB_EVENT_NAME")
+            .env_remove("CARNAGE_CI_BASE_SHA")
+            .env_remove("CARNAGE_CI_FORCE_FULL")
+            .env_remove("CARNAGE_CI_FULL");
+        cmd
+    };
+
+    // 1. Ratchet-only edit -> `carnage impact`, `carnage impact --format=git-mq`, and
+    //    `carnage ci plan` ALL succeed offline without resolving external crates.
+    repo.write(
+        ".carnage/ratchet.txt",
+        "# carnage ratchet allowlist\n# offline check\n",
+    );
+    let h_ratchet = repo.commit("edit ratchet baseline");
+
+    let out_impact = isolated_cmd()
+        .args(["impact", "-w"])
+        .arg(repo.path())
+        .args(["--base", &base, "--head", &h_ratchet, "--json"])
+        .output()
+        .expect("spawn carnage impact");
+    assert!(
+        out_impact.status.success(),
+        "ratchet-only impact must succeed offline with empty CARGO_HOME: {}",
+        String::from_utf8_lossy(&out_impact.stderr)
+    );
+    let impact_val: serde_json::Value =
+        serde_json::from_slice(&out_impact.stdout).expect("parse impact json");
+    assert_eq!(impact_val["mode"], "ratchet-only", "{impact_val}");
+    assert_eq!(impact_val["fast_lane"], true, "{impact_val}");
+    assert_eq!(impact_val["targets"], serde_json::json!(["ratchet"]), "{impact_val}");
+
+    // 2. git-mq batch with ratchet-only + docs-only commits succeeds offline via `--no-deps`.
+    let mq_req = serde_json::json!({
+        "schema_version": 1,
+        "base_sha": base,
+        "changes": [
+            {
+                "id": "r1",
+                "head_sha": h_ratchet,
+                "paths": [".carnage/ratchet.txt"],
+                "file_changes": [{"status": "M", "path": ".carnage/ratchet.txt"}]
+            },
+            {
+                "id": "d1",
+                "paths": ["README.md"],
+                "file_changes": [{"status": "M", "path": "README.md"}]
+            }
+        ]
+    });
+    let mut mq_child = isolated_cmd()
+        .args(["impact", "-w"])
+        .arg(repo.path())
+        .arg("--format=git-mq")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn carnage impact --format=git-mq");
+    {
+        use std::io::Write as _;
+        let stdin = mq_child.stdin.as_mut().unwrap();
+        stdin.write_all(mq_req.to_string().as_bytes()).unwrap();
+    }
+    let mq_out = mq_child.wait_with_output().expect("wait git-mq");
+    assert!(
+        mq_out.status.success(),
+        "git-mq non-code batch must succeed offline: {}",
+        String::from_utf8_lossy(&mq_out.stderr)
+    );
+    let mq_val: serde_json::Value =
+        serde_json::from_slice(&mq_out.stdout).expect("parse git-mq json");
+    assert_eq!(mq_val["results"]["r1"]["mode"], "scoped", "{mq_val}");
+    assert_eq!(mq_val["results"]["r1"]["fast_lane"], true, "{mq_val}");
+    assert_eq!(mq_val["results"]["r1"]["verify"], serde_json::json!(["ratchet"]), "{mq_val}");
+    assert_eq!(mq_val["results"]["d1"]["mode"], "scoped", "{mq_val}");
+    assert_eq!(mq_val["results"]["d1"]["fast_lane"], true, "{mq_val}");
+    assert_eq!(mq_val["results"]["d1"]["verify"], serde_json::json!([]), "{mq_val}");
+
+    // 3. `carnage ci plan --json` on ratchet-only sets `skip=false`, `skip_caches=true`
+    //    (skipping CoW seeds) AND populates `deps_hash` (16 hex chars) so `action.yml`
+    //    restores only `registry_cache` for sound TCB/proc-macro ratchet checks.
+    let out_plan = isolated_cmd()
+        .env("GITHUB_EVENT_NAME", "pull_request")
+        .env("CARNAGE_CI_BASE_SHA", &base)
+        .args(["ci", "plan", "-w"])
+        .arg(repo.path())
+        .args(["--head", &h_ratchet, "--json"])
+        .output()
+        .expect("spawn carnage ci plan");
+    assert!(
+        out_plan.status.success(),
+        "ci plan ratchet-only must succeed offline: {}",
+        String::from_utf8_lossy(&out_plan.stderr)
+    );
+    let plan_val: serde_json::Value =
+        serde_json::from_slice(&out_plan.stdout).expect("parse plan json");
+    assert_eq!(plan_val["mode"]["kind"], "ratchet-only", "{plan_val}");
+    assert_eq!(plan_val["skip"], false, "{plan_val}");
+    assert_eq!(plan_val["skip_caches"], true, "{plan_val}");
+    assert_eq!(plan_val["cache_key"], "", "{plan_val}");
+    assert_eq!(plan_val["ws_cache_key"], "", "{plan_val}");
+    let deps_hash = plan_val["deps_hash"].as_str().unwrap_or("");
+    assert_eq!(deps_hash.len(), 16, "ratchet-only must populate 16-char deps_hash: {plan_val}");
+    assert!(deps_hash.chars().all(|c| c.is_ascii_hexdigit()), "{deps_hash}");
+
+    // 4. `carnage ci plan --json` on docs-only keeps `skip=true` and `deps_hash=""`
+    //    (skipping ALL caches including registry_cache).
+    repo.git(&["reset", "--hard", &base]);
+    repo.write("README.md", "# Demo updated\n");
+    let h_docs = repo.commit("edit docs only");
+    let out_docs = isolated_cmd()
+        .env("GITHUB_EVENT_NAME", "pull_request")
+        .env("CARNAGE_CI_BASE_SHA", &base)
+        .args(["ci", "plan", "-w"])
+        .arg(repo.path())
+        .args(["--head", &h_docs, "--json"])
+        .output()
+        .expect("spawn carnage ci plan docs");
+    assert!(out_docs.status.success());
+    let docs_val: serde_json::Value = serde_json::from_slice(&out_docs.stdout).unwrap();
+    assert_eq!(docs_val["mode"]["kind"], "docs-only", "{docs_val}");
+    assert_eq!(docs_val["skip"], true, "{docs_val}");
+    assert_eq!(docs_val["skip_caches"], true, "{docs_val}");
+    assert_eq!(docs_val["deps_hash"], "", "{docs_val}");
+}

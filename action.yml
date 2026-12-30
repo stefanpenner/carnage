@@ -32,7 +32,7 @@ runs:
 
     - name: Restore Cargo registry cache
       id: registry_cache
-      if: steps.plan.outputs.skip != 'true' && steps.plan.outputs.skip_caches != 'true'
+      if: steps.plan.outputs.skip != 'true'
       uses: actions/cache@v6
       with:
         path: |
