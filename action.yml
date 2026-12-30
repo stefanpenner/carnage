@@ -30,7 +30,7 @@ runs:
         CARNAGE_CI_RUSTFLAGS: ${{ inputs.rustflags }}
       run: '"${{ steps.boot.outputs.bin }}" ci plan -w "${{ inputs.workspace }}" --profile "${{ inputs.profile }}"'
 
-    - name: Restore CoW Seed cache
+    - name: Restore CoW Dep Seed cache
       id: cache
       if: steps.plan.outputs.skip != 'true'
       uses: actions/cache@v6
@@ -43,6 +43,24 @@ runs:
         key: ${{ steps.plan.outputs.cache_key }}
         restore-keys: ${{ steps.plan.outputs.restore_key }}
 
+    - name: Restore CoW Workspace Seed cache (PR)
+      id: ws_cache_pr
+      if: steps.plan.outputs.skip != 'true' && github.event_name == 'pull_request'
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.cache/carnage/ws-seed
+        key: ${{ steps.plan.outputs.ws_cache_key }}
+        restore-keys: ${{ steps.plan.outputs.ws_restore_key }}
+
+    - name: Restore CoW Workspace Seed cache (push)
+      id: ws_cache_push
+      if: steps.plan.outputs.skip != 'true' && github.event_name != 'pull_request'
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/carnage/ws-seed
+        key: ${{ steps.plan.outputs.ws_cache_key }}
+        restore-keys: ${{ steps.plan.outputs.ws_restore_key }}
+
     - name: Verify workspace
       id: verify
       if: steps.plan.outputs.skip != 'true'
@@ -51,6 +69,7 @@ runs:
         CARNAGE_CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         CARNAGE_CI_RUSTFLAGS: ${{ inputs.rustflags }}
         CARNAGE_CI_SAVE_SEED: "true"
+        CARNAGE_CI_SAVE_WS_SEED: ${{ github.event_name != 'pull_request' && 'true' || 'false' }}
         CARNAGE_SEED_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
         CARNAGE_IMPACT_EXPLAIN: ${{ inputs.explain }}
       run: '"${{ steps.boot.outputs.bin }}" ci run -w "${{ inputs.workspace }}" --profile "${{ inputs.profile }}"'

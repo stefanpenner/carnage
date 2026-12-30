@@ -1,6 +1,6 @@
 [package]
 name = "carnage"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/stefanpenner/carnage"
@@ -60,6 +60,7 @@ allow_io = [
     "init",
     "seed",
     "seed::os",
+    "seed::ws",
     "workspace",
 ]
 allow_ffi = ["app", "daemon", "hot_runner", "seed::os"]
