@@ -10,6 +10,7 @@
 //!   `bazel-out/` untouched.
 
 mod os;
+pub mod ws;
 #[cfg(test)]
 mod tests;
 

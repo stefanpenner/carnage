@@ -1112,6 +1112,7 @@ pub fn run() -> ExitCode {
                 skip_ratchet: ci_skip_ratchet || d.skip_ratchet,
                 dogfood_check: ci_dogfood_check || d.dogfood_check,
                 save_seed: ci_save_seed || d.save_seed,
+                save_ws_seed: d.save_ws_seed,
                 cache_hit: ci_cache_hit.unwrap_or(d.cache_hit),
                 explain: explain || d.explain,
                 color,

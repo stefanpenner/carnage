@@ -529,7 +529,7 @@ fn build_clippy_invocations(plan: &TargetPlan, is_release: bool) -> Vec<(Vec<Str
             .map(|pkg| {
                 (
                     vec![format!("clippy:{pkg}:lib")],
-                    make(&["-p".into(), pkg.clone(), "--lib".into()]),
+                    make(&["-p".into(), pkg.clone(), "--lib".into(), "--tests".into()]),
                 )
             }),
     );
@@ -998,5 +998,14 @@ mod tests {
         assert_eq!(clippy_invs.len(), 1, "must combine clippy_all crates into 1 cargo call: {clippy_invs:?}");
         assert!(clippy_invs[0].1.windows(2).any(|w| w == ["-p", "a"]));
         assert!(clippy_invs[0].1.windows(2).any(|w| w == ["-p", "b"]));
+    }
+
+    #[test]
+    fn clippy_lib_includes_tests_flag_to_match_test_feature_graph() {
+        let p = TargetPlan::parse(&["clippy:blood-examples:lib".into()]);
+        let invs = build_clippy_invocations(&p, false);
+        assert_eq!(invs.len(), 1);
+        assert!(invs[0].1.iter().any(|a| a == "--lib"), "args: {:?}", invs[0].1);
+        assert!(invs[0].1.iter().any(|a| a == "--tests"), "args: {:?}", invs[0].1);
     }
 }

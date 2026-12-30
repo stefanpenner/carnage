@@ -34,6 +34,10 @@ pub struct CiPlan {
     pub deps_hash: String,
     pub cache_key: String,
     pub restore_key: String,
+    #[serde(default)]
+    pub ws_cache_key: String,
+    #[serde(default)]
+    pub ws_restore_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +69,7 @@ pub struct CiOptions {
     pub skip_ratchet: bool,
     pub dogfood_check: bool,
     pub save_seed: bool,
+    pub save_ws_seed: bool,
     pub cache_hit: bool,
     pub explain: bool,
     pub color: ColorMode,
@@ -90,6 +95,7 @@ impl Default for CiOptions {
             skip_ratchet: false,
             dogfood_check: false,
             save_seed: false,
+            save_ws_seed: false,
             cache_hit: false,
             explain: false,
             color: ColorMode::Auto,
@@ -110,6 +116,7 @@ impl CiOptions {
             skip_ratchet: env_bool("CARNAGE_CI_SKIP_RATCHET"),
             dogfood_check: env_bool("CARNAGE_CI_DOGFOOD_CHECK"),
             save_seed: env_bool("CARNAGE_CI_SAVE_SEED"),
+            save_ws_seed: env_bool("CARNAGE_CI_SAVE_WS_SEED"),
             cache_hit: env_bool("CARNAGE_SEED_CACHE_HIT"),
             explain: env_bool("CARNAGE_IMPACT_EXPLAIN"),
             ..Self::default()
@@ -274,6 +281,8 @@ fn build_ci_plan_inner(opts: &CiOptions, pre_cache: bool) -> Result<CiPlan, Stri
             deps_hash: String::new(),
             cache_key: String::new(),
             restore_key: String::new(),
+            ws_cache_key: String::new(),
+            ws_restore_key: String::new(),
         });
     }
 
@@ -286,8 +295,11 @@ fn build_ci_plan_inner(opts: &CiOptions, pre_cache: bool) -> Result<CiPlan, Stri
     let (env_key, deps_hash) = seed::resolve_seed_keys_with_rustflags(&root, &opts.profile, &resolved_rustflags);
     let os_tag = env::var("RUNNER_OS").unwrap_or_else(|_| env::consts::OS.into());
     let arch_tag = env::var("RUNNER_ARCH").unwrap_or_else(|_| env::consts::ARCH.into());
-    let restore_key = format!("carnage-seed-v5-{os_tag}-{arch_tag}-{env_key}-");
+    let restore_key = format!("carnage-seed-v6-{os_tag}-{arch_tag}-{env_key}-");
     let cache_key = format!("{restore_key}{deps_hash}");
+    let ws_commit = resolve_ws_commit_sha(&root, opts);
+    let ws_restore_key = format!("carnage-ws-v1-{os_tag}-{arch_tag}-{env_key}-{deps_hash}-");
+    let ws_cache_key = format!("{ws_restore_key}{ws_commit}");
 
     Ok(CiPlan {
         mode,
@@ -301,15 +313,42 @@ fn build_ci_plan_inner(opts: &CiOptions, pre_cache: bool) -> Result<CiPlan, Stri
         deps_hash,
         cache_key,
         restore_key,
+        ws_cache_key,
+        ws_restore_key,
     })
+}
+
+fn resolve_ws_commit_sha(root: &Path, opts: &CiOptions) -> String {
+    if opts.event == "pull_request"
+        && let Some(base) = opts.base_sha.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        return base.to_string();
+    }
+    if let Some(sha) = cmd_stdout(root, "git", &["rev-parse", &opts.head_sha])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return sha;
+    }
+    env::var("GITHUB_SHA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "head".to_string())
 }
 
 pub fn emit_ci_plan_outputs(plan: &CiPlan) {
     append_env_file(
         "GITHUB_OUTPUT",
         &format!(
-            "skip={}\ncache_key={}\nrestore_key={}\nenv_key={}\ndeps_hash={}\npackages={}\n",
-            plan.skip, plan.cache_key, plan.restore_key, plan.env_key, plan.deps_hash, plan.packages.join(" ")
+            "skip={}\ncache_key={}\nrestore_key={}\nws_cache_key={}\nws_restore_key={}\nenv_key={}\ndeps_hash={}\npackages={}\n",
+            plan.skip,
+            plan.cache_key,
+            plan.restore_key,
+            plan.ws_cache_key,
+            plan.ws_restore_key,
+            plan.env_key,
+            plan.deps_hash,
+            plan.packages.join(" ")
         ),
     );
     if !plan.resolved_rustflags.is_empty() {
@@ -525,7 +564,7 @@ fn save_seed_after_run(
     root: &Path,
     opts: &CiOptions,
     plan: &CiPlan,
-    target_plan: &executor::TargetPlan,
+    _target_plan: &executor::TargetPlan,
     silent: bool,
 ) -> CiStageResult {
     let t0 = Instant::now();
@@ -534,24 +573,25 @@ fn save_seed_after_run(
     if gha {
         println!("::group::Save Registry-Only CoW Seed ({})", opts.profile);
     }
-    let check_ok = if target_plan.full {
-        true
-    } else {
-        let check_args = cargo_scoped_args("check", is_release, &[], &[]);
-        let mut cmd = Command::new("cargo");
-        cmd.args(&check_args).current_dir(root);
-        if !plan.resolved_rustflags.is_empty() {
-            cmd.env("RUSTFLAGS", &plan.resolved_rustflags);
-        }
-        if silent {
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-        cmd.status().is_ok_and(|s| s.success())
-    };
-    let res = if check_ok {
+    // Always warm the non-dev (`cargo build --workspace`) feature graph once on a dep-seed miss so
+    // scoped `-p <crate>` PRs and non-test bins do not rebuild proc-macros / serde against `--workspace`.
+    let build_args = cargo_scoped_args("build", is_release, &[], &[]);
+    let mut cmd = Command::new("cargo");
+    cmd.args(&build_args).current_dir(root);
+    if !plan.resolved_rustflags.is_empty() {
+        cmd.env("RUSTFLAGS", &plan.resolved_rustflags);
+    }
+    if disable_incremental_in_ci() {
+        cmd.env("CARGO_INCREMENTAL", "0");
+    }
+    if silent {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    let build_ok = cmd.status().is_ok_and(|s| s.success());
+    let res = if build_ok {
         seed::save_seed_with_rustflags(root, None, &opts.profile, &plan.resolved_rustflags)
     } else {
-        Err("cargo check --workspace failed while preparing seed".into())
+        Err("cargo build --workspace failed while warming non-dev dep-seed".into())
     };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     if gha {
@@ -577,6 +617,37 @@ fn save_seed_after_run(
         }
     };
     CiStageResult { label: "Save CoW seed".into(), ok, exit_code: i32::from(!ok), elapsed_ms }
+}
+
+fn save_ws_seed_after_run(
+    root: &Path,
+    opts: &CiOptions,
+    plan: &CiPlan,
+    silent: bool,
+) -> CiStageResult {
+    let t0 = Instant::now();
+    let res = seed::ws::save_ws_seed(root, None, &opts.profile, &plan.env_key, &plan.deps_hash);
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    match res {
+        Ok(r) => {
+            if !silent {
+                println!(
+                    "✓ Workspace CoW Seed saved ({} member(s): {}, {:.1} MiB) in {:.0} ms",
+                    r.saved_members.len(),
+                    r.saved_members.join(", "),
+                    r.seed_bytes as f64 / (1024.0 * 1024.0),
+                    r.total_ms
+                );
+            }
+            CiStageResult { label: "Save Workspace CoW seed".into(), ok: true, exit_code: 0, elapsed_ms }
+        }
+        Err(e) => {
+            if !opts.quiet {
+                eprintln!("⚠ Workspace CoW Seed save skipped: {e}");
+            }
+            CiStageResult { label: "Save Workspace CoW seed".into(), ok: true, exit_code: 0, elapsed_ms }
+        }
+    }
 }
 
 pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
@@ -610,11 +681,37 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
         return Ok(report);
     }
 
-    if root.join("Cargo.lock").is_file()
-        && let Err(e) = materialize_seed(&root, &opts.profile, &plan.resolved_rustflags, silent)
-        && !opts.quiet
-    {
-        eprintln!("⚠ CoW Seed restore skipped: {e}");
+    if root.join("Cargo.lock").is_file() {
+        match materialize_seed(&root, &opts.profile, &plan.resolved_rustflags, silent) {
+            Ok(sr) if sr.seed_hit && sr.method != seed::CloneMethod::None => {
+                let ws_rep = seed::ws::restore_ws_seed(
+                    &root,
+                    None,
+                    &opts.profile,
+                    &plan.env_key,
+                    &plan.deps_hash,
+                );
+                if !silent {
+                    if ws_rep.hit {
+                        println!(
+                            "✓ Workspace CoW Seed restored ({} clean: {}; {} dirty: {}; {} files, {} mtimes) in {:.0} ms",
+                            ws_rep.restored_members.len(),
+                            ws_rep.restored_members.join(", "),
+                            ws_rep.dirty_members.len(),
+                            ws_rep.dirty_members.join(", "),
+                            ws_rep.files_restored,
+                            ws_rep.mtimes_restored,
+                            ws_rep.total_ms
+                        );
+                    } else if let Some(reason) = &ws_rep.skipped_reason {
+                        println!("ℹ Workspace CoW Seed skipped ({reason})");
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) if !opts.quiet => eprintln!("⚠ CoW Seed restore skipped: {e}"),
+            Err(_) => {}
+        }
     }
 
     let local_bin = root.join("target").join(&opts.profile).join("carnage");
@@ -646,6 +743,11 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     if all_ok && opts.save_seed && !opts.cache_hit && root.join("Cargo.lock").is_file() {
         let st = save_seed_after_run(&root, opts, &plan, &target_plan, silent);
         all_ok &= st.ok;
+        stages.push(st);
+    }
+
+    if all_ok && opts.save_ws_seed && root.join("Cargo.lock").is_file() {
+        let st = save_ws_seed_after_run(&root, opts, &plan, silent);
         stages.push(st);
     }
 

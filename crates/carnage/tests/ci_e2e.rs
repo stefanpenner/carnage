@@ -284,8 +284,12 @@ fn cli_plan_restore_json_missing_lockfile_and_flag_merge() {
     assert!(fs::read_to_string(&gh_out).unwrap().contains("skip=true\n"));
     assert!(fs::read_to_string(&gh_sum).unwrap().contains("docs-only"));
 
-    let plan = build_ci_plan(&CiOptions { workspace_dir: dir.clone(), event: "push".into(), base_sha: Some(base), ..CiOptions::default() }).unwrap();
+    let plan = build_ci_plan(&CiOptions { workspace_dir: dir.clone(), event: "push".into(), base_sha: Some(base.clone()), ..CiOptions::default() }).unwrap();
     assert!(!plan.skip && plan.cache_key.starts_with(&plan.restore_key) && plan.env_key.len() == 16 && plan.deps_hash.len() == 16);
+    assert!(plan.ws_cache_key.starts_with(&plan.ws_restore_key) && plan.ws_cache_key.len() > plan.ws_restore_key.len());
+
+    let pr_plan = build_ci_plan(&CiOptions { workspace_dir: dir.clone(), event: "pull_request".into(), base_sha: Some(base.clone()), force_full: true, ..CiOptions::default() }).unwrap();
+    assert!(pr_plan.ws_cache_key.ends_with(&base), "PR ws_cache_key must key on base_sha: {}", pr_plan.ws_cache_key);
 
     // SSOT check: action.yml never duplicates Cargo.toml's package version.
     let action_yml = fs::read_to_string(repo_root().join("action.yml")).unwrap();
