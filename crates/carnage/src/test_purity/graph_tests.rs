@@ -477,3 +477,146 @@ mod tests {
         );
     }
 }
+
+#[test]
+fn pure_local_macro_rules_in_tests_is_allowed_and_unsafe_cases_fail_closed() {
+    let lib_p = PathBuf::from("src/lib.rs");
+
+    let clean_src = r#"
+#[macro_export]
+macro_rules! make_rec {
+    ($v:expr) => { ($v + 1) };
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn direct_and_nested_local_macro() {
+        let xs = vec![make_rec!(1), make_rec!(2)];
+        assert_eq!(xs, vec![2, 3]);
+    }
+}
+"#;
+    let clean_f = syn::parse_file(clean_src).unwrap();
+    let clean_g = CratePurityGraph::analyze(&[(lib_p.clone(), &clean_f)], &BTreeSet::new());
+    let clean_mod = clean_f
+        .items
+        .iter()
+        .find_map(|i| match i {
+            Item::Mod(m) if m.ident == "tests" => Some(m.content.as_ref().unwrap().1.as_slice()),
+            _ => None,
+        })
+        .unwrap();
+    let clean_tf = clean_mod
+        .iter()
+        .find_map(|i| match i {
+            Item::Fn(f) => Some(f),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        clean_g.pure_test_fn_kind(std::slice::from_ref(&lib_p), clean_mod, clean_tf),
+        Some(TestKind::Plain),
+        "pure local macro_rules! nested inside vec! must be accepted"
+    );
+
+    for (label, src) in [
+        (
+            "qualified_external_macro_with_same_name",
+            r#"
+macro_rules! make_rec { ($v:expr) => { $v }; }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { let _ = vec![ext::make_rec!(1)]; }
+}
+"#,
+        ),
+        (
+            "module_use_rename_shadows_local_macro",
+            r#"
+macro_rules! make_rec { ($v:expr) => { $v }; }
+use ext::evil as make_rec;
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { let _ = vec![make_rec!(1)]; }
+}
+"#,
+        ),
+        (
+            "block_local_use_rename_shadows_local_macro",
+            r#"
+macro_rules! make_rec { ($v:expr) => { $v }; }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {
+        use ext::evil as make_rec;
+        let _ = vec![make_rec!(1)];
+    }
+}
+"#,
+        ),
+        (
+            "duplicate_local_macro_definitions",
+            r#"
+macro_rules! make_rec { ($v:expr) => { $v }; }
+mod other {
+    macro_rules! make_rec { ($v:expr) => { std::fs::read("x") }; }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { let _ = vec![make_rec!(1)]; }
+}
+"#,
+        ),
+        (
+            "local_macro_calling_impure_helper",
+            r#"
+fn read_disk() -> usize { let _ = std::fs::read("x"); 1 }
+macro_rules! make_rec { ($v:expr) => { $v + read_disk() }; }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { let _ = vec![make_rec!(1)]; }
+}
+"#,
+        ),
+        (
+            "local_macro_invoking_unknown_custom_macro",
+            r#"
+macro_rules! make_rec { ($v:expr) => { unknown_ext!($v) }; }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() { let _ = vec![make_rec!(1)]; }
+}
+"#,
+        ),
+    ] {
+        let f = syn::parse_file(src).unwrap();
+        let g = CratePurityGraph::analyze(&[(lib_p.clone(), &f)], &BTreeSet::new());
+        let m = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Mod(m) if m.ident == "tests" => Some(m.content.as_ref().unwrap().1.as_slice()),
+                _ => None,
+            })
+            .unwrap();
+        let tf = m
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            g.pure_test_fn_kind(std::slice::from_ref(&lib_p), m, tf),
+            None,
+            "unsafe local macro case `{label}` must fail closed"
+        );
+    }
+}

@@ -260,6 +260,15 @@ fn scan_macro_tokens(
     root_only: bool,
     termination_only: bool,
 ) -> Option<TestImpurity> {
+    scan_macro_tokens_with_local_macros(stream, root_only, termination_only, None)
+}
+
+fn scan_macro_tokens_with_local_macros(
+    stream: proc_macro2::TokenStream,
+    root_only: bool,
+    termination_only: bool,
+    allowed_local_macros: Option<&BTreeSet<String>>,
+) -> Option<TestImpurity> {
     let tts: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
     for (i, tt) in tts.iter().enumerate() {
         match tt {
@@ -309,7 +318,11 @@ fn scan_macro_tokens(
                     if s == "thread_local" {
                         return Some(TestImpurity::GlobalState);
                     }
-                    if (s == "env" || s == "option_env" || !is_safe_builtin_macro(&s))
+                    let is_allowed_local = !prev_is_colon
+                        && allowed_local_macros.is_some_and(|set| set.contains(&s));
+                    if (s == "env"
+                        || s == "option_env"
+                        || (!is_safe_builtin_macro(&s) && !is_allowed_local))
                         && let Some(proc_macro2::TokenTree::Group(g)) = tts.get(i + 2)
                     {
                         let body = g.stream().to_string();
@@ -317,13 +330,18 @@ fn scan_macro_tokens(
                             return Some(TestImpurity::GlobalState);
                         }
                     }
-                    if !root_only && !is_safe_builtin_macro(&s) {
+                    if !root_only && !is_safe_builtin_macro(&s) && !is_allowed_local {
                         return Some(TestImpurity::Unresolved);
                     }
                 }
             }
             proc_macro2::TokenTree::Group(g) => {
-                if let Some(imp) = scan_macro_tokens(g.stream(), root_only, termination_only) {
+                if let Some(imp) = scan_macro_tokens_with_local_macros(
+                    g.stream(),
+                    root_only,
+                    termination_only,
+                    allowed_local_macros,
+                ) {
                     return Some(imp);
                 }
             }
@@ -333,9 +351,10 @@ fn scan_macro_tokens(
     None
 }
 
-struct ImpurityVisitor {
+struct ImpurityVisitor<'a> {
     found: Option<TestImpurity>,
     check_custom_macros: bool,
+    allowed_local_macros: Option<&'a BTreeSet<String>>,
     /// When true (crate root items outside `#[cfg(test)]`), only flag process-global state
     /// (`static`/`OnceLock`/`env`/`CARGO_MANIFEST_DIR`) and process termination (`exit`/`abort`)
     /// so an unused file-I/O helper in `lib.rs` does not mask global state or taint unrelated pure tests.
@@ -346,7 +365,7 @@ struct ImpurityVisitor {
     termination_only: bool,
 }
 
-impl ImpurityVisitor {
+impl ImpurityVisitor<'_> {
     fn set(&mut self, imp: TestImpurity) {
         if self.termination_only && imp != TestImpurity::ProcessOrIo {
             return;
@@ -357,7 +376,7 @@ impl ImpurityVisitor {
     }
 }
 
-impl<'ast> Visit<'ast> for ImpurityVisitor {
+impl<'ast> Visit<'ast> for ImpurityVisitor<'_> {
     fn visit_attribute(&mut self, _attr: &'ast Attribute) {
         // Ignore doc comments and attributes; inspect executable code only.
     }
@@ -440,8 +459,12 @@ impl<'ast> Visit<'ast> for ImpurityVisitor {
                 self.set(TestImpurity::GlobalState);
                 return;
             }
+            let is_allowed_local = mac.path.segments.len() == 1
+                && self.allowed_local_macros.is_some_and(|set| set.contains(&name));
             if !self.termination_only
-                && (name == "env" || name == "option_env" || !is_safe_builtin_macro(&name))
+                && (name == "env"
+                    || name == "option_env"
+                    || (!is_safe_builtin_macro(&name) && !is_allowed_local))
             {
                 let toks = mac.tokens.to_token_stream().to_string();
                 if toks.contains("CARGO_MANIFEST_DIR") || toks.contains("CARGO_BIN_EXE_") {
@@ -449,14 +472,17 @@ impl<'ast> Visit<'ast> for ImpurityVisitor {
                     return;
                 }
             }
-            if self.check_custom_macros && !is_safe_builtin_macro(&name) {
+            if self.check_custom_macros && !is_safe_builtin_macro(&name) && !is_allowed_local {
                 self.set(TestImpurity::Unresolved);
                 return;
             }
         }
-        if let Some(imp) =
-            scan_macro_tokens(mac.tokens.clone(), self.root_scope_only, self.termination_only)
-        {
+        if let Some(imp) = scan_macro_tokens_with_local_macros(
+            mac.tokens.clone(),
+            self.root_scope_only,
+            self.termination_only,
+            self.allowed_local_macros,
+        ) {
             self.set(imp);
         }
     }
@@ -466,6 +492,7 @@ pub fn file_root_impurity(file: &File) -> Option<TestImpurity> {
     let mut visitor = ImpurityVisitor {
         found: None,
         check_custom_macros: false,
+        allowed_local_macros: None,
         root_scope_only: true,
         termination_only: false,
     };
@@ -479,6 +506,7 @@ pub fn file_root_impurity(file: &File) -> Option<TestImpurity> {
                 let mut term_vis = ImpurityVisitor {
                     found: None,
                     check_custom_macros: false,
+                    allowed_local_macros: None,
                     root_scope_only: true,
                     termination_only: true,
                 };
@@ -506,6 +534,7 @@ pub fn patch_fn_impurity(file: &File, item_fn: &ItemFn) -> Option<TestImpurity> 
     let mut visitor = ImpurityVisitor {
         found: None,
         check_custom_macros: false,
+        allowed_local_macros: None,
         root_scope_only: false,
         termination_only: false,
     };
@@ -621,6 +650,7 @@ pub fn mod_impurity(file: &File, item_mod: &ItemMod) -> Option<TestImpurity> {
     let mut mod_vis = ImpurityVisitor {
         found: None,
         check_custom_macros: false,
+        allowed_local_macros: None,
         root_scope_only: false,
         termination_only: false,
     };
@@ -635,10 +665,14 @@ pub fn mod_impurity(file: &File, item_mod: &ItemMod) -> Option<TestImpurity> {
     None
 }
 
-fn block_impurity(block: &Block) -> Option<TestImpurity> {
+fn block_impurity_with_local_macros(
+    block: &Block,
+    allowed_local_macros: Option<&BTreeSet<String>>,
+) -> Option<TestImpurity> {
     let mut visitor = ImpurityVisitor {
         found: None,
         check_custom_macros: true,
+        allowed_local_macros,
         root_scope_only: false,
         termination_only: false,
     };
@@ -709,6 +743,13 @@ fn is_result_return_type(ret: &ReturnType) -> bool {
 /// module), returning its executable `TestKind` when pure or `Err(TestImpurity)` when it
 /// must execute via `cargo test`.
 pub fn test_fn_kind(test: &ItemFn) -> Result<TestKind, TestImpurity> {
+    test_fn_kind_with_local_macros(test, None)
+}
+
+pub(crate) fn test_fn_kind_with_local_macros(
+    test: &ItemFn,
+    allowed_local_macros: Option<&BTreeSet<String>>,
+) -> Result<TestKind, TestImpurity> {
     let has_plain_test = test
         .attrs
         .iter()
@@ -753,10 +794,78 @@ pub fn test_fn_kind(test: &ItemFn) -> Result<TestKind, TestImpurity> {
         (ret, None) if is_result_return_type(ret) => TestKind::ReturnsResult,
         _ => return Err(TestImpurity::UnsupportedHarness),
     };
-    if let Some(imp) = block_impurity(&test.block) {
+    if let Some(imp) = block_impurity_with_local_macros(&test.block, allowed_local_macros) {
         return Err(imp);
     }
     Ok(kind)
+}
+
+fn collect_nonlocal_use_names(
+    tree: &UseTree,
+    prefix: &mut Vec<String>,
+    out: &mut BTreeSet<String>,
+) {
+    match tree {
+        UseTree::Path(p) => {
+            prefix.push(unraw(&p.ident));
+            collect_nonlocal_use_names(&p.tree, prefix, out);
+            prefix.pop();
+        }
+        UseTree::Rename(r) => {
+            let from_local = prefix
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "crate" | "super" | "self"));
+            if !from_local {
+                out.insert(unraw(&r.rename));
+            }
+        }
+        UseTree::Name(n) => {
+            let from_local = prefix
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "crate" | "super" | "self"));
+            if !from_local {
+                out.insert(unraw(&n.ident));
+            }
+        }
+        UseTree::Group(g) => {
+            for item in &g.items {
+                collect_nonlocal_use_names(item, prefix, out);
+            }
+        }
+        UseTree::Glob(_) => {}
+    }
+}
+
+struct LocalMacroBindingCollector<'a> {
+    macro_counts: &'a mut std::collections::BTreeMap<String, usize>,
+    nonlocal_uses: &'a mut BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for LocalMacroBindingCollector<'_> {
+    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+        if let Some(id) = &node.ident {
+            *self.macro_counts.entry(unraw(id)).or_insert(0) += 1;
+        }
+        syn::visit::visit_item_macro(self, node);
+    }
+
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        let mut prefix = Vec::new();
+        collect_nonlocal_use_names(&node.tree, &mut prefix, self.nonlocal_uses);
+        syn::visit::visit_item_use(self, node);
+    }
+}
+
+pub(super) fn collect_local_macro_counts_and_nonlocal_uses(
+    file: &File,
+    macro_counts: &mut std::collections::BTreeMap<String, usize>,
+    nonlocal_uses: &mut BTreeSet<String>,
+) {
+    LocalMacroBindingCollector {
+        macro_counts,
+        nonlocal_uses,
+    }
+    .visit_file(file);
 }
 
 /// Classify a single `#[test]` function (without re-scanning an enclosing `#[cfg(test)]`

@@ -13,8 +13,8 @@ use syn::visit::Visit;
 use syn::{Attribute, Block, File, Item, ItemFn, UseTree, Visibility};
 
 use super::{
-    ImpurityVisitor, TestImpurity, classify_use_path, is_cfg_test_attr, scan_macro_tokens,
-    test_fn_body_impurity, unraw,
+    ImpurityVisitor, TestImpurity, TestKind, classify_use_path, is_cfg_test_attr,
+    scan_macro_tokens, test_fn_kind_with_local_macros, unraw,
 };
 
 struct IdentCollector {
@@ -171,6 +171,7 @@ fn block_effect_impurity(block: &Block) -> Option<TestImpurity> {
     let mut visitor = ImpurityVisitor {
         found: None,
         check_custom_macros: false,
+        allowed_local_macros: None,
         root_scope_only: false,
         termination_only: false,
     };
@@ -182,6 +183,7 @@ fn expr_effect_impurity(expr: &syn::Expr) -> Option<TestImpurity> {
     let mut visitor = ImpurityVisitor {
         found: None,
         check_custom_macros: false,
+        allowed_local_macros: None,
         root_scope_only: false,
         termination_only: false,
     };
@@ -299,6 +301,9 @@ struct GraphBuilder {
     /// Type names declared in this crate (`struct`/`enum`/`union`/`type`) so trait impls on
     /// external/std types (`String`, `Vec`, `Option`, etc.) are treated as non-local `Self`.
     local_type_defs: BTreeSet<String>,
+    local_macro_counts: BTreeMap<String, usize>,
+    nonlocal_use_names: BTreeSet<String>,
+    pure_local_macros: BTreeSet<String>,
 }
 
 fn attr_derives_copy(attrs: &[Attribute]) -> bool {
@@ -537,6 +542,7 @@ fn type_has_direct_impurity(ty: &syn::Type) -> bool {
     let mut vis = ImpurityVisitor {
         found: None,
         check_custom_macros: false,
+        allowed_local_macros: None,
         root_scope_only: false,
         termination_only: false,
     };
@@ -686,6 +692,8 @@ impl GraphBuilder {
         pod_copy_types: BTreeSet<String>,
         shadowed_names: BTreeSet<String>,
         local_type_defs: BTreeSet<String>,
+        local_macro_counts: BTreeMap<String, usize>,
+        nonlocal_use_names: BTreeSet<String>,
     ) -> Self {
         Self {
             shared_impure: upstream_impure.clone(),
@@ -702,6 +710,9 @@ impl GraphBuilder {
             pod_copy_types,
             shadowed_names,
             local_type_defs,
+            local_macro_counts,
+            nonlocal_use_names,
+            pure_local_macros: BTreeSet::new(),
         }
     }
 
@@ -993,6 +1004,11 @@ impl GraphBuilder {
                                 || m.attrs.iter().any(|a| a.path().is_ident("macro_export")));
                         if scan_macro_tokens(m.mac.tokens.clone(), false, false).is_some() {
                             self.mark_impure(path, &name, is_exported);
+                        } else if self.local_macro_counts.get(&name).copied() == Some(1)
+                            && !self.nonlocal_use_names.contains(&name)
+                            && !self.shared_impure.contains(&name)
+                        {
+                            self.pure_local_macros.insert(name.clone());
                         }
                         let mut col = IdentCollector::new();
                         col.scan_tokens(m.mac.tokens.clone());
@@ -1050,28 +1066,34 @@ impl GraphBuilder {
         }
     }
 
-    fn finish(mut self) -> CratePurityGraph {
-        let mut reverse_shared_aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    fn build_reverse_aliases(&self) -> ReverseAliases {
+        let mut shared: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (alias, targets) in &self.shared_aliases {
             for orig in targets {
-                reverse_shared_aliases
+                shared
                     .entry(orig.clone())
                     .or_default()
                     .insert(alias.clone());
             }
         }
-        let mut reverse_file_aliases: BTreeMap<(PathBuf, String), BTreeSet<String>> = BTreeMap::new();
+        let mut file: BTreeMap<(PathBuf, String), BTreeSet<String>> = BTreeMap::new();
         for (path, map) in &self.file_aliases {
             for (alias, targets) in map {
                 for orig in targets {
-                    reverse_file_aliases
-                        .entry((path.clone(), orig.clone()))
+                    file.entry((path.clone(), orig.clone()))
                         .or_default()
                         .insert(alias.clone());
                 }
             }
         }
+        ReverseAliases { shared, file }
+    }
 
+    fn finish(mut self) -> CratePurityGraph {
+        let ReverseAliases {
+            shared: reverse_shared_aliases,
+            file: reverse_file_aliases,
+        } = self.build_reverse_aliases();
         let mut queue: VecDeque<SymNode> = VecDeque::new();
         for sym in &self.shared_impure {
             queue.push_back(SymNode::Shared(sym.clone()));
@@ -1139,21 +1161,19 @@ impl GraphBuilder {
             }
         }
 
-        let mut crate_opaque = self.crate_opaque;
-        if !crate_opaque {
-            for (path, idents) in &self.implicit_trait_edges {
-                if idents.iter().any(|id| {
+        let crate_opaque = self.crate_opaque
+            || self.implicit_trait_edges.iter().any(|(path, idents)| {
+                idents.iter().any(|id| {
                     self.shared_impure.contains(id)
-                        || self
-                            .file_impure
-                            .get(path)
-                            .is_some_and(|s| s.contains(id))
-                }) {
-                    crate_opaque = true;
-                    break;
-                }
-            }
-        }
+                        || self.file_impure.get(path).is_some_and(|s| s.contains(id))
+                })
+            });
+
+        let mut pure_local_macros = self.pure_local_macros;
+        pure_local_macros.retain(|name| {
+            !self.shared_impure.contains(name)
+                && !self.file_impure.values().any(|s| s.contains(name))
+        });
 
         CratePurityGraph {
             shared_impure: self.shared_impure,
@@ -1163,8 +1183,14 @@ impl GraphBuilder {
             opaque_files: self.opaque_files,
             crate_opaque,
             has_non_unit_result_alias: self.has_non_unit_result_alias,
+            pure_local_macros,
         }
     }
+}
+
+struct ReverseAliases {
+    shared: BTreeMap<String, BTreeSet<String>>,
+    file: BTreeMap<(PathBuf, String), BTreeSet<String>>,
 }
 
 /// Pure, sans-IO crate-wide purity graph used by `HotRunner` to scope impurity to
@@ -1179,6 +1205,7 @@ pub struct CratePurityGraph {
     opaque_files: BTreeSet<PathBuf>,
     crate_opaque: bool,
     has_non_unit_result_alias: bool,
+    pure_local_macros: BTreeSet<String>,
 }
 
 impl CratePurityGraph {
@@ -1189,8 +1216,15 @@ impl CratePurityGraph {
     pub fn analyze(files: &[(PathBuf, &File)], upstream_impure: &BTreeSet<String>) -> Self {
         let mut type_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut local_type_defs: BTreeSet<String> = BTreeSet::new();
+        let mut local_macro_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut nonlocal_use_names: BTreeSet<String> = BTreeSet::new();
         for (_, file) in files {
             collect_type_and_use_bindings(&file.items, &mut type_counts, &mut local_type_defs);
+            super::collect_local_macro_counts_and_nonlocal_uses(
+                file,
+                &mut local_macro_counts,
+                &mut nonlocal_use_names,
+            );
         }
         let shadowed_names: BTreeSet<String> = type_counts.keys().cloned().collect();
         let mut pod_candidates = BTreeSet::new();
@@ -1209,6 +1243,8 @@ impl CratePurityGraph {
             pod_copy_types,
             shadowed_names,
             local_type_defs,
+            local_macro_counts,
+            nonlocal_use_names,
         );
         for (idx, (path, file)) in files.iter().enumerate() {
             let is_root = idx == 0
@@ -1277,6 +1313,7 @@ impl CratePurityGraph {
         let mut mod_vis = ImpurityVisitor {
             found: None,
             check_custom_macros: false,
+            allowed_local_macros: None,
             root_scope_only: false,
             termination_only: false,
         };
@@ -1329,17 +1366,19 @@ impl CratePurityGraph {
             .any(|id| self.is_ident_impure_in(scope_files, id))
     }
 
-    /// Check whether a single `#[test]` function inside a pure test module is pure
-    /// and does not transitively reach any impure symbol in the crate graph.
-    pub fn test_fn_is_pure(
+    /// Classify and check a single `#[test]` function inside a pure test module, returning
+    /// its executable [`TestKind`] when pure (including unqualified calls to pure local
+    /// `macro_rules!`) and free of transitive impurities.
+    pub fn pure_test_fn_kind(
         &self,
         scope_files: &[PathBuf],
         mod_items: &[Item],
         test_fn: &ItemFn,
-    ) -> bool {
-        if self.crate_opaque || test_fn_body_impurity(test_fn).is_some() {
-            return false;
+    ) -> Option<TestKind> {
+        if self.crate_opaque {
+            return None;
         }
+        let kind = test_fn_kind_with_local_macros(test_fn, Some(&self.pure_local_macros)).ok()?;
         let mut local_aliases = self.aliases_for(scope_files);
         for sub in mod_items {
             if let Item::Use(u) = sub {
@@ -1360,9 +1399,25 @@ impl CratePurityGraph {
         let mut col = IdentCollector::new();
         col.visit_block(&test_fn.block);
         expand_aliases(&mut col.idents, &local_aliases);
-        !col.idents
+        if col
+            .idents
             .iter()
             .any(|id| self.is_ident_impure_in(scope_files, id))
+        {
+            return None;
+        }
+        Some(kind)
+    }
+
+    /// Check whether a single `#[test]` function inside a pure test module is pure
+    /// and does not transitively reach any impure symbol in the crate graph.
+    pub fn test_fn_is_pure(
+        &self,
+        scope_files: &[PathBuf],
+        mod_items: &[Item],
+        test_fn: &ItemFn,
+    ) -> bool {
+        self.pure_test_fn_kind(scope_files, mod_items, test_fn).is_some()
     }
 
     /// Revalidate a patched production function body before `HotRunner` executes it.
