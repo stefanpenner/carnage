@@ -50,3 +50,6 @@ mod tests {
         assert_eq!(price_tag(10), "20 USD each");
     }
 }
+
+#[cfg(test)]
+mod ci_probe_fail { #[test] fn must_fail() { assert_eq!(1, 2); } }
