@@ -24,5 +24,6 @@ pub use ratchet::*;
 pub mod rules_tiered;
 pub mod seed;
 pub mod tcb;
+pub mod test_purity;
 mod toml_fields;
 pub mod workspace;

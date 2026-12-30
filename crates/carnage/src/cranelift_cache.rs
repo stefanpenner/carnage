@@ -32,7 +32,9 @@ enum ValType {
 
 impl ValType {
     fn from_syn(ty: &Type) -> Result<Self, String> {
-        if let Type::Path(tp) = ty {
+        if let Type::Path(tp) = ty
+            && tp.qself.is_none()
+        {
             if tp.path.is_ident("i64") {
                 return Ok(Self::I64);
             }
@@ -121,12 +123,15 @@ impl CraneliftCache {
         body_hash: &str,
         item_fn: &ItemFn,
     ) -> Result<CompileOutcome, String> {
+        if crate::test_purity::block_shadows_scalar_primitives(&item_fn.block) {
+            return Err("cranelift fast-path rejects shadowed primitive scalar type names".into());
+        }
         let (params, ret_ty) = extract_signature(item_fn)?;
         let sig_key = format!(
             "({})->{:?}",
             params
                 .iter()
-                .map(|(_, t)| format!("{t:?}"))
+                .map(|(n, t)| format!("{n}:{t:?}"))
                 .collect::<Vec<_>>()
                 .join(","),
             ret_ty
@@ -153,16 +158,6 @@ impl CraneliftCache {
             .returns
             .push(AbiParam::new(ret_ty.clif_type()));
 
-        let default_int_ty = if ret_ty.is_int() {
-            ret_ty
-        } else {
-            params
-                .iter()
-                .map(|(_, ty)| *ty)
-                .find(|ty| ty.is_int())
-                .unwrap_or(ValType::I64)
-        };
-
         let build_res = {
             let mut builder = FunctionBuilder::new(&mut ctx.func, &mut self.fb_ctx);
             let entry_block = builder.create_block();
@@ -186,7 +181,6 @@ impl CraneliftCache {
                     builder: &mut builder,
                     scopes: vec![root_scope],
                     next_var: &mut next_var,
-                    default_int_ty,
                 };
                 lowerer.lower_block(&item_fn.block, Some(ret_ty))
             };
@@ -279,12 +273,47 @@ fn sanitize_sym(s: &str) -> String {
         .collect()
 }
 
+fn unraw_ident(id: &syn::Ident) -> String {
+    let raw = id.to_string();
+    raw.strip_prefix("r#").unwrap_or(&raw).to_string()
+}
+
+fn is_benign_fn_attr(attr: &syn::Attribute) -> bool {
+    let path = attr.path();
+    if path.is_ident("doc")
+        || path.is_ident("allow")
+        || path.is_ident("expect")
+        || path.is_ident("warn")
+        || path.is_ident("must_use")
+        || path.is_ident("cold")
+        || path.is_ident("deprecated")
+    {
+        return true;
+    }
+    if path.is_ident("inline") {
+        return attr
+            .parse_args::<syn::Ident>()
+            .is_ok_and(|id| id == "never");
+    }
+    false
+}
+
 fn extract_signature(item_fn: &ItemFn) -> Result<(Vec<(String, ValType)>, ValType), String> {
-    if item_fn.sig.asyncness.is_some()
+    if item_fn.attrs.iter().any(|a| !is_benign_fn_attr(a)) {
+        return Err("cranelift fast-path rejects functions with semantic attributes".into());
+    }
+    if item_fn.sig.constness.is_some()
+        || item_fn.sig.asyncness.is_some()
+        || item_fn.sig.unsafety.is_some()
+        || item_fn.sig.abi.is_some()
         || item_fn.sig.variadic.is_some()
         || !item_fn.sig.generics.params.is_empty()
+        || item_fn.sig.generics.where_clause.is_some()
     {
-        return Err("cranelift fast-path rejects async, variadic, or generic functions".into());
+        return Err(
+            "cranelift fast-path rejects const, async, unsafe, extern, variadic, or generic functions"
+                .into(),
+        );
     }
     let ret_ty = match &item_fn.sig.output {
         ReturnType::Type(_, ty) => ValType::from_syn(ty)?,
@@ -293,15 +322,26 @@ fn extract_signature(item_fn: &ItemFn) -> Result<(Vec<(String, ValType)>, ValTyp
         }
     };
     let mut params = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
     for input in &item_fn.sig.inputs {
         match input {
             FnArg::Typed(pat_ty) => {
+                if !pat_ty.attrs.is_empty() {
+                    return Err("cranelift fast-path rejects attributed params".into());
+                }
                 let pty = ValType::from_syn(&pat_ty.ty)?;
                 if let Pat::Ident(pi) = pat_ty.pat.as_ref() {
-                    if pi.subpat.is_some() {
-                        return Err("cranelift fast-path rejects subpattern params".into());
+                    if !pi.attrs.is_empty() || pi.by_ref.is_some() || pi.subpat.is_some() {
+                        return Err(
+                            "cranelift fast-path rejects by-ref, attributed, or subpattern params"
+                                .into(),
+                        );
                     }
-                    params.push((pi.ident.to_string(), pty));
+                    let name = unraw_ident(&pi.ident);
+                    if !seen_names.insert(name.clone()) {
+                        return Err(format!("duplicate param name: {name}"));
+                    }
+                    params.push((name, pty));
                 } else {
                     return Err("cranelift fast-path requires simple ident params".into());
                 }
@@ -324,17 +364,35 @@ fn suffix_to_val_type(suffix: &str) -> Result<Option<ValType>, String> {
 
 fn is_unsuffixed_int_lit(expr: &Expr) -> bool {
     match expr {
-        Expr::Paren(ep) => is_unsuffixed_int_lit(&ep.expr),
-        Expr::Unary(eu) if matches!(eu.op, UnOp::Neg(_)) => is_unsuffixed_int_lit(&eu.expr),
-        Expr::Lit(el) => matches!(&el.lit, Lit::Int(li) if li.suffix().is_empty()),
+        Expr::Paren(ep) if ep.attrs.is_empty() => is_unsuffixed_int_lit(&ep.expr),
+        Expr::Unary(eu) if eu.attrs.is_empty() && matches!(eu.op, UnOp::Neg(_)) => {
+            is_unsuffixed_int_lit(&eu.expr)
+        }
+        Expr::Lit(el) if el.attrs.is_empty() => {
+            matches!(&el.lit, Lit::Int(li) if li.suffix().is_empty())
+        }
         _ => false,
     }
 }
 
-fn eval_const_int_divisor(expr: &Expr, ty: ValType) -> Option<i128> {
+fn fits_val_type(val: i128, ty: ValType) -> Option<i64> {
+    match ty {
+        ValType::I64 => i64::try_from(val).ok(),
+        ValType::I32 => i32::try_from(val).ok().map(i64::from),
+        ValType::U64 => u64::try_from(val).ok().map(|u| u as i64),
+        ValType::Bool => None,
+    }
+}
+
+/// Evaluate a pure compile-time integer constant expression (literals, parens, negation,
+/// and checked `+`/`-`/`*`) for `ty`, returning `None` if non-constant or on any overflow.
+fn eval_const_int_expr(expr: &Expr, ty: ValType) -> Option<i128> {
+    if !ty.is_int() {
+        return None;
+    }
     match expr {
-        Expr::Paren(ep) => eval_const_int_divisor(&ep.expr, ty),
-        Expr::Lit(el) => match &el.lit {
+        Expr::Paren(ep) if ep.attrs.is_empty() => eval_const_int_expr(&ep.expr, ty),
+        Expr::Lit(el) if el.attrs.is_empty() => match &el.lit {
             Lit::Int(li) => {
                 let suff = suffix_to_val_type(li.suffix()).ok()?;
                 if let Some(st) = suff
@@ -342,14 +400,63 @@ fn eval_const_int_divisor(expr: &Expr, ty: ValType) -> Option<i128> {
                 {
                     return None;
                 }
-                li.base10_parse::<i128>().ok()
+                let v = li.base10_parse::<i128>().ok()?;
+                fits_val_type(v, ty)?;
+                Some(v)
             }
             _ => None,
         },
-        Expr::Unary(eu) if matches!(eu.op, UnOp::Neg(_)) && ty.is_signed() => {
-            eval_const_int_divisor(&eu.expr, ty).and_then(|v| v.checked_neg())
+        Expr::Unary(eu) if eu.attrs.is_empty() && matches!(eu.op, UnOp::Neg(_)) && ty.is_signed() => {
+            // Handle `-9223372036854775808i64` / `-2147483648i32` directly before range-checking the positive literal.
+            if let Expr::Lit(el) = eu.expr.as_ref()
+                && el.attrs.is_empty()
+                && let Lit::Int(li) = &el.lit
+            {
+                let suff = suffix_to_val_type(li.suffix()).ok()?;
+                if let Some(st) = suff
+                    && st != ty
+                {
+                    return None;
+                }
+                let v = li.base10_parse::<i128>().ok()?.checked_neg()?;
+                fits_val_type(v, ty)?;
+                return Some(v);
+            }
+            let v = eval_const_int_expr(&eu.expr, ty)?.checked_neg()?;
+            fits_val_type(v, ty)?;
+            Some(v)
+        }
+        Expr::Binary(eb) if eb.attrs.is_empty() => {
+            let l = eval_const_int_expr(&eb.left, ty)?;
+            let r = eval_const_int_expr(&eb.right, ty)?;
+            let res = match eb.op {
+                BinOp::Add(_) => l.checked_add(r)?,
+                BinOp::Sub(_) => l.checked_sub(r)?,
+                BinOp::Mul(_) => l.checked_mul(r)?,
+                _ => return None,
+            };
+            fits_val_type(res, ty)?;
+            Some(res)
         }
         _ => None,
+    }
+}
+
+fn eval_const_int_divisor(expr: &Expr, ty: ValType) -> Option<i128> {
+    eval_const_int_expr(expr, ty)
+}
+
+fn expr_has_attrs(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(e) => !e.attrs.is_empty(),
+        Expr::Path(e) => !e.attrs.is_empty(),
+        Expr::Paren(e) => !e.attrs.is_empty(),
+        Expr::Unary(e) => !e.attrs.is_empty(),
+        Expr::Binary(e) => !e.attrs.is_empty(),
+        Expr::MethodCall(e) => !e.attrs.is_empty(),
+        Expr::If(e) => !e.attrs.is_empty(),
+        Expr::Block(e) => !e.attrs.is_empty(),
+        _ => false,
     }
 }
 
@@ -357,7 +464,6 @@ struct Lowerer<'a, 'b> {
     builder: &'a mut FunctionBuilder<'b>,
     scopes: Vec<HashMap<String, (Variable, ValType)>>,
     next_var: &'a mut u32,
-    default_int_ty: ValType,
 }
 
 impl<'a, 'b> Lowerer<'a, 'b> {
@@ -398,21 +504,32 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         expected: Option<ValType>,
     ) -> Result<(Value, ValType), String> {
         let mut last = None;
-        for stmt in &block.stmts {
+        for (idx, stmt) in block.stmts.iter().enumerate() {
+            let is_last = idx + 1 == block.stmts.len();
             match stmt {
                 Stmt::Local(local) => {
+                    if !local.attrs.is_empty() {
+                        return Err("attributed let statement unsupported".into());
+                    }
                     let (ident, ann_ty) = match &local.pat {
                         Pat::Ident(pi) => {
-                            if pi.subpat.is_some() {
-                                return Err("unsupported let subpattern".into());
+                            if !pi.attrs.is_empty() || pi.by_ref.is_some() || pi.subpat.is_some() {
+                                return Err("unsupported let pattern".into());
                             }
-                            (pi.ident.to_string(), None)
+                            (unraw_ident(&pi.ident), None)
                         }
                         Pat::Type(pt) => {
+                            if !pt.attrs.is_empty() {
+                                return Err("attributed let type pattern unsupported".into());
+                            }
                             let ty = ValType::from_syn(&pt.ty)?;
                             match pt.pat.as_ref() {
-                                Pat::Ident(pi) if pi.subpat.is_none() => {
-                                    (pi.ident.to_string(), Some(ty))
+                                Pat::Ident(pi)
+                                    if pi.attrs.is_empty()
+                                        && pi.by_ref.is_none()
+                                        && pi.subpat.is_none() =>
+                                {
+                                    (unraw_ident(&pi.ident), Some(ty))
                                 }
                                 _ => return Err("unsupported let pattern".into()),
                             }
@@ -438,6 +555,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 Stmt::Expr(expr, semi) => {
                     if semi.is_none() {
+                        if !is_last {
+                            return Err("non-terminal expression without semicolon unsupported".into());
+                        }
                         let v = self.lower_expr(expr, expected)?;
                         last = Some(v);
                     } else {
@@ -465,18 +585,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 return Err("integer literal cannot have bool type".into());
             }
             (None, Some(e)) => e,
-            (None, None) => self.default_int_ty,
-        };
-        let imm = match ty {
-            ValType::I64 => i64::try_from(val).map_err(|_| "i64 literal out of range".to_string())?,
-            ValType::I32 => {
-                i32::try_from(val).map_err(|_| "i32 literal out of range".to_string())? as i64
+            (None, None) => {
+                return Err(
+                    "unsuffixed integer literal without explicit type context fails closed".into(),
+                );
             }
-            ValType::U64 => {
-                u64::try_from(val).map_err(|_| "u64 literal out of range".to_string())? as i64
-            }
-            ValType::Bool => return Err("integer literal cannot have bool type".into()),
         };
+        let imm = fits_val_type(val, ty)
+            .ok_or_else(|| format!("{ty:?} literal out of range: {val}"))?;
         Ok((self.builder.ins().iconst(ty.clif_type(), imm), ty))
     }
 
@@ -485,6 +601,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         expr: &Expr,
         expected: Option<ValType>,
     ) -> Result<(Value, ValType), String> {
+        if expr_has_attrs(expr) {
+            return Err("attributed expression unsupported in cranelift fast-path".into());
+        }
         match expr {
             Expr::Lit(el) => match &el.lit {
                 Lit::Int(li) => {
@@ -507,11 +626,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 _ => Err("only integer and bool literals supported".into()),
             },
             Expr::Path(ep) => {
+                if ep.qself.is_some() {
+                    return Err("qualified path unsupported".into());
+                }
                 if let Some(ident) = ep.path.get_ident() {
-                    let name = ident.to_string();
+                    let name = unraw_ident(ident);
                     let (var, ty) = self
                         .lookup_var(&name)
                         .ok_or_else(|| format!("unknown var: {name}"))?;
+                    if let Some(exp) = expected
+                        && exp != ty
+                    {
+                        return Err(format!("var {name} type mismatch: expected {exp:?}, got {ty:?}"));
+                    }
                     Ok((self.builder.use_var(var), ty))
                 } else {
                     Err("complex path unsupported".into())
@@ -521,6 +648,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Expr::Unary(eu) => match eu.op {
                 UnOp::Neg(_) => {
                     if let Expr::Lit(el) = eu.expr.as_ref()
+                        && el.attrs.is_empty()
                         && let Lit::Int(li) = &el.lit
                     {
                         let suff = suffix_to_val_type(li.suffix())?;
@@ -534,11 +662,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         }
                         return Ok((val, ty));
                     }
-                    let (v, ty) = self.lower_expr(&eu.expr, expected)?;
-                    if !ty.is_signed() {
-                        return Err("unary negation requires signed integer".into());
+                    if let Some(exp) = expected
+                        && exp.is_signed()
+                        && let Some(val) = eval_const_int_expr(expr, exp)
+                    {
+                        return self.lower_int_lit_i128(val, Some(exp), Some(exp));
                     }
-                    Ok((self.builder.ins().ineg(v), ty))
+                    Err("runtime unary negation may overflow in dev profile; failing closed".into())
                 }
                 UnOp::Not(_) => {
                     let (v, ty) = self.lower_expr(&eu.expr, expected)?;
@@ -553,6 +683,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             },
             Expr::Binary(eb) => self.lower_binary(eb, expected),
             Expr::MethodCall(mc) => {
+                if mc.turbofish.is_some() {
+                    return Err("turbofish method call unsupported".into());
+                }
                 let method = mc.method.to_string();
                 if mc.args.len() != 1 {
                     return Err(format!("unsupported method arity: {method}"));
@@ -608,6 +741,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.builder.switch_to_block(then_blk);
                 self.builder.seal_block(then_blk);
                 let (then_v, then_ty) = self.lower_block(&eif.then_branch, expected)?;
+                if let Some(exp) = expected
+                    && then_ty != exp
+                {
+                    return Err(format!(
+                        "if branch type mismatch: expected {exp:?}, got {then_ty:?}"
+                    ));
+                }
                 self.builder
                     .append_block_param(merge_blk, then_ty.clif_type());
                 self.builder.ins().jump(merge_blk, &[then_v]);
@@ -629,7 +769,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.builder.seal_block(merge_blk);
                 Ok((self.builder.block_params(merge_blk)[0], then_ty))
             }
-            Expr::Block(eb) => self.lower_block(&eb.block, expected),
+            Expr::Block(eb) => {
+                if eb.label.is_some() {
+                    return Err("labeled block unsupported".into());
+                }
+                self.lower_block(&eb.block, expected)
+            }
             _ => Err("unsupported expression in cranelift fast-path".into()),
         }
     }
@@ -648,6 +793,26 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 | BinOp::Eq(_)
                 | BinOp::Ne(_)
         );
+
+        if is_cmp
+            && let Some(exp) = expected
+            && exp != ValType::Bool
+        {
+            return Err(format!("comparison yields bool, expected {exp:?}"));
+        }
+
+        // Pure constant `+`/`-`/`*` (e.g. `1 - 0`) folds with exact checked arithmetic.
+        if matches!(eb.op, BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_)) {
+            if let Some(exp) = expected
+                && exp.is_int()
+                && let Some(val) = eval_const_int_expr(&Expr::Binary(eb.clone()), exp)
+            {
+                return self.lower_int_lit_i128(val, Some(exp), Some(exp));
+            }
+            return Err(
+                "unchecked runtime arithmetic may overflow in dev profile; failing closed".into(),
+            );
+        }
 
         let operand_expected = if is_cmp { None } else { expected };
 
@@ -674,10 +839,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 (BinOp::Le(_), true) => IntCC::SignedLessThanOrEqual,
                 (BinOp::Gt(_), true) => IntCC::SignedGreaterThan,
                 (BinOp::Ge(_), true) => IntCC::SignedGreaterThanOrEqual,
-                (BinOp::Lt(_), false) if ty == ValType::U64 => IntCC::UnsignedLessThan,
-                (BinOp::Le(_), false) if ty == ValType::U64 => IntCC::UnsignedLessThanOrEqual,
-                (BinOp::Gt(_), false) if ty == ValType::U64 => IntCC::UnsignedGreaterThan,
-                (BinOp::Ge(_), false) if ty == ValType::U64 => IntCC::UnsignedGreaterThanOrEqual,
+                (BinOp::Lt(_), false) => IntCC::UnsignedLessThan,
+                (BinOp::Le(_), false) => IntCC::UnsignedLessThanOrEqual,
+                (BinOp::Gt(_), false) => IntCC::UnsignedGreaterThan,
+                (BinOp::Ge(_), false) => IntCC::UnsignedGreaterThanOrEqual,
                 (BinOp::Eq(_), _) => IntCC::Equal,
                 (BinOp::Ne(_), _) => IntCC::NotEqual,
                 _ => return Err("unsupported comparison op".into()),
@@ -689,9 +854,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             BinOp::BitXor(_) => Ok((self.builder.ins().bxor(lhs, rhs), ty)),
             BinOp::BitAnd(_) => Ok((self.builder.ins().band(lhs, rhs), ty)),
             BinOp::BitOr(_) => Ok((self.builder.ins().bor(lhs, rhs), ty)),
-            BinOp::Add(_) if ty.is_int() => Ok((self.builder.ins().iadd(lhs, rhs), ty)),
-            BinOp::Sub(_) if ty.is_int() => Ok((self.builder.ins().isub(lhs, rhs), ty)),
-            BinOp::Mul(_) if ty.is_int() => Ok((self.builder.ins().imul(lhs, rhs), ty)),
             BinOp::Div(_) | BinOp::Rem(_) if ty.is_int() => {
                 let Some(d) = eval_const_int_divisor(&eb.right, ty) else {
                     return Err(
@@ -1053,13 +1215,106 @@ mod tests {
         }
 
         // Proven non-zero (and != -1 for signed) constant divisors succeed.
-        let safe_div: ItemFn = syn::parse_str("fn f(a: i64) -> i64 { (a / 3) + (a % 3) }").unwrap();
+        let safe_div: ItemFn =
+            syn::parse_str("fn f(a: i64) -> i64 { (a / 3).wrapping_add(a % 3) }").unwrap();
         let out = cache.compile_or_get("safe_div", "h1", &safe_div).unwrap();
         assert_eq!(unsafe { CraneliftCache::call_i64_1(out.entry.ptr, 10) }, 4);
         assert_eq!(
             unsafe { CraneliftCache::call_i64_1(out.entry.ptr, -10) },
             -4
         );
+    }
+
+    #[test]
+    fn fails_closed_on_unchecked_overflow_ambiguous_literals_and_unsupported_sigs() {
+        let mut cache = CraneliftCache::new().unwrap();
+
+        let must_fail = [
+            // Runtime unchecked arithmetic can panic in dev profile (`overflow-checks = true`).
+            ("unchecked_add", "fn f(a: i64, b: i64) -> i64 { a + b }"),
+            ("unchecked_sub", "fn f(a: u64, b: u64) -> u64 { a - b }"),
+            ("unchecked_mul", "fn f(a: i32, b: i32) -> i32 { a * b }"),
+            ("unchecked_neg", "fn f(a: i64) -> i64 { -a }"),
+            // Constant expression that overflows its target type.
+            (
+                "const_overflow",
+                "fn f(a: i64) -> i64 { a.wrapping_add(9223372036854775807 + 1) }",
+            ),
+            // Unsuffixed literals without explicit type context must never guess `u64`/`i64`
+            // where Rust falls back to `i32` or unifies from later usage.
+            (
+                "ambiguous_u64_lit",
+                "fn f(x: u64) -> u64 { if 0.wrapping_sub(1) < 0 { x } else { 0 } }",
+            ),
+            (
+                "ambiguous_let_lit",
+                "fn f(x: i64) -> i64 { let y = 1; x.wrapping_add(y) }",
+            ),
+            // By-ref, unsafe, const, extern, where, semantic attrs, turbofish, labeled blocks.
+            ("by_ref_param", "fn f(ref x: i64) -> i64 { *x }"),
+            ("by_ref_let", "fn f(x: i64) -> i64 { let ref y = x; x }"),
+            ("unsafe_fn", "unsafe fn f(x: i64) -> i64 { x }"),
+            ("const_fn", "const fn f(x: i64) -> i64 { x }"),
+            ("extern_fn", "extern \"C\" fn f(x: i64) -> i64 { x }"),
+            ("where_fn", "fn f(x: i64) -> i64 where i64: Copy { x }"),
+            ("cfg_fn", "#[cfg(unix)] fn f(x: i64) -> i64 { x }"),
+            ("cfg_let", "fn f(x: i64) -> i64 { #[cfg(unix)] let y: i64 = 1; x }"),
+            ("labeled_blk", "fn f(x: i64) -> i64 { 'a: { x } }"),
+            ("dup_param", "fn f(x: i64, x: i64) -> i64 { x }"),
+        ];
+        for (name, src) in must_fail {
+            let item_fn: ItemFn = syn::parse_str(src).unwrap();
+            assert!(
+                cache.compile_or_get(name, "h1", &item_fn).is_err(),
+                "{name} must fail closed: {src}"
+            );
+        }
+
+        // Pure checked constant subexpression (`1 - 0`, used by bench.rs) still compiles.
+        let const_fold: ItemFn =
+            syn::parse_str("fn f(x: i64) -> i64 { x.wrapping_add(2 - 1) }").unwrap();
+        let out = cache.compile_or_get("const_fold", "h1", &const_fold).unwrap();
+        assert_eq!(unsafe { CraneliftCache::call_i64_1(out.entry.ptr, 41) }, 42);
+
+        // Raw identifier `r#x` must shadow plain `x` identically to Rust.
+        let raw_id: ItemFn =
+            syn::parse_str("fn f(x: i64) -> i64 { let r#x: i64 = 2i64; x }").unwrap();
+        let out = cache.compile_or_get("raw_id", "h1", &raw_id).unwrap();
+        assert_eq!(unsafe { CraneliftCache::call_i64_1(out.entry.ptr, 99) }, 2);
+    }
+
+    #[test]
+    fn differential_oracle_matches_rust_on_boundary_inputs() {
+        let mut cache = CraneliftCache::new().unwrap();
+        let src = r#"
+            fn oracle_fn(a: i64, b: i64) -> i64 {
+                let c = a.wrapping_mul(3).wrapping_sub(b.saturating_add(7));
+                let d = (a / 3).wrapping_add(b % -5);
+                if (c ^ d) < 0 {
+                    c.max(d).saturating_mul(2)
+                } else {
+                    c.min(d).wrapping_add(!b)
+                }
+            }
+        "#;
+        let rust_ref = |a: i64, b: i64| -> i64 {
+            let c = a.wrapping_mul(3).wrapping_sub(b.saturating_add(7));
+            let d = (a / 3).wrapping_add(b % -5);
+            if (c ^ d) < 0 {
+                c.max(d).saturating_mul(2)
+            } else {
+                c.min(d).wrapping_add(!b)
+            }
+        };
+        let item_fn: ItemFn = syn::parse_str(src).unwrap();
+        let out = cache.compile_or_get("oracle::i64", "h1", &item_fn).unwrap();
+        let edge_vals = [i64::MIN, i64::MIN + 1, -100, -1, 0, 1, 7, 100, i64::MAX - 1, i64::MAX];
+        for &a in &edge_vals {
+            for &b in &edge_vals {
+                let got = unsafe { CraneliftCache::call_i64_2(out.entry.ptr, a, b) };
+                assert_eq!(got, rust_ref(a, b), "oracle mismatch for ({a}, {b})");
+            }
+        }
     }
 
     #[test]

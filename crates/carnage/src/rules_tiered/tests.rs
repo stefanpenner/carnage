@@ -1613,3 +1613,98 @@ fn ok_test_async_block() {
         false
     ));
 }
+
+#[test]
+fn glob_match_supports_double_star_single_star_question_and_stays_linear() {
+    assert!(glob_match("examples/**", "examples/src/lib.rs"));
+    assert!(glob_match("examples/**", "examples"));
+    assert!(!glob_match("examples/**", "examples2/src/lib.rs"));
+
+    assert!(glob_match("crates/core-*/**", "crates/core-math/src/lib.rs"));
+    assert!(!glob_match("crates/core-*/**", "crates/cli/src/lib.rs"));
+
+    assert!(glob_match("crates/*/benches/**", "crates/foo/benches/b.rs"));
+    assert!(!glob_match(
+        "crates/*/benches/**",
+        "crates/foo/bar/benches/b.rs"
+    ));
+
+    assert!(glob_match("**/*.rs", "lib.rs"));
+    assert!(glob_match("**/*.rs", "a/b/c.rs"));
+    assert!(!glob_match("**/*.rs", "a/b/c.toml"));
+
+    assert!(glob_match("crates/foo/src/a?c.rs", "crates\\foo\\src\\abc.rs"));
+    assert!(!glob_match("crates/foo/src/a?c.rs", "crates/foo/src/ab/c.rs"));
+
+    // Literal `*` in filename must still match wildcard `*` cleanly.
+    assert!(glob_match("*", "*abc"));
+
+    // Pathological backtracking bait must finish immediately in O(|pattern| * |path|).
+    let long = "a".repeat(64);
+    assert!(!glob_match("*a*a*a*a*a*a*a*a*b", &long));
+}
+
+#[test]
+fn workspace_exclude_and_paths_glob_overrides_respect_order_and_core_invariant() {
+    let toml = r#"
+[workspace.metadata.carnage]
+packs = ["fast", "safe", "live", "verify"]
+disable = ["core::long_fn"]
+exclude = [
+    "examples/**",
+    "xtask/**",
+]
+
+[workspace.metadata.carnage.paths."crates/core-*/**"]
+hot = true
+enable = ["test_impure", "long_fn"]
+
+[workspace.metadata.carnage.paths."crates/cli/**"]
+allow_io = true
+disable = ["test_impure", "core::long_fn"]
+
+[workspace.metadata.carnage.paths.'crates/legacy/**']
+packs = ["fast"]
+
+[workspace.metadata.carnage.paths.'bad'.'nested']
+hot = true
+"#;
+    let ws = parse_workspace_tiers(toml);
+    assert!(ws.is_excluded("examples/src/lib.rs"));
+    assert!(ws.is_excluded("xtask/src/main.rs"));
+    assert!(!ws.is_excluded("crates/core-math/src/lib.rs"));
+    assert_eq!(ws.paths.len(), 3);
+
+    // Core glob enables hot + test_impure and bare `long_fn` overrides workspace `core::long_fn`.
+    let (core_ws, core_meta) = ws.resolve_for_file("crates/core-math/src/lib.rs", &CrateMeta::default());
+    assert!(core_meta.hot);
+    assert!(core_ws.enable.contains("test_impure"));
+    assert!(core_ws.enable.contains("long_fn"));
+    assert!(!core_ws.disable.contains("core::long_fn"));
+    assert!(core_ws.safe && core_ws.verify);
+
+    // Explicit crate `hot = false` / `allow_io = false` MUST override workspace path grants.
+    let explicit_false = parse_crate_meta("[package.metadata.carnage]\nhot = false\nallow_io = false\n");
+    let (_, core_opt_out) = ws.resolve_for_file("crates/core-math/src/lib.rs", &explicit_false);
+    assert!(!core_opt_out.hot);
+    let (_, cli_opt_out) = ws.resolve_for_file("crates/cli/src/main.rs", &explicit_false);
+    assert!(cli_opt_out.allow_io.is_none());
+
+    // CLI glob enables allow_io and disables test_impure + core::long_fn.
+    let (cli_ws, cli_meta) = ws.resolve_for_file("crates/cli/src/main.rs", &CrateMeta::default());
+    assert!(cli_meta.allow_io.is_all());
+    assert!(cli_ws.disable.contains("test_impure"));
+    assert!(cli_ws.disable.contains("core::long_fn"));
+
+    // Legacy glob switches packs to ["fast"] only.
+    let (leg_ws, _) = ws.resolve_for_file("crates/legacy/src/lib.rs", &CrateMeta::default());
+    assert!(leg_ws.fast);
+    assert!(!leg_ws.safe && !leg_ws.live && !leg_ws.verify);
+
+    // Explicit `core = true` crate MUST reject `allow_io` / `allow_ffi` path overrides.
+    let strict_core = parse_crate_meta("[package.metadata.carnage]\ncore = true\n");
+    let (_, strict_meta) = ws.resolve_for_file("crates/cli/src/lib.rs", &strict_core);
+    assert!(strict_meta.tcb);
+    assert!(strict_meta.allow_io.is_none());
+    assert!(!strict_meta.file_allows_io("src/lib.rs"));
+}

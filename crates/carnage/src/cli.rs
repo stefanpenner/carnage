@@ -541,6 +541,9 @@ pub fn format_ratchet_output(res: &analyze::RatchetResult, read_only: bool) -> S
         );
         for r in &res.regressions {
             let _ = write!(out, "\n  + {r}");
+            if let Some(hint) = crate::test_purity::remediation_hint_for_key(r) {
+                let _ = write!(out, "\n      hint: {hint}");
+            }
         }
         return out;
     }
@@ -665,6 +668,21 @@ pub fn format_analyze_output(
                 "  [{}x] {}:{}-{} `{}` -> {}",
                 h.count, h.file, h.start_line, h.end_line, h.pattern, h.suggestion
             );
+        }
+    }
+    let mut impure_tests = report
+        .tiered_safe_keys
+        .iter()
+        .filter_map(|k| k.strip_prefix("test_impure ").map(|rest| (k, rest)))
+        .peekable();
+    if impure_tests.peek().is_some() {
+        let _ = writeln!(out, "\nImpure Unit Tests (HotRunner slow-path):");
+        for (full_key, rest) in impure_tests.take(15) {
+            if let Some(hint) = crate::test_purity::remediation_hint_for_key(full_key) {
+                let _ = writeln!(out, "  {rest} -> {hint}");
+            } else {
+                let _ = writeln!(out, "  {rest}");
+            }
         }
     }
 
@@ -973,5 +991,28 @@ mod tests {
             opts.ws_dirs,
             vec![PathBuf::from("."), PathBuf::from("benchmarks/blood/1brc")]
         );
+    }
+
+    #[test]
+    fn ratchet_and_analyze_output_include_test_impure_hints() {
+        let key = "test_impure crates/foo/src/lib.rs::tests::reads_file::process_or_io".to_string();
+        let res = analyze::RatchetResult {
+            ok: false,
+            tightened: false,
+            baseline_count: 0,
+            current_count: 1,
+            regressions: vec![key.clone()],
+            fixed: Vec::new(),
+            category_counts: std::collections::BTreeMap::from([("test_impure".to_string(), 1)]),
+        };
+        let ratchet_out = format_ratchet_output(&res, true);
+        assert!(ratchet_out.contains(&key));
+        assert!(ratchet_out.contains("hint: inject Fs, Clock, or Net traits"));
+
+        let mut report = analyze::AnalyzeReport::default();
+        report.tiered_safe_keys.insert(key);
+        let analyze_out = format_analyze_output(&report, false, false);
+        assert!(analyze_out.contains("Impure Unit Tests (HotRunner slow-path):"));
+        assert!(analyze_out.contains("crates/foo/src/lib.rs::tests::reads_file::process_or_io ->"));
     }
 }

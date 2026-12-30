@@ -4,6 +4,18 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
+/// Workspace-level path-glob policy override from `[workspace.metadata.carnage.paths."<glob>"]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PathOverride {
+    pub glob: String,
+    pub packs: Option<Vec<String>>,
+    pub hot: Option<bool>,
+    pub allow_io: Option<bool>,
+    pub allow_ffi: Option<bool>,
+    pub enable: BTreeSet<String>,
+    pub disable: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct WorkspaceTiers {
     pub explicit: bool,
@@ -15,6 +27,179 @@ pub struct WorkspaceTiers {
     pub proven: bool,
     pub enable: BTreeSet<String>,
     pub disable: BTreeSet<String>,
+    pub exclude: Vec<String>,
+    pub paths: Vec<PathOverride>,
+}
+
+fn seg_glob_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Match a workspace-relative path against a glob pattern (`**`, `*`, `?`) in O(|pattern| * |path|).
+pub fn glob_match(pattern: &str, path: &str) -> bool {
+    let p_norm = pattern.replace('\\', "/");
+    let s_norm = path.replace('\\', "/");
+    let p_segs: Vec<&str> = p_norm
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let s_segs: Vec<&str> = s_norm
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let sn = s_segs.len();
+    let mut prev = vec![false; sn + 1];
+    let mut curr = vec![false; sn + 1];
+    prev[0] = true;
+    for &p_seg in &p_segs {
+        curr.fill(false);
+        if p_seg == "**" {
+            curr[0] = prev[0];
+            for si in 1..=sn {
+                curr[si] = prev[si] || curr[si - 1];
+            }
+        } else {
+            for si in 1..=sn {
+                if prev[si - 1] && seg_glob_match(p_seg, s_segs[si - 1]) {
+                    curr[si] = true;
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[sn]
+}
+
+fn toggle_conflicts(a: &str, b: &str) -> bool {
+    a == b
+        || a.rsplit_once("::").is_some_and(|(_, tail)| tail == b)
+        || b.rsplit_once("::").is_some_and(|(_, tail)| tail == a)
+}
+
+fn apply_pack_list(out: &mut WorkspaceTiers, packs: &[String]) {
+    out.explicit = true;
+    out.fast = false;
+    out.safe = false;
+    out.live = false;
+    out.verify = false;
+    out.promises = false;
+    out.proven = false;
+    for tier in packs {
+        match tier.as_str() {
+            "fast" => out.fast = true,
+            "safe" => out.safe = true,
+            "live" => out.live = true,
+            "promises" => {
+                out.promises = true;
+                out.live = true;
+            }
+            "verify" | "proven" => {
+                out.verify = true;
+                out.proven = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl WorkspaceTiers {
+    /// Returns `true` if `rel_path` matches any `[workspace.metadata.carnage].exclude` glob.
+    pub fn is_excluded(&self, rel_path: &str) -> bool {
+        self.exclude.iter().any(|g| glob_match(g, rel_path))
+    }
+
+    /// Resolve effective `(WorkspaceTiers, CrateMeta)` for `rel_path` by applying
+    /// workspace defaults, matching `paths."<glob>"` blocks top to bottom, and
+    /// preserving explicit crate `[package.metadata.carnage]` overrides (including `core = true`).
+    pub fn resolve_for_file(&self, rel_path: &str, crate_meta: &CrateMeta) -> (Self, CrateMeta) {
+        if self.paths.is_empty() {
+            return (self.clone(), crate_meta.clone());
+        }
+        let mut eff_ws = Self {
+            explicit: self.explicit,
+            fast: self.fast,
+            safe: self.safe,
+            live: self.live,
+            verify: self.verify,
+            promises: self.promises,
+            proven: self.proven,
+            enable: self.enable.clone(),
+            disable: self.disable.clone(),
+            exclude: Vec::new(),
+            paths: Vec::new(),
+        };
+        let mut path_hot: Option<bool> = None;
+        let mut path_allow_io: Option<bool> = None;
+        let mut path_allow_ffi: Option<bool> = None;
+
+        for ov in &self.paths {
+            if !glob_match(&ov.glob, rel_path) {
+                continue;
+            }
+            if let Some(packs) = &ov.packs {
+                apply_pack_list(&mut eff_ws, packs);
+            }
+            if let Some(h) = ov.hot {
+                path_hot = Some(h);
+            }
+            if let Some(io) = ov.allow_io {
+                path_allow_io = Some(io);
+            }
+            if let Some(ffi) = ov.allow_ffi {
+                path_allow_ffi = Some(ffi);
+            }
+            for rule in &ov.enable {
+                eff_ws.disable.retain(|d| !toggle_conflicts(d, rule));
+                eff_ws.enable.insert(rule.clone());
+            }
+            for rule in &ov.disable {
+                eff_ws.enable.retain(|e| !toggle_conflicts(e, rule));
+                eff_ws.disable.insert(rule.clone());
+            }
+        }
+
+        let mut eff_meta = crate_meta.clone();
+        if !eff_meta.has_explicit_hot() && path_hot == Some(true) {
+            eff_meta.hot = true;
+        }
+        if !eff_meta.tcb {
+            if !eff_meta.has_explicit_allow_io() && path_allow_io == Some(true) {
+                eff_meta.allow_io = CapabilityScope::All;
+            }
+            if !eff_meta.has_explicit_allow_ffi() && path_allow_ffi == Some(true) {
+                eff_meta.allow_ffi = CapabilityScope::All;
+            }
+        }
+        (eff_ws, eff_meta)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -98,6 +283,21 @@ impl CapabilityScope {
     }
 }
 
+const EXPLICIT_HOT: u8 = 1 << 0;
+const EXPLICIT_ALLOW_IO: u8 = 1 << 1;
+const EXPLICIT_ALLOW_FFI: u8 = 1 << 2;
+
+/// Tracks which crate keys were explicitly written (including `= false`) so workspace
+/// `paths."<glob>"` defaults never clobber an explicit local crate opt-out.
+#[derive(Debug, Clone, Default, Eq, Serialize)]
+pub struct ExplicitCrateKeys(u8);
+
+impl PartialEq for ExplicitCrateKeys {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CrateMeta {
     pub hot: bool,
@@ -110,9 +310,21 @@ pub struct CrateMeta {
     pub invalid_grant: bool,
     pub enable: BTreeSet<String>,
     pub disable: BTreeSet<String>,
+    pub explicit_keys: ExplicitCrateKeys,
 }
 
 impl CrateMeta {
+    fn has_explicit_hot(&self) -> bool {
+        self.hot || !self.hot_modules.is_empty() || (self.explicit_keys.0 & EXPLICIT_HOT) != 0
+    }
+
+    fn has_explicit_allow_io(&self) -> bool {
+        !self.allow_io.is_none() || (self.explicit_keys.0 & EXPLICIT_ALLOW_IO) != 0
+    }
+
+    fn has_explicit_allow_ffi(&self) -> bool {
+        !self.allow_ffi.is_none() || (self.explicit_keys.0 & EXPLICIT_ALLOW_FFI) != 0
+    }
     pub fn is_tcb_crate(&self, safe_tier: bool) -> bool {
         self.tcb || (safe_tier && self.allow_ffi.is_none() && self.allow_io.is_none())
     }
@@ -202,8 +414,43 @@ pub fn parse_workspace_tiers(cargo_toml: &str) -> WorkspaceTiers {
             "disable" | "disable_rules" if value.starts_with('[') => {
                 out.disable.extend(crate::toml_fields::strings(&value));
             }
+            "exclude" if value.starts_with('[') => {
+                out.exclude.extend(crate::toml_fields::strings(&value));
+            }
             _ => {}
         }
+    }
+    for (glob, kvs) in
+        crate::toml_fields::keyed_subtables(cargo_toml, "workspace.metadata.carnage.paths")
+    {
+        let mut ov = PathOverride {
+            glob,
+            ..Default::default()
+        };
+        for (key, value) in kvs {
+            match key.as_str() {
+                "packs" | "tiers" if value.starts_with('[') => {
+                    ov.packs = Some(crate::toml_fields::strings(&value));
+                }
+                "hot" if value == "true" || value == "false" => {
+                    ov.hot = Some(value == "true");
+                }
+                "allow_io" if value == "true" || value == "false" => {
+                    ov.allow_io = Some(value == "true");
+                }
+                "allow_ffi" if value == "true" || value == "false" => {
+                    ov.allow_ffi = Some(value == "true");
+                }
+                "enable" | "enable_rules" if value.starts_with('[') => {
+                    ov.enable.extend(crate::toml_fields::strings(&value));
+                }
+                "disable" | "disable_rules" if value.starts_with('[') => {
+                    ov.disable.extend(crate::toml_fields::strings(&value));
+                }
+                _ => {}
+            }
+        }
+        out.paths.push(ov);
     }
     out
 }
@@ -217,14 +464,24 @@ pub fn parse_crate_meta(cargo_toml: &str) -> CrateMeta {
                 let scope = CapabilityScope::parse(&value);
                 meta.invalid_grant |= scope.is_none();
                 if key == "allow_io" {
+                    meta.explicit_keys.0 |= EXPLICIT_ALLOW_IO;
                     meta.allow_io = scope.unwrap_or_default();
                 } else {
+                    meta.explicit_keys.0 |= EXPLICIT_ALLOW_FFI;
                     meta.allow_ffi = scope.unwrap_or_default();
                 }
             }
-            "hot" if value == "true" => meta.hot = true,
+            "hot" if value == "true" => {
+                meta.explicit_keys.0 |= EXPLICIT_HOT;
+                meta.hot = true;
+            }
+            "hot" if value == "false" => {
+                meta.explicit_keys.0 |= EXPLICIT_HOT;
+                meta.hot = false;
+            }
             "hot" if value.starts_with('[') => {
-                meta.hot_modules = crate::toml_fields::strings(&value)
+                meta.explicit_keys.0 |= EXPLICIT_HOT;
+                meta.hot_modules = crate::toml_fields::strings(&value);
             }
             "allow_native" => meta.allow_native = crate::toml_fields::strings(&value),
             "allowed_deps" => meta.allowed_deps = Some(crate::toml_fields::strings(&value)),

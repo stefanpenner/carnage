@@ -99,3 +99,56 @@ pub(crate) fn strings(value: &str) -> Vec<String> {
     }
     values
 }
+
+/// Read keyed subtables `[<parent>."<key>"]` (or `'...'`) in top-to-bottom file order.
+pub(crate) fn keyed_subtables(raw: &str, parent: &str) -> Vec<(String, Vec<(String, String)>)> {
+    let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut lines = raw.lines();
+    while let Some(raw_line) = lines.next() {
+        let line = split_outside_quotes(raw_line, '#').0.trim();
+        if let Some(header) = line.strip_prefix('[') {
+            current = None;
+            if !header.starts_with('[')
+                && let Some(section) = header.strip_suffix(']').map(str::trim)
+                && let Some(rest) = section
+                    .strip_prefix(parent)
+                    .and_then(|s| s.strip_prefix('.'))
+                && split_outside_quotes(rest, '.').1.is_none()
+                && let Some(subkey) = string_value(rest)
+            {
+                out.push((subkey, Vec::new()));
+                current = Some(out.len() - 1);
+            }
+            continue;
+        }
+        let (key, Some(value)) = split_outside_quotes(line, '=') else {
+            continue;
+        };
+        let value = value.trim();
+        if let Some(delimiter) = ["\"\"\"", "'''"].into_iter().find(|d| value.starts_with(d)) {
+            if !value[delimiter.len()..].contains(delimiter) {
+                lines.by_ref().find(|l| l.contains(delimiter));
+            }
+            continue;
+        }
+        let mut joined = value.to_owned();
+        if value.starts_with('[') && split_outside_quotes(value, ']').1.is_none() {
+            for raw in lines.by_ref() {
+                let next = split_outside_quotes(raw, '#').0.trim();
+                joined.push(' ');
+                joined.push_str(next);
+                if split_outside_quotes(next, ']').1.is_some() {
+                    break;
+                }
+            }
+        }
+        if let Some(idx) = current {
+            let key = key.trim();
+            if split_outside_quotes(key, '.').1.is_none() {
+                out[idx].1.push((key.to_owned(), joined));
+            }
+        }
+    }
+    out
+}

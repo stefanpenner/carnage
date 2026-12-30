@@ -795,6 +795,7 @@ const VERIFY_RULES: &[&str] = &[
     "nondet_hash_iter",
     "ignored_proof",
     "missing_property_or_model_test",
+    "test_impure",
 ];
 
 fn toggle_name(t: &str) -> (&str, &str) {
@@ -904,6 +905,8 @@ impl EffectiveToggles {
                 pack_live || (kind == "unbounded_channel" && pack_safe)
             }
             "verify" | "proven" => pack_verify,
+            // Opt-in test-velocity ratchet (`enable = ["test_impure"]`) so existing baselines stay green.
+            "test_impure" => false,
             _ => true,
         };
         from_pack || self.is_enabled_key(key)

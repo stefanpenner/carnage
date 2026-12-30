@@ -63,7 +63,7 @@ pub struct BuildConfigGap {
     pub suggestion: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct AnalyzeReport {
     pub workspace_crates: usize,
     pub tcb_crates: Vec<String>,
@@ -1366,6 +1366,8 @@ fn audit_formal_dir(workspace: &Path, root: &str) -> std::io::Result<BTreeSet<St
 struct CrateCtx<'a> {
     manifest_dir: &'a Path,
     is_core: bool,
+    excluded: bool,
+    checks_proofs: bool,
     audit_deps: bool,
     name: &'a str,
     rdeps: usize,
@@ -1385,32 +1387,41 @@ fn analyze_single_file(
     crate_rel: &str,
     src: &str,
     integration_test: bool,
-    check_proofs: bool,
     ws_tiers: &crate::rules_tiered::WorkspaceTiers,
 ) -> Result<cache::CachedFileResult, String> {
     let mut out = cache::CachedFileResult::default();
+    if ws_tiers.is_excluded(rel) {
+        return Ok(out);
+    }
+    let (eff_ws, eff_meta) = ws_tiers.resolve_for_file(rel, &ctx.meta);
+    let eff_check_proofs = eff_ws.verify || eff_ws.proven;
     let parsed = syn::parse_file(src).map_err(|e| format!("parse {}: {e}", file_path.display()))?;
+    let toggles = EffectiveToggles::for_crate(&eff_ws, &eff_meta);
 
-    if check_proofs {
+    if eff_check_proofs {
         let scan = proven::scan_proven_rust_file(rel, &parsed);
         if scan.has_property_or_model_test {
             out.has_proven_test = true;
         }
-        out.tiered_safe_keys.extend(scan.ignored_proof_keys);
+        out.tiered_safe_keys.extend(
+            scan.ignored_proof_keys
+                .into_iter()
+                .filter(|k| !toggles.is_disabled_key(k)),
+        );
     }
     let is_test_src = integration_test || is_test_source_path(crate_rel);
-    if check_proofs && is_test_src {
+    if eff_check_proofs && is_test_src {
         return Ok(out);
     }
     let is_bin = ctx.binary || crate_rel.contains("/bin/") || crate_rel.ends_with("/main.rs");
-    let safe_tier = ws_tiers.safe;
-    let is_hot = ctx.meta.file_is_hot(rel);
-    let toggles = EffectiveToggles::for_crate(ws_tiers, &ctx.meta);
+    let safe_tier = eff_ws.safe;
+    let is_hot = eff_meta.file_is_hot(rel);
     let run_safe = safe_tier || toggles.activates_safe();
-    let run_live = ws_tiers.live || toggles.activates_live();
-    let run_verify = ws_tiers.verify || toggles.activates_verify();
+    let run_live = eff_ws.live || toggles.activates_live();
+    let run_verify = eff_ws.verify || toggles.activates_verify();
+    let run_test_impure = toggles.is_enabled_key("test_impure");
     let run_hot = is_hot || toggles.activates_hot();
-    if run_safe || run_live || run_verify || ctx.meta.tcb || run_hot {
+    if run_safe || run_live || run_verify || run_test_impure || eff_meta.tcb || run_hot {
         let (hot, safe) = audit_tiered_file(
             ctx.name,
             rel,
@@ -1419,8 +1430,9 @@ fn analyze_single_file(
                 safe: run_safe,
                 live: run_live,
                 verify: run_verify,
-                tcb: ctx.meta.requires_forbid_unsafe(safe_tier),
-                allow_io: ctx.meta.file_allows_io(crate_rel),
+                test_impure: run_test_impure,
+                tcb: eff_meta.requires_forbid_unsafe(safe_tier),
+                allow_io: eff_meta.file_allows_io(crate_rel),
                 test: is_test_src,
                 root: file_path == ctx.root,
                 hot: run_hot,
@@ -1431,14 +1443,14 @@ fn analyze_single_file(
         out.hot_findings
             .extend(hot.into_iter().filter(|f| toggles.keep_hot_rule(&f.rule, is_hot)));
         out.tiered_safe_keys.extend(safe.into_iter().filter(|k| {
-            toggles.keep_tiered_key(k, safe_tier, ctx.meta.tcb, ws_tiers.live, ws_tiers.verify)
+            toggles.keep_tiered_key(k, safe_tier, eff_meta.tcb, eff_ws.live, eff_ws.verify)
         }));
     }
     if is_test_src {
         return Ok(out);
     }
-    if ws_tiers.live
-        || ws_tiers.promises
+    if eff_ws.live
+        || eff_ws.promises
         || toggles.is_enabled_key("promises high_cardinality_label")
     {
         out.tiered_safe_keys.extend(
@@ -1447,7 +1459,7 @@ fn analyze_single_file(
                 .filter(|k| !toggles.is_disabled_key(k)),
         );
     }
-    if (!is_bin || ctx.meta.tcb) && ctx.meta.file_requires_tcb(safe_tier, crate_rel) {
+    if (!is_bin || eff_meta.tcb) && eff_meta.file_requires_tcb(safe_tier, crate_rel) {
         let (inventory, keys) = tcb::audit_tcb_file(rel, &parsed);
         out.inventory = Some(inventory);
         out.tiered_safe_keys
@@ -1458,7 +1470,7 @@ fn analyze_single_file(
     {
         out.monolith_file = Some(rel.to_owned());
     }
-    let skip_sans_io = is_bin || (safe_tier && ctx.meta.file_allows_io(crate_rel));
+    let skip_sans_io = is_bin || (safe_tier && eff_meta.file_allows_io(crate_rel));
     out.pub_count = count_pub_items(&parsed.items);
 
     let mut visitor = AstAuditVisitor {
@@ -1563,42 +1575,81 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             .unwrap_or(root)
             .display()
             .to_string();
-        if ws_tiers.safe || meta.tcb {
-            if info.manifest_dir.join("build.rs").is_file() {
-                workspace_keys.insert(format!("build_script {crate_name}"));
+        let crate_excluded = ws_tiers.is_excluded(&root_rel);
+        let (crate_ws, crate_meta) = ws_tiers.resolve_for_file(&root_rel, &meta);
+        let toggles = EffectiveToggles::for_crate(&crate_ws, &crate_meta);
+        if !crate_excluded && (crate_ws.safe || crate_meta.tcb) {
+            let build_rs_path = info.manifest_dir.join("build.rs");
+            let build_rs_rel = build_rs_path
+                .strip_prefix(&ws_canon)
+                .or_else(|_| build_rs_path.strip_prefix(workspace))
+                .unwrap_or(&build_rs_path)
+                .display()
+                .to_string();
+            let build_key = format!("build_script {crate_name}");
+            if build_rs_path.is_file()
+                && !ws_tiers.is_excluded(&build_rs_rel)
+                && !toggles.is_disabled_key(&build_key)
+            {
+                workspace_keys.insert(build_key);
             }
+            let mono_key = format!("monolith_crate {crate_name}");
             if info.rdeps.len() >= 2
+                && !toggles.is_disabled_key(&mono_key)
                 && info
                     .rs_files
                     .iter()
                     .filter(|file| {
-                        !is_test_source_path(
-                            &file
-                                .strip_prefix(&info.manifest_dir)
-                                .unwrap_or(file)
-                                .to_string_lossy(),
-                        )
+                        let rel_file = file
+                            .strip_prefix(&ws_canon)
+                            .or_else(|_| file.strip_prefix(workspace))
+                            .unwrap_or(file)
+                            .display()
+                            .to_string();
+                        !ws_tiers.is_excluded(&rel_file)
+                            && !is_test_source_path(
+                                &file
+                                    .strip_prefix(&info.manifest_dir)
+                                    .unwrap_or(file)
+                                    .to_string_lossy(),
+                            )
                     })
                     .nth(40)
                     .is_some()
             {
-                workspace_keys.insert(format!("monolith_crate {crate_name}"));
+                workspace_keys.insert(mono_key);
             }
         }
-        let toggles = EffectiveToggles::for_crate(&ws_tiers, &meta);
-        let fast_pack_active = ws_tiers.fast;
-        fast_build_keys.extend(fast_build::audit_fast_build_crate(
-            &state,
-            info,
-            crate_name,
-            fast_pack_active,
-            &toggles,
-        ));
-        workspace_keys.extend(meta.config_conflicts(crate_name));
-        let integration = info
-            .integration_test_files
-            .iter()
-            .filter(|path| check_proofs && info.rs_files.binary_search(path).is_err());
+        if !crate_excluded {
+            fast_build_keys.extend(fast_build::audit_fast_build_crate(
+                &state,
+                info,
+                crate_name,
+                crate_ws.fast,
+                &toggles,
+            ));
+            workspace_keys.extend(meta.config_conflicts(crate_name));
+        }
+        let crate_checks_proofs = !crate_excluded && (crate_ws.verify || crate_ws.proven);
+        let integration = info.integration_test_files.iter().filter(|path| {
+            if info.rs_files.binary_search(path).is_ok() {
+                return false;
+            }
+            let test_rel = path
+                .strip_prefix(&ws_canon)
+                .or_else(|_| path.strip_prefix(workspace))
+                .unwrap_or(path)
+                .display()
+                .to_string();
+            if ws_tiers.is_excluded(&test_rel) {
+                return false;
+            }
+            if crate_checks_proofs {
+                return true;
+            }
+            let (t_ws, _) = ws_tiers.resolve_for_file(&test_rel, &meta);
+            t_ws.verify || t_ws.proven
+        });
         for (file_path, integration_test) in info
             .rs_files
             .iter()
@@ -1608,7 +1659,8 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             let bytes = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
             work_items.push((cidx, bytes, file_path.as_path(), integration_test));
         }
-        let is_core = meta.tcb || (!info.is_bin_only && meta.is_tcb_crate(ws_tiers.safe));
+        let is_core = !crate_excluded
+            && (crate_meta.tcb || (!info.is_bin_only && crate_meta.is_tcb_crate(crate_ws.safe)));
         let ctx_hash = cache::crate_context_hash(
             crate_name.as_str(),
             info.rdeps.len(),
@@ -1621,13 +1673,16 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
         );
         crate_ctxs.push(CrateCtx {
             is_core,
+            excluded: crate_excluded,
+            checks_proofs: crate_checks_proofs,
             manifest_dir: &info.manifest_dir,
-            audit_deps: meta.allowed_deps.is_some()
-                || is_core
-                || (ws_tiers.safe
-                    && !info.is_bin_only
-                    && !meta.allow_ffi.is_all()
-                    && !meta.allow_io.is_all()),
+            audit_deps: !crate_excluded
+                && (crate_meta.allowed_deps.is_some()
+                    || is_core
+                    || (crate_ws.safe
+                        && !info.is_bin_only
+                        && !crate_meta.allow_ffi.is_all()
+                        && !crate_meta.allow_io.is_all())),
             name: crate_name.as_str(),
             rdeps: info.rdeps.len(),
             meta,
@@ -1741,7 +1796,6 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
                                 &crate_rel,
                                 &src,
                                 integration_test,
-                                check_proofs,
                                 ws_tiers_ref,
                             )?;
                             cache_updates.push((
@@ -1838,18 +1892,26 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
     let mut hot_findings = Vec::new();
     let mut tiered_safe_keys = workspace_keys;
     let mut tcb_unsafe_inventory = BTreeMap::new();
-    if check_proofs && !has_proven_test.load(Ordering::Relaxed) {
+    let any_proof_check = crate_ctxs.iter().any(|ctx| ctx.checks_proofs);
+    if any_proof_check && !has_proven_test.load(Ordering::Relaxed) {
         // Preserve the legacy single-crate safety audit key.
         let scope = match crate_ctxs.as_slice() {
             [ctx] if ctx.audit_deps => ctx.name,
             _ => "workspace",
         };
-        tiered_safe_keys.insert(format!("proven {scope}::missing_property_or_model_test"));
-        for ctx in crate_ctxs.iter().filter(|ctx| ctx.meta.tcb) {
-            tiered_safe_keys.insert(format!(
-                "proven {}::missing_property_or_model_test",
-                ctx.name
-            ));
+        if crate_ctxs.iter().any(|ctx| !ctx.excluded) {
+            tiered_safe_keys.insert(format!("proven {scope}::missing_property_or_model_test"));
+        }
+        for ctx in crate_ctxs
+            .iter()
+            .filter(|ctx| ctx.meta.tcb && ctx.checks_proofs)
+        {
+            let (c_ws, c_meta) = ws_tiers.resolve_for_file(&ctx.root_rel, &ctx.meta);
+            let toggles = EffectiveToggles::for_crate(&c_ws, &c_meta);
+            let key = format!("proven {}::missing_property_or_model_test", ctx.name);
+            if !toggles.is_disabled_key(&key) {
+                tiered_safe_keys.insert(key);
+            }
         }
     }
     for ctx in crate_ctxs.iter().filter(|ctx| ctx.audit_deps) {
@@ -1857,12 +1919,23 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             .transitive_deps
             .get(ctx.name)
             .ok_or_else(|| format!("cargo metadata missing TCB crate {}", ctx.name))?;
-        tiered_safe_keys.extend(tcb::audit_tcb_deps_with_native(
-            ctx.name,
-            deps,
-            ctx.meta.allowed_deps.as_deref(),
-            &ctx.meta.allow_native,
-        ));
+        let (c_ws, c_meta) = ws_tiers.resolve_for_file(&ctx.root_rel, &ctx.meta);
+        let toggles = EffectiveToggles::for_crate(&c_ws, &c_meta);
+        tiered_safe_keys.extend(
+            tcb::audit_tcb_deps_with_native(
+                ctx.name,
+                deps,
+                ctx.meta.allowed_deps.as_deref(),
+                &ctx.meta.allow_native,
+            )
+            .into_iter()
+            .filter(|k| !toggles.is_disabled_key(k)),
+        );
+    }
+    // Apply workspace-level `disable` only to workspace/dependency keys; per-file keys
+    // and `fast_build_keys` already applied resolved path + crate EffectiveToggles.
+    if !ws_tiers.disable.is_empty() {
+        tiered_safe_keys.retain(|k| !ws_tiers.disable.iter().any(|t| rule_matches_key(t, k)));
     }
     let mut velocity_hotspots = Vec::new();
     let mut sans_io_hotspots = Vec::new();
@@ -1955,11 +2028,8 @@ pub fn run_analyze(workspace: &Path) -> Result<AnalyzeReport, String> {
             !ws_tiers.disable.iter().any(|t| rule_matches_key(t, &key))
         })
         .collect();
-    if !ws_tiers.disable.is_empty() {
-        tiered_safe_keys.retain(|k| !ws_tiers.disable.iter().any(|t| rule_matches_key(t, k)));
-    }
-    // `fast_build_keys` already evaluated per-crate EffectiveToggles (including crate `enable`
-    // overriding workspace `disable`).
+    // `fast_build_keys` already evaluated per-crate EffectiveToggles (including path/crate
+    // `enable` overriding workspace `disable`).
     tiered_safe_keys.extend(fast_build_keys);
 
     Ok(AnalyzeReport {
