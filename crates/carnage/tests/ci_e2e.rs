@@ -345,6 +345,9 @@ fn bootstrap_script_verifies_sha256_tarball_and_cached_binary() {
     let good_sha = String::from_utf8_lossy(&sha_out.stdout).split_whitespace().next().unwrap().to_string();
     fs::write(server_dir.join("SHA256SUMS"), format!("{good_sha}  {asset}\n")).unwrap();
 
+    let pinned_file = dir.join("release-checksums.txt");
+    fs::write(&pinned_file, format!("{good_sha}  {asset}\n")).unwrap();
+
     let script = repo_root().join("scripts/bootstrap-carnage.sh");
     let base_url = format!("file://{}", server_dir.display());
     let run_boot = |cache: &Path, extra: &[&str]| {
@@ -355,25 +358,36 @@ fn bootstrap_script_verifies_sha256_tarball_and_cached_binary() {
             .unwrap()
     };
 
-    // 1. Valid tarball + SHA256SUMS installs runnable binary (via --action-ref tag override).
-    assert!(run_boot(&cache_dir, &["--action-ref", version]).status.success());
+    // 1. Git-pinned fast path verifies locally without any remote SHA256SUMS file!
+    fs::remove_file(server_dir.join("SHA256SUMS")).unwrap();
+    let pinned_ok = run_boot(&cache_dir, &["--action-ref", version, "--checksums-file", pinned_file.to_str().unwrap()]);
+    assert!(pinned_ok.status.success(), "{}", String::from_utf8_lossy(&pinned_ok.stderr));
     let installed = cache_dir.join("carnage").join(version).join(target).join("carnage");
     assert_eq!(String::from_utf8_lossy(&Command::new(&installed).output().unwrap().stdout).trim(), "carnage-verified-ok");
 
     // 2. Commit-SHA --action-ref falls back to baked --version and reuses verified cached binary.
     fs::remove_file(&tar_path).unwrap();
-    assert!(run_boot(&cache_dir, &["--action-ref", "0123456789abcdef0123456789abcdef01234567"]).status.success());
+    assert!(run_boot(&cache_dir, &["--action-ref", "0123456789abcdef0123456789abcdef01234567", "--checksums-file", pinned_file.to_str().unwrap()]).status.success());
 
     // 3. Tampering with cached binary invalidates cache hit and fails closed.
     fs::write(&installed, "#!/bin/sh\necho PWNED\n").unwrap();
-    assert!(!run_boot(&cache_dir, &[]).status.success());
+    assert!(!run_boot(&cache_dir, &["--checksums-file", pinned_file.to_str().unwrap()]).status.success());
 
-    // 4. Tampered tarball fails before extraction.
+    // 4. Tampered tarball fails before extraction, and missing pinned checksum fails closed.
     let cache_bad = dir.join("tool-cache-bad");
     fs::write(&tar_path, b"corrupted").unwrap();
-    let bad = run_boot(&cache_bad, &[]);
-    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("SHA-256 verification failed"));
+    let bad_pinned = run_boot(&cache_bad, &["--checksums-file", pinned_file.to_str().unwrap()]);
+    assert!(!bad_pinned.status.success() && String::from_utf8_lossy(&bad_pinned.stderr).contains("SHA-256 verification failed"));
     assert!(!cache_bad.join("carnage").join(version).join(target).join("carnage").exists());
+
+    let missing_pin = run_boot(&cache_bad, &["--checksums-file", dir.join("nonexistent.txt").to_str().unwrap()]);
+    assert!(!missing_pin.status.success());
+
+    // 5. Verify scripts/release.sh has valid bash syntax and rejects unknown subcommands cleanly.
+    let rel_script = repo_root().join("scripts/release.sh");
+    assert!(Command::new("bash").args(["-n", rel_script.to_str().unwrap()]).status().unwrap().success());
+    let bad_rel = Command::new(&rel_script).arg("unknown").current_dir(repo_root()).output().unwrap();
+    assert_eq!(bad_rel.status.code(), Some(2));
 
     let _ = fs::remove_dir_all(&dir);
 }

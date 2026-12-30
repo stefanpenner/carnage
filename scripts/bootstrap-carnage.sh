@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # Verified, fail-closed release bootstrapper for `carnage`.
-# Resolves the pinned release tag, verifies build provenance (on GitHub Actions) and
-# SHA-256 BEFORE extraction, and re-hashes the cached executable on every tool-cache hit.
+# Verifies the downloaded release tarball against git-pinned `scripts/release-checksums.txt`
+# shipped in this exact action commit (1 curl + local SHA-256, zero external trust calls).
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ACTION_REF=""; VERSION=""; REPO="stefanpenner/carnage"; BASE_URL=""
+CHECKSUMS_FILE="${SCRIPT_DIR}/release-checksums.txt"
 TOOL_CACHE="${RUNNER_TOOL_CACHE:-${HOME}/.cache/carnage/tool-cache}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --action-ref) ACTION_REF="${2:-}"; shift 2 ;;
-    --version)    VERSION="${2:-}"; shift 2 ;;
-    --repo)       REPO="${2:-}"; shift 2 ;;
-    --base-url)   BASE_URL="${2:-}"; shift 2 ;;
-    --tool-cache) TOOL_CACHE="${2:-}"; shift 2 ;;
+    --action-ref)     ACTION_REF="${2:-}"; shift 2 ;;
+    --version)        VERSION="${2:-}"; shift 2 ;;
+    --repo)           REPO="${2:-}"; shift 2 ;;
+    --base-url)       BASE_URL="${2:-}"; shift 2 ;;
+    --checksums-file) CHECKSUMS_FILE="${2:-}"; shift 2 ;;
+    --tool-cache)     TOOL_CACHE="${2:-}"; shift 2 ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -55,18 +58,17 @@ if [ -x "$CACHED_BIN" ] && [ ! -L "$CACHED_BIN" ] && [ -f "${INSTALL_DIR}/.bin.s
   fi
 fi
 
-DEFAULT_URL="https://github.com/${REPO}/releases/download/${VERSION}"
-URL="${BASE_URL:-$DEFAULT_URL}"
+[ -f "$CHECKSUMS_FILE" ] || { echo "ERROR: missing git-pinned checksums file ${CHECKSUMS_FILE}" >&2; exit 1; }
+EXPECTED_SHA="$(awk -v f="$ASSET" '$2 == f || $2 == "*" f { print $1; exit }' "$CHECKSUMS_FILE")"
+is_sha256 "$EXPECTED_SHA" || { echo "ERROR: missing git-pinned SHA-256 for ${ASSET} (pin a release tag like @${VERSION})" >&2; exit 1; }
+
+URL="${BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
 TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/carnage-bootstrap.XXXXXX")"
 trap 'rm -rf "$TMP_WORK"' EXIT
 
 gha "::group::Download & verify carnage ${VERSION} (${TARGET})"
 TARBALL="${TMP_WORK}/${ASSET}"
 curl -fsSL "${URL}/${ASSET}" -o "$TARBALL"
-curl -fsSL "${URL}/SHA256SUMS" -o "${TMP_WORK}/SHA256SUMS"
-
-EXPECTED_SHA="$(awk -v f="$ASSET" '$2 == f || $2 == "*" f { print $1; exit }' "${TMP_WORK}/SHA256SUMS")"
-is_sha256 "$EXPECTED_SHA" || { echo "ERROR: missing or invalid SHA-256 for ${ASSET}" >&2; exit 1; }
 
 ACTUAL_LOWER="$(lower "$(sha256_file "$TARBALL")")"
 EXPECTED_LOWER="$(lower "$EXPECTED_SHA")"
@@ -75,21 +77,11 @@ if [ "$ACTUAL_LOWER" != "$EXPECTED_LOWER" ]; then
   exit 1
 fi
 
-# Verify Sigstore build-provenance attestation when downloading from GitHub Releases on GHA.
-if [ -z "$BASE_URL" ] && [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ] && command -v gh >/dev/null 2>&1; then
-  gh attestation verify "$TARBALL" --repo "$REPO"
-fi
-
-UNPACK="${TMP_WORK}/unpack"; mkdir -p "$UNPACK"
-tar -xzf "$TARBALL" -C "$UNPACK"
-[ -f "${UNPACK}/carnage" ] && [ ! -L "${UNPACK}/carnage" ] || { echo "ERROR: missing regular file 'carnage'" >&2; exit 1; }
-
 STAGE="${TOOL_CACHE}/carnage/${VERSION}/.${TARGET}.staging.$$"
 mkdir -p "$(dirname "$INSTALL_DIR")"; rm -rf "$STAGE"; mkdir -p "$STAGE"
-cp "${UNPACK}/carnage" "${STAGE}/carnage"; chmod 755 "${STAGE}/carnage"
-if [ -f "${UNPACK}/carnage_header" ] && [ ! -L "${UNPACK}/carnage_header" ]; then
-  cp "${UNPACK}/carnage_header" "${STAGE}/carnage_header"; chmod 755 "${STAGE}/carnage_header"
-fi
+tar -xzf "$TARBALL" -C "$STAGE" carnage
+[ -f "${STAGE}/carnage" ] && [ ! -L "${STAGE}/carnage" ] || { rm -rf "$STAGE"; echo "ERROR: missing regular file 'carnage'" >&2; exit 1; }
+chmod 755 "${STAGE}/carnage"
 lower "$(sha256_file "${STAGE}/carnage")" > "${STAGE}/.bin.sha256"
 rm -rf "$INSTALL_DIR"; mv "$STAGE" "$INSTALL_DIR"
 

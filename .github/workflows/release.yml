@@ -5,8 +5,6 @@ on:
 
 permissions:
   contents: write
-  id-token: write
-  attestations: write
 
 jobs:
   build:
@@ -23,13 +21,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Verify lockstep version & build release binaries
-        shell: bash
-        run: |
-          ver="v$(cargo pkgid -p carnage | sed 's/.*#//')"
-          grep -q -- "--version ${ver}" action.yml || { echo "action.yml out of lockstep with ${ver}" >&2; exit 1; }
-          cargo build --locked --release --bin carnage --bin carnage_header
-          tar -czf "carnage-${ver}-${{ matrix.target }}.tar.gz" -C target/release carnage carnage_header
+      - name: Build & package release binaries
+        run: ./scripts/release.sh build "${{ matrix.target }}"
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -46,17 +39,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Generate & verify SHA256SUMS
-        run: cd dist && LC_ALL=C sha256sum *.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: dist/*.tar.gz
       - name: Publish atomic GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          ver="v$(cargo pkgid -p carnage | sed 's/.*#//')"
-          gh release create "$ver" dist/*.tar.gz dist/SHA256SUMS \
-            --draft --target "${{ github.sha }}" --title "$ver" --generate-notes
-          gh release edit "$ver" --draft=false
+        run: ./scripts/release.sh publish "${{ github.repository }}" "${{ github.sha }}"
