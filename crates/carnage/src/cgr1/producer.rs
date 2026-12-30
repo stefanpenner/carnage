@@ -1157,7 +1157,7 @@ fn assemble_cgr1(
 
     let feature_unification_unsafe = has_excluded_local_dep
         || ws_graph.members.iter().any(|m| {
-            let closure = WorkspaceGraph::bfs_strings(&BTreeSet::from([m.clone()]), &ws_graph.rdeps);
+            let closure = crate::scope::reverse_dep_closure(&BTreeSet::from([m.clone()]), &ws_graph.rdeps);
             closure.len() < ws_graph.members.len()
                 && ws_graph.has_skipped_feature_unification(&closure)
         });

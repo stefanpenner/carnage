@@ -205,6 +205,14 @@ struct CargoMsgProfile {
 }
 
 #[derive(Deserialize)]
+struct CargoDiagnostic {
+    #[serde(default)]
+    level: String,
+    #[serde(default)]
+    rendered: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct CargoMsg {
     reason: String,
     #[serde(default)]
@@ -215,6 +223,8 @@ struct CargoMsg {
     profile: CargoMsgProfile,
     #[serde(default)]
     executable: Option<PathBuf>,
+    #[serde(default)]
+    message: Option<CargoDiagnostic>,
 }
 
 #[derive(Deserialize)]
@@ -436,6 +446,18 @@ fn compile_one_invocation(
                 let Ok(msg) = serde_json::from_str::<CargoMsg>(line) else {
                     continue;
                 };
+                if msg.reason == "compiler-message" {
+                    if let Some(diag) = msg.message
+                        && matches!(diag.level.as_str(), "error" | "error: internal compiler error")
+                        && let Some(rendered) = diag.rendered
+                    {
+                        state.stderr_log.push_str(&rendered);
+                        if !rendered.ends_with('\n') {
+                            state.stderr_log.push('\n');
+                        }
+                    }
+                    continue;
+                }
                 if msg.reason != "compiler-artifact" {
                     continue;
                 }
