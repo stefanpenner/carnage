@@ -75,3 +75,5 @@ Full tables, machine specs, fault-injection verification, and honest gaps live i
 2. **First-ever cold run:** The first capture for a `(Cargo.lock, rustc, profile, RUSTFLAGS)` tuple runs one normal `cargo check` and auto-populates the CoW Seed when `Cargo.lock` has at least 15 immutable crates. `hot_runner` builds lazily on the first `carnage test`, never during check-only sessions.
 3. **Single crate with many `[[bin]]` targets:** `carnage check` checks every captured target in that package instead of `--lib` alone.
 4. **Tiny 1-crate repositories (`< 50 ms` `cargo check`):** With no downstream crates to skip, `carnage` matches `cargo`.
+
+<!-- cgr1-fallback-probe-base -->
