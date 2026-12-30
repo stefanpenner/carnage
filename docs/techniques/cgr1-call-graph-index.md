@@ -22,7 +22,7 @@ CGR1 End-to-End Flow
  ├─ Distribution (keyed on canonical Git `tree_sha`, not commit SHA)
  │   ├─ Shallow checkout (`fetch-depth: 1`): `ensure_tree_sha` auto-fetches `--depth=1 origin <base>`
  │   ├─ GHCR OCI Distribution v2 (`oci.rs`, zero new deps, built-in `GITHUB_TOKEN`)
- │   │   ├─ Tag: `ghcr.io/<owner>/<repo>-cgr1:cgr1-<digest16>-<tree_sha>`
+ │   │   ├─ Tag: `ghcr.io/<owner>/<repo>/cgr1:cgr1-<digest16>-<tree_sha>`
  │   │   └─ Admission: verifies SHA-256 + CGR1 header CRC32 + `baseline_sha == tree_sha` + `build_digest`
  │   ├─ Local cache: `~/.cache/carnage/cgr1/by-tree/<tree_sha>/` and `.git/mq/cache/baselines/by-tree/` (pruned to 16)
  │   └─ Pre-merge PR splice (`splice_cgr1_archive`):

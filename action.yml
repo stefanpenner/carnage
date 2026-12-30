@@ -83,7 +83,7 @@ runs:
         CARNAGE_SEED_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
         CARNAGE_IMPACT_EXPLAIN: ${{ inputs.explain }}
         CARNAGE_CGR1_GHCR: ${{ inputs.cgr1 }}
-        CARNAGE_CGR1_GHCR_REPO: ${{ github.repository }}-cgr1
+        CARNAGE_CGR1_GHCR_REPO: ${{ github.repository }}/cgr1
         CARNAGE_CGR1_GHCR_TOKEN: ${{ inputs.github_token }}
         CARNAGE_IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork == true && 'true' || 'false' }}
       run: '"${{ steps.boot.outputs.bin }}" ci run -w "${{ inputs.workspace }}" --profile "${{ inputs.profile }}"'
