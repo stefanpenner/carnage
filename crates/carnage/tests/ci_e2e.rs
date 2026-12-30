@@ -288,8 +288,18 @@ fn cli_plan_restore_json_missing_lockfile_and_flag_merge() {
     assert!(!plan.skip && plan.cache_key.starts_with(&plan.restore_key) && plan.env_key.len() == 16 && plan.deps_hash.len() == 16);
     assert!(plan.ws_cache_key.starts_with(&plan.ws_restore_key) && plan.ws_cache_key.len() > plan.ws_restore_key.len());
 
+    let base_tree = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", &format!("{base}^{{tree}}")])
+            .current_dir(&dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let base_tree = base_tree.trim();
     let pr_plan = build_ci_plan(&CiOptions { workspace_dir: dir.clone(), event: "pull_request".into(), base_sha: Some(base.clone()), force_full: true, ..CiOptions::default() }).unwrap();
-    assert!(pr_plan.ws_cache_key.ends_with(&base), "PR ws_cache_key must key on base_sha: {}", pr_plan.ws_cache_key);
+    assert!(pr_plan.ws_cache_key.ends_with(base_tree), "PR ws_cache_key must key on base tree_sha ({base_tree}): {}", pr_plan.ws_cache_key);
 
     // SSOT check: action.yml never duplicates Cargo.toml's package version and separates registry cache.
     let action_yml = fs::read_to_string(repo_root().join("action.yml")).unwrap();

@@ -1292,6 +1292,9 @@ pub fn compute_impact(
 pub fn compute_git_mq_batch(root: &Path, req: &GitMqImpactRequest) -> GitMqImpactResponse {
     let root_buf = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root = root_buf.as_path();
+    if let Some(cgr1_resp) = crate::cgr1::cli::try_git_mq_batch_via_cgr1(root, req) {
+        return cgr1_resp;
+    }
     let mut results = BTreeMap::new();
 
     let all_batch_non_code = !req.changes.is_empty()

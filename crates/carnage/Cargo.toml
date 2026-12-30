@@ -1,6 +1,6 @@
 [package]
 name = "carnage"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/stefanpenner/carnage"
@@ -47,6 +47,11 @@ allow_io = [
     "bin::carnage_header",
     "bin::stress",
     "callgraph",
+    "cgr1::cli",
+    "cgr1::linker",
+    "cgr1::oci",
+    "cgr1::producer",
+    "cgr1::scan",
     "check",
     "ci",
     "ci::executor",

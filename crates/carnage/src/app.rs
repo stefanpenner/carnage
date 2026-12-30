@@ -127,6 +127,9 @@ pub fn run() -> ExitCode {
     if let Some(code) = crate::hot_runner::maybe_run_hot_worker() {
         return code;
     }
+    if let Some(code) = crate::cgr1::producer::maybe_run_cgr1_cli() {
+        return code;
+    }
     let raw_args: Vec<String> = env::args().collect();
     let default_ws_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let default_verbose =

@@ -6,7 +6,7 @@ Each page explains one mechanism inside `carnage`, how it fails closed to `rustc
 
 - **[Primer: How Rust Compiles, Links, and Relocates Code](how-rust-compiles-and-links.md)**: Defines `.rmeta`, `.rlib`, `SVH`, symbols, relocations, and body-edit cascades.
 
-## The 6 Core Techniques
+## The 7 Core Techniques
 
 | # | Technique | Eliminated Work |
 |---:|---|---|
@@ -16,6 +16,7 @@ Each page explains one mechanism inside `carnage`, how it fails closed to `rustc
 | 4 | **[Per-Consumer `pub` Pruning & `pub`-Fanout](pub-symbol-pruning.md)** | Rebuilding every downstream crate when an unused `pub` signature changes |
 | 5 | **[Velocity Ratchet & Monolith Splitting (`carnage ratchet`)](velocity-ratchet.md)** | Regression into monolithic crates, `.rmeta` leaks, `build.rs` invalidation traps, panics, and slow hot loops |
 | 6 | **[Registry-Only CoW Seed](cow-dep-seed.md)** | Recompiling immutable external crates across fresh shadow targets and worktrees (zero hardlinks) |
+| 7 | **[`CGR1` Lazy-Sharded Call Graph Index](cgr1-call-graph-index.md)** | Rebuilding or running unaffected tests in CI and `git-mq` via `tree_sha`-keyed GHCR OCI shards and ELF64/Mach-O object relocations |
 
 ## Related Docs
 

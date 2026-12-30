@@ -6,6 +6,8 @@ inputs:
   profile:   { description: "Cargo profile (debug or release)", default: debug }
   rustflags: { description: "Extra RUSTFLAGS (e.g. -D warnings)", default: "" }
   explain:   { description: "Print collapsed witness tree explaining impact decisions", default: "false" }
+  cgr1:      { description: "Enable tree-SHA GHCR OCI CGR1 selective testing", default: "false" }
+  github_token: { description: "GitHub token for GHCR OCI CGR1 pull/push", default: "${{ github.token }}" }
 
 outputs:
   skip:      { description: "Docs-only PR skipped Rust stages", value: "${{ steps.plan.outputs.skip }}" }
@@ -80,4 +82,8 @@ runs:
         CARNAGE_CI_SAVE_WS_SEED: ${{ github.event_name != 'pull_request' && 'true' || 'false' }}
         CARNAGE_SEED_CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
         CARNAGE_IMPACT_EXPLAIN: ${{ inputs.explain }}
+        CARNAGE_CGR1_GHCR: ${{ inputs.cgr1 }}
+        CARNAGE_CGR1_GHCR_REPO: ${{ github.repository }}-cgr1
+        CARNAGE_CGR1_GHCR_TOKEN: ${{ inputs.github_token }}
+        CARNAGE_IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork == true && 'true' || 'false' }}
       run: '"${{ steps.boot.outputs.bin }}" ci run -w "${{ inputs.workspace }}" --profile "${{ inputs.profile }}"'
