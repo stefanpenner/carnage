@@ -146,11 +146,13 @@ unsafe crates/carnage/src/app.rs::run
 unsafe crates/carnage/src/daemon.rs::current_rss_mb
 unsafe crates/carnage/src/hot_runner/worker.rs::apply_os_sandbox
 unsafe crates/carnage/src/hot_runner/worker.rs::drop
+unsafe crates/carnage/src/hot_runner/worker.rs::last_dlerror
 unsafe crates/carnage/src/hot_runner/worker.rs::load
 unsafe crates/carnage/src/hot_runner/worker.rs::patch_dylib
 unsafe crates/carnage/src/hot_runner/worker.rs::patch_scalar
-unsafe crates/carnage/src/hot_runner/worker.rs::run_batch_cow_sandboxed
+unsafe crates/carnage/src/hot_runner/worker.rs::run_one_cow_batch
 unsafe crates/carnage/src/hot_runner/worker.rs::run_worker_loop
+unsafe crates/carnage/src/hot_runner/worker.rs::write_byte_retry_eintr
 unsafe crates/carnage/src/seed/os.rs::clone_tree_impl
 unsafe examples/src/effects_and_simd.rs::has_byte
 velocity crates/carnage/src/bin/carnage_header.rs::mod gate

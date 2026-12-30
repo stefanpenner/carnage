@@ -1879,4 +1879,88 @@ fn model_check_hot_worker_tiers_invariants_and_baits() {
             "mutant bait `{name}` must be caught"
         );
     }
+
+    // 2-test batch attribution model: verifies READY_BYTE setup failure never blames test[0],
+    // per-test byte counting attributes exact offenders, and solo confirmation catches
+    // intra-batch contamination without mis-evicting an innocent test.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct BatchAttributionMutants {
+        skip_ready_byte: bool,
+        skip_solo_recheck: bool,
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum BatchCase {
+        SandboxSetupFailed,
+        Test0Violates,
+        Test1ViolatesTruly,
+        Test0ContaminatesTest1,
+        BothClean,
+    }
+    let check_attribution = |m: BatchAttributionMutants| -> Result<(), String> {
+        for case in [
+            BatchCase::SandboxSetupFailed,
+            BatchCase::Test0Violates,
+            BatchCase::Test1ViolatesTruly,
+            BatchCase::Test0ContaminatesTest1,
+            BatchCase::BothClean,
+        ] {
+            let (ready_written, completed_bytes, violated, test1_violates_solo) = match case {
+                BatchCase::SandboxSetupFailed => (false, 0usize, true, false),
+                BatchCase::Test0Violates => (true, 0, true, false),
+                BatchCase::Test1ViolatesTruly => (true, 1, true, true),
+                BatchCase::Test0ContaminatesTest1 => (true, 1, true, false),
+                BatchCase::BothClean => (true, 2, false, false),
+            };
+            if !violated {
+                continue;
+            }
+            let blamed: Option<usize> = if !m.skip_ready_byte && !ready_written {
+                None
+            } else if completed_bytes == 0 {
+                Some(0)
+            } else if completed_bytes == 1 {
+                if !m.skip_solo_recheck && !test1_violates_solo {
+                    None // Proven intra-batch contamination: evict batch, do not frame test[1].
+                } else {
+                    Some(1)
+                }
+            } else {
+                None
+            };
+            match case {
+                BatchCase::SandboxSetupFailed if blamed.is_some() => {
+                    return Err("Invariant violated: SetupFailureNeverBlamesTest".into());
+                }
+                BatchCase::Test0Violates if blamed != Some(0) => {
+                    return Err("Invariant violated: ExactOffenderTest0".into());
+                }
+                BatchCase::Test1ViolatesTruly if blamed != Some(1) => {
+                    return Err("Invariant violated: ExactOffenderTest1".into());
+                }
+                BatchCase::Test0ContaminatesTest1 if blamed == Some(1) => {
+                    return Err("Invariant violated: ContaminationNeverFramesInnocentTest".into());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    check_attribution(BatchAttributionMutants::default())
+        .expect("2-test batch attribution invariants must hold");
+    assert_eq!(
+        check_attribution(BatchAttributionMutants {
+            skip_ready_byte: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: SetupFailureNeverBlamesTest"
+    );
+    assert_eq!(
+        check_attribution(BatchAttributionMutants {
+            skip_solo_recheck: true,
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "Invariant violated: ContaminationNeverFramesInnocentTest"
+    );
 }

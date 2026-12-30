@@ -2061,7 +2061,7 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 Some(TestRunResult::Fail) => Ok(false),
                 _ => Err(format!("unknown test in hot runner: {qualified_test_name}")),
             },
-            BatchOutcome::Violated(reason) => Err(format!(
+            BatchOutcome::Violated { reason, .. } => Err(format!(
                 "sandboxed CoW batch violated for {qualified_test_name}: {reason}"
             )),
         }

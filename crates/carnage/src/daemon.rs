@@ -809,6 +809,9 @@ struct ResidentWorker {
     hot_runner_thread: Option<std::thread::JoinHandle<()>>,
     hot_runner_gen: u64,
     hot_runner_dirty: bool,
+    /// Tests evicted after triggering a CoW sandbox violation or crash; re-applied when
+    /// `HotRunner` rebuilds and cleared when workspace build inputs change.
+    sandbox_evicted_tests: BTreeSet<String>,
     driver: Option<DriverClient>,
     driver_issue: Option<String>,
     driver_bin_stamp: Option<(PathBuf, FileStamp)>,
@@ -875,6 +878,7 @@ impl ResidentWorker {
             hot_runner_thread: None,
             hot_runner_gen: 0,
             hot_runner_dirty: true,
+            sandbox_evicted_tests: BTreeSet::new(),
             driver,
             driver_issue,
             driver_bin_stamp: None,
@@ -1018,7 +1022,10 @@ impl ResidentWorker {
             return;
         }
         match res {
-            Ok(hr) => {
+            Ok(mut hr) => {
+                for evicted in &self.sandbox_evicted_tests {
+                    hr.registered_tests.remove(evicted);
+                }
                 eprintln!(
                     "carnage daemon: hot_runner ready (patchable={}, tests={})",
                     hr.patchable_fns.len(),
@@ -2429,6 +2436,9 @@ impl ResidentWorker {
                     && open_failed.iter().all(|f| hr.registered_tests.contains(f))
             });
 
+        let mut violation_fallback_reason: Option<String> = None;
+        let mut keep_hot_runner_after_violation = false;
+
         if can_hot_patch {
             // Fail closed for bin files (`main.rs` or `src/bin/*`) inside mixed lib+bin crates:
             // `--lib` would skip bin tests and could false-green if lib.rs defines a same-named test.
@@ -2578,14 +2588,31 @@ impl ResidentWorker {
                             stderr: String::new(),
                         });
                     }
-                    Ok(BatchOutcome::Violated(_)) => {
+                    Ok(BatchOutcome::Violated {
+                        offending_test,
+                        reason,
+                    }) => {
                         // Sandbox violation, early exit, or crash inside the CoW child: evict
-                        // those tests from HotRunner and fail closed immediately to Tier 3 (`cargo test`).
-                        if let Some(hr) = self.hot_runner.as_mut() {
+                        // ONLY the confirmed offending test (or the whole batch on contamination),
+                        // preserve the patched HotRunner, and fail closed to Tier 3 (`cargo test`)
+                        // with the exact human-readable reason.
+                        eprintln!("carnage daemon: hot runner sandbox demoted to cargo test: {reason}");
+                        if let Some(offender) = offending_test {
+                            self.sandbox_evicted_tests.insert(offender.clone());
+                            if let Some(hr) = self.hot_runner.as_mut() {
+                                hr.registered_tests.remove(&offender);
+                            }
+                        } else {
                             for t in &hot_tests_to_run {
-                                hr.registered_tests.remove(t);
+                                self.sandbox_evicted_tests.insert(t.clone());
+                                if let Some(hr) = self.hot_runner.as_mut() {
+                                    hr.registered_tests.remove(t);
+                                }
                             }
                         }
+                        violation_fallback_reason =
+                            Some(format!("hot runner sandbox demoted to cargo test: {reason}"));
+                        keep_hot_runner_after_violation = true;
                     }
                     Ok(BatchOutcome::Completed(_)) | Err(_) => {
                         // Unknown symbol or worker crash: discard HotRunner and fail closed to Tier 3.
@@ -2614,6 +2641,8 @@ impl ResidentWorker {
                 &scoped_test_ids,
                 had_impacted_in_scope,
                 external_refs_changed,
+                violation_fallback_reason.clone(),
+                keep_hot_runner_after_violation,
                 total_t0,
                 gate_ms,
                 rustc_ms,
@@ -2625,7 +2654,8 @@ impl ResidentWorker {
 
         // Fail-closed fallback: package or symbol-scoped full cargo test.
         if scope.package.is_some() {
-            let reason = self.hot_runner_fallback_reason("ran package cargo test");
+            let reason = violation_fallback_reason
+                .unwrap_or_else(|| self.hot_runner_fallback_reason("ran package cargo test"));
             return self.full_cargo_test(
                 &scope,
                 reason,
@@ -2647,7 +2677,9 @@ impl ResidentWorker {
         // Fail-fast: if there are downstream crates too, run `edited_crates` first (~1-2s)
         // so local test failures report immediately without compiling/linking rdeps.
         if scoped.len() > edited_crates.len() {
-            let local_reason = self.hot_runner_fallback_reason("fail-fast local crate test");
+            let local_reason = violation_fallback_reason
+                .clone()
+                .unwrap_or_else(|| self.hot_runner_fallback_reason("fail-fast local crate test"));
             let local_res = self.full_cargo_test(
                 &scope,
                 local_reason,
@@ -2662,7 +2694,8 @@ impl ResidentWorker {
                 return Ok(local_res);
             }
         }
-        let scoped_reason = self.hot_runner_fallback_reason("ran symbol-scoped cargo test");
+        let scoped_reason = violation_fallback_reason
+            .unwrap_or_else(|| self.hot_runner_fallback_reason("ran symbol-scoped cargo test"));
         self.full_cargo_test(
             &scope,
             scoped_reason,
@@ -3101,6 +3134,8 @@ impl ResidentWorker {
         scoped_test_ids: &[TestId],
         had_impacted_in_scope: bool,
         external_refs_changed: bool,
+        explicit_fallback_reason: Option<String>,
+        keep_hot_runner: bool,
         total_t0: Instant,
         gate_ms: f64,
         rustc_ms: f64,
@@ -3121,11 +3156,14 @@ impl ResidentWorker {
                 worker.state.fingerprints.insert(p.clone(), fp.clone());
             }
             worker.refresh_analysis_after_edit(external_refs_changed);
-            let fallback_reason = (worker.hot_runner.is_none()
-                && worker.hot_runner_error.is_some())
-            .then(|| worker.hot_runner_fallback_reason("ran call-graph-scoped cargo test"));
-            worker.invalidate_hot_runner();
-            worker.ensure_hot_runner_warming();
+            let fallback_reason = explicit_fallback_reason.clone().or_else(|| {
+                (worker.hot_runner.is_none() && worker.hot_runner_error.is_some())
+                    .then(|| worker.hot_runner_fallback_reason("ran call-graph-scoped cargo test"))
+            });
+            if !keep_hot_runner {
+                worker.invalidate_hot_runner();
+                worker.ensure_hot_runner_warming();
+            }
             let _ = worker.state.save();
             worker.edits_handled += 1;
             let affected = worker.affected_crates(edited_crates);
@@ -3377,12 +3415,17 @@ impl ResidentWorker {
             self.state.fingerprints.insert(p.clone(), fp.clone());
         }
         self.refresh_analysis_after_edit(external_refs_changed);
-        // Disk source changed without patching HotRunner; evict so next edit never uses stale bodies.
-        let fallback_reason = (self.hot_runner.is_none() && self.hot_runner_error.is_some())
-            .then(|| self.hot_runner_fallback_reason("ran call-graph-scoped cargo test"));
-        self.invalidate_hot_runner();
-        if all_ok {
-            self.ensure_hot_runner_warming();
+        // Disk source changed without patching HotRunner; evict so next edit never uses stale bodies
+        // unless `HotRunner` was already patched and only a sandbox violation triggered Tier 3.
+        let fallback_reason = explicit_fallback_reason.or_else(|| {
+            (self.hot_runner.is_none() && self.hot_runner_error.is_some())
+                .then(|| self.hot_runner_fallback_reason("ran call-graph-scoped cargo test"))
+        });
+        if !keep_hot_runner {
+            self.invalidate_hot_runner();
+            if all_ok {
+                self.ensure_hot_runner_warming();
+            }
         }
         let _ = self.state.save();
         self.edits_handled += 1;
@@ -4216,6 +4259,7 @@ impl TestDaemonHarness {
             hot_runner_thread: None,
             hot_runner_gen: 0,
             hot_runner_dirty: false,
+            sandbox_evicted_tests: BTreeSet::new(),
             driver: None,
             driver_issue: None,
             driver_bin_stamp: None,

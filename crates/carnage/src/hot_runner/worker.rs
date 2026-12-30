@@ -5,11 +5,12 @@
 //! 1. The worker process stays strictly single-threaded before every `fork()`.
 //! 2. Every test batch executes inside a fresh CoW child that exits via `_exit(0)`, so
 //!    mutated workspace or third-party global state never leaks across runs.
-//! 3. Before any user instruction runs, the child redirects stdio to `/dev/null`, clears
-//!    inherited environment variables, and installs a kill-on-violation kernel sandbox.
-//! 4. Results are written with a trailing `DONE_BYTE` sentinel after all tests finish; any
-//!    sandbox kill, crash, or early `exit(0)` returns `BatchOutcome::Violated` so the daemon
-//!    fails closed to Tier 3 (`cargo test`).
+//! 3. Before any user instruction runs, the child redirects stdio to `/dev/null` (failing closed
+//!    if `/dev/null` cannot open), relocates its result pipe FD to `>= 64`, clears inherited
+//!    environment variables, installs a kill-on-violation kernel sandbox, and writes `READY_BYTE`.
+//! 4. Each test writes a tagged 1-byte result right after it completes, followed by `DONE_BYTE`
+//!    after the loop. On any sandbox kill, crash, or early `exit(0)`, `buf.len() - 1` identifies
+//!    the exact candidate test, confirmed via a solo CoW rerun when earlier tests ran in the batch.
 
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -21,7 +22,12 @@ use serde::{Deserialize, Serialize};
 use crate::cranelift_cache::CraneliftCache;
 
 pub(crate) const WORKER_ARG: &str = "__hot-worker";
+const READY_BYTE: u8 = 0xA0;
+const PASS_BYTE: u8 = 0xA1;
+const FAIL_BYTE: u8 = 0xA2;
+const UNKNOWN_BYTE: u8 = 0xA3;
 const DONE_BYTE: u8 = 0xD0;
+const MIN_PIPE_FD: libc::c_int = 64;
 
 type PatchSlotFn = unsafe extern "C" fn(*const u8, usize, usize) -> i32;
 type RunTestFn = unsafe extern "C" fn(*const u8, usize) -> i32;
@@ -37,7 +43,10 @@ pub enum TestRunResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchOutcome {
     Completed(Vec<TestRunResult>),
-    Violated(String),
+    Violated {
+        offending_test: Option<String>,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -59,7 +68,6 @@ enum WorkerRequest {
     RunBatch {
         tests: Vec<String>,
     },
-    Shutdown,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -75,6 +83,7 @@ enum WorkerResponse {
         results: Vec<u8>,
     },
     BatchViolated {
+        offending_test: Option<String>,
         reason: String,
     },
     Ack,
@@ -111,7 +120,6 @@ impl HotWorkerClient {
             stdin: BufWriter::new(stdin),
             stdout: BufReader::new(stdout),
         };
-        // Wait for startup handshake line (`Ack` or `Err(...)`).
         match client.read_response()? {
             WorkerResponse::Ack => Ok(client),
             WorkerResponse::Err(e) => Err(format!("hot worker startup failed: {e}")),
@@ -198,14 +206,20 @@ impl HotWorkerClient {
                 let mapped = results
                     .into_iter()
                     .map(|b| match b {
-                        0 => TestRunResult::Pass,
-                        1 => TestRunResult::Fail,
+                        PASS_BYTE => TestRunResult::Pass,
+                        FAIL_BYTE => TestRunResult::Fail,
                         _ => TestRunResult::Unknown,
                     })
                     .collect();
                 Ok(BatchOutcome::Completed(mapped))
             }
-            WorkerResponse::BatchViolated { reason } => Ok(BatchOutcome::Violated(reason)),
+            WorkerResponse::BatchViolated {
+                offending_test,
+                reason,
+            } => Ok(BatchOutcome::Violated {
+                offending_test,
+                reason,
+            }),
             WorkerResponse::Err(e) => Err(e),
             other => Err(format!("unexpected RunBatch response: {other:?}")),
         }
@@ -214,7 +228,6 @@ impl HotWorkerClient {
 
 impl Drop for HotWorkerClient {
     fn drop(&mut self) {
-        let _ = self.send(&WorkerRequest::Shutdown);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -247,6 +260,64 @@ fn write_worker_response(resp: &WorkerResponse) -> std::io::Result<()> {
     lock.flush()
 }
 
+fn last_dlerror() -> String {
+    let p = unsafe { libc::dlerror() };
+    if p.is_null() {
+        "unknown dlopen error".to_string()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(p) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn write_byte_retry_eintr(fd: libc::c_int, byte: u8) -> bool {
+    loop {
+        let n = unsafe { libc::write(fd, (&byte as *const u8).cast::<libc::c_void>(), 1) };
+        if n == 1 {
+            return true;
+        }
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return false;
+    }
+}
+
+fn describe_wait_cause(status: libc::c_int) -> String {
+    if libc::WIFSIGNALED(status) {
+        let sig = libc::WTERMSIG(status);
+        match sig {
+            libc::SIGKILL => {
+                "killed by SIGKILL (sandbox blocked file, network, exec, fork, signal, or IPC)"
+                    .into()
+            }
+            libc::SIGSYS => "killed by SIGSYS (seccomp blocked forbidden syscall)".into(),
+            libc::SIGABRT => "killed by SIGABRT (process abort or double panic)".into(),
+            libc::SIGSEGV => "crashed with SIGSEGV (memory fault)".into(),
+            libc::SIGBUS => "crashed with SIGBUS (bus error)".into(),
+            libc::SIGILL => "crashed with SIGILL (illegal instruction)".into(),
+            libc::SIGFPE => "crashed with SIGFPE (arithmetic exception)".into(),
+            _ => format!("killed by signal {sig}"),
+        }
+    } else if libc::WIFEXITED(status) {
+        let code = libc::WEXITSTATUS(status);
+        format!("exited early with status {code} (likely std::process::exit)")
+    } else {
+        "terminated abnormally".into()
+    }
+}
+
+enum SingleRunResult {
+    Completed(Vec<u8>),
+    Violated {
+        completed_count: usize,
+        offending_test: Option<String>,
+        cause: String,
+        reason: String,
+    },
+}
+
 struct WorkerState {
     handle: *mut libc::c_void,
     patch_handles: Vec<*mut libc::c_void>,
@@ -263,15 +334,7 @@ impl WorkerState {
             .map_err(|e| format!("dylib path cstr: {e}"))?;
         let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if handle.is_null() {
-            let err = unsafe {
-                let p = libc::dlerror();
-                if p.is_null() {
-                    "unknown dlopen error".to_string()
-                } else {
-                    std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
-                }
-            };
-            return Err(format!("dlopen failed: {err}"));
+            return Err(format!("dlopen failed: {}", last_dlerror()));
         }
         let patch_raw = unsafe { libc::dlsym(handle, c"carnage_patch_slot".as_ptr()) };
         let test_raw = unsafe { libc::dlsym(handle, c"carnage_run_test".as_ptr()) };
@@ -290,8 +353,12 @@ impl WorkerState {
             patch_handles: Vec::new(),
             patch_slot: unsafe { std::mem::transmute::<*mut libc::c_void, PatchSlotFn>(patch_raw) },
             run_test: unsafe { std::mem::transmute::<*mut libc::c_void, RunTestFn>(test_raw) },
-            has_patch: unsafe { std::mem::transmute::<*mut libc::c_void, HasSymbolFn>(has_patch_raw) },
-            has_test: unsafe { std::mem::transmute::<*mut libc::c_void, HasSymbolFn>(has_test_raw) },
+            has_patch: unsafe {
+                std::mem::transmute::<*mut libc::c_void, HasSymbolFn>(has_patch_raw)
+            },
+            has_test: unsafe {
+                std::mem::transmute::<*mut libc::c_void, HasSymbolFn>(has_test_raw)
+            },
             clif: None,
         })
     }
@@ -322,11 +389,19 @@ impl WorkerState {
         }
     }
 
-    fn patch_dylib(&mut self, qual_fn: &str, dylib_path: &str, sym_name: &str) -> Result<(), String> {
+    fn patch_dylib(
+        &mut self,
+        qual_fn: &str,
+        dylib_path: &str,
+        sym_name: &str,
+    ) -> Result<(), String> {
         let cpath = CString::new(dylib_path.as_bytes()).map_err(|e| format!("patch cstr: {e}"))?;
         let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if handle.is_null() {
-            return Err(format!("dlopen patch dylib failed: {dylib_path}"));
+            return Err(format!(
+                "dlopen patch dylib failed ({dylib_path}): {}",
+                last_dlerror()
+            ));
         }
         self.patch_handles.push(handle);
         let csym = CString::new(sym_name).map_err(|e| format!("sym cstr: {e}"))?;
@@ -345,11 +420,14 @@ impl WorkerState {
         }
     }
 
-    fn run_batch_cow_sandboxed(&self, tests: &[String]) -> WorkerResponse {
+    fn run_one_cow_batch(&self, tests: &[String]) -> SingleRunResult {
         let mut fds = [-1i32; 2];
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return WorkerResponse::BatchViolated {
-                reason: "pipe() failed before CoW batch fork".into(),
+            return SingleRunResult::Violated {
+                completed_count: 0,
+                offending_test: None,
+                cause: "pipe() failed".into(),
+                reason: "CoW batch setup failed: pipe() error".into(),
             };
         }
         let (read_fd, write_fd) = (fds[0], fds[1]);
@@ -360,8 +438,11 @@ impl WorkerState {
                 libc::close(read_fd);
                 libc::close(write_fd);
             }
-            return WorkerResponse::BatchViolated {
-                reason: "fork() failed for CoW batch".into(),
+            return SingleRunResult::Violated {
+                completed_count: 0,
+                offending_test: None,
+                cause: "fork() failed".into(),
+                reason: "CoW batch setup failed: fork() error".into(),
             };
         }
 
@@ -369,58 +450,62 @@ impl WorkerState {
             // === CoW Child Process ===
             unsafe {
                 libc::close(read_fd);
-                let fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
-                if fd >= 0 {
-                    let _ = libc::dup2(fd, 0);
-                    let _ = libc::dup2(fd, 1);
-                    let _ = libc::dup2(fd, 2);
-                    if fd > 2 {
-                        libc::close(fd);
-                    }
+                let devnull_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+                if devnull_fd < 0 {
+                    libc::_exit(98);
                 }
+                if libc::dup2(devnull_fd, 0) < 0
+                    || libc::dup2(devnull_fd, 1) < 0
+                    || libc::dup2(devnull_fd, 2) < 0
+                {
+                    libc::_exit(98);
+                }
+                if devnull_fd > 2 {
+                    libc::close(devnull_fd);
+                }
+            }
+            let pipe_fd = unsafe { libc::fcntl(write_fd, libc::F_DUPFD_CLOEXEC, MIN_PIPE_FD) };
+            unsafe { libc::close(write_fd) };
+            if pipe_fd < 0 {
+                unsafe { libc::_exit(98) };
             }
             let keys: Vec<std::ffi::OsString> = std::env::vars_os().map(|(k, _)| k).collect();
             for k in keys {
                 // Safe: single-threaded CoW child right after `fork()`.
                 unsafe { std::env::remove_var(k) };
             }
-            if apply_os_sandbox(write_fd).is_err() {
+            if apply_os_sandbox(pipe_fd).is_err() {
                 unsafe { libc::_exit(98) };
             }
-            let mut out = Vec::with_capacity(tests.len() + 1);
+            if !write_byte_retry_eintr(pipe_fd, READY_BYTE) {
+                unsafe { libc::_exit(97) };
+            }
             for t in tests {
                 let code = unsafe { (self.run_test)(t.as_ptr(), t.len()) };
                 let b = match code {
-                    0 => 0u8,
-                    1 => 1u8,
-                    _ => 2u8,
+                    0 => PASS_BYTE,
+                    1 => FAIL_BYTE,
+                    _ => UNKNOWN_BYTE,
                 };
-                out.push(b);
-            }
-            out.push(DONE_BYTE);
-            let mut written = 0usize;
-            while written < out.len() {
-                let n = unsafe {
-                    libc::write(
-                        write_fd,
-                        out[written..].as_ptr().cast::<libc::c_void>(),
-                        out.len() - written,
-                    )
-                };
-                if n <= 0 {
+                if !write_byte_retry_eintr(pipe_fd, b) {
                     unsafe { libc::_exit(97) };
                 }
-                written += n as usize;
+            }
+            if !write_byte_retry_eintr(pipe_fd, DONE_BYTE) {
+                unsafe { libc::_exit(97) };
             }
             unsafe {
-                libc::close(write_fd);
+                libc::close(pipe_fd);
                 libc::_exit(0);
             }
         }
 
         // === Single-Threaded Worker Parent ===
         unsafe { libc::close(write_fd) };
-        let mut buf = Vec::with_capacity(tests.len() + 1);
+        let expected_len = tests.len() + 2; // READY_BYTE + N results + DONE_BYTE
+        let max_len = expected_len + 1;
+        let mut buf = Vec::with_capacity(expected_len);
+        let mut overflowed = false;
         let mut chunk = [0u8; 256];
         loop {
             let n = unsafe {
@@ -431,14 +516,22 @@ impl WorkerState {
                 )
             };
             if n > 0 {
-                buf.extend_from_slice(&chunk[..n as usize]);
-            } else if n == 0 {
-                break;
-            } else {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+                let slice = &chunk[..n as usize];
+                let remaining = max_len.saturating_sub(buf.len());
+                if slice.len() > remaining {
+                    overflowed = true;
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    break;
                 }
+                buf.extend_from_slice(slice);
+                if buf.len() > expected_len {
+                    overflowed = true;
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    break;
+                }
+            } else if n == 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
                 break;
             }
         }
@@ -451,36 +544,114 @@ impl WorkerState {
                 break;
             }
             if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                return WorkerResponse::BatchViolated {
-                    reason: "waitpid failed for CoW batch child".into(),
+                return SingleRunResult::Violated {
+                    completed_count: 0,
+                    offending_test: None,
+                    cause: "waitpid failed".into(),
+                    reason: "CoW sandboxed batch waitpid failed".into(),
                 };
             }
         }
 
+        if overflowed {
+            return SingleRunResult::Violated {
+                completed_count: 0,
+                offending_test: None,
+                cause: "protocol overflow on result pipe".into(),
+                reason: "CoW sandboxed batch wrote unexpected bytes to result pipe".into(),
+            };
+        }
+
         if libc::WIFEXITED(status)
             && libc::WEXITSTATUS(status) == 0
-            && buf.len() == tests.len() + 1
-            && buf.last() == Some(&DONE_BYTE)
+            && buf.len() == expected_len
+            && buf[0] == READY_BYTE
+            && buf[expected_len - 1] == DONE_BYTE
+            && buf[1..=tests.len()]
+                .iter()
+                .all(|b| matches!(*b, PASS_BYTE | FAIL_BYTE | UNKNOWN_BYTE))
         {
-            buf.pop();
-            WorkerResponse::BatchCompleted { results: buf }
-        } else if libc::WIFSIGNALED(status) {
-            let sig = libc::WTERMSIG(status);
-            WorkerResponse::BatchViolated {
-                reason: format!("CoW sandboxed batch killed by signal {sig}"),
-            }
-        } else if libc::WIFEXITED(status) {
-            let code = libc::WEXITSTATUS(status);
-            WorkerResponse::BatchViolated {
+            return SingleRunResult::Completed(buf[1..=tests.len()].to_vec());
+        }
+
+        let cause = describe_wait_cause(status);
+        if buf.is_empty() || buf[0] != READY_BYTE {
+            return SingleRunResult::Violated {
+                completed_count: 0,
+                offending_test: None,
+                cause: cause.clone(),
+                reason: format!("CoW sandbox setup failed before running tests ({cause})"),
+            };
+        }
+
+        let payload = &buf[1..];
+        let payload_valid = payload
+            .iter()
+            .all(|b| matches!(*b, PASS_BYTE | FAIL_BYTE | UNKNOWN_BYTE | DONE_BYTE));
+        if !payload_valid {
+            return SingleRunResult::Violated {
+                completed_count: 0,
+                offending_test: None,
+                cause: "corrupt result pipe bytes".into(),
                 reason: format!(
-                    "CoW sandboxed batch exited early (code={code}, bytes={}/{})",
-                    buf.len(),
-                    tests.len() + 1
+                    "CoW sandboxed batch corrupted result pipe before exiting ({cause})"
                 ),
-            }
-        } else {
-            WorkerResponse::BatchViolated {
-                reason: "CoW sandboxed batch terminated abnormally".into(),
+            };
+        }
+
+        let completed_count = payload
+            .iter()
+            .take_while(|b| **b != DONE_BYTE)
+            .count();
+        let offending_test = tests.get(completed_count).cloned();
+        let reason = match &offending_test {
+            Some(name) => format!("test '{name}' {cause}"),
+            None => format!("CoW sandboxed batch {cause}"),
+        };
+        SingleRunResult::Violated {
+            completed_count,
+            offending_test,
+            cause,
+            reason,
+        }
+    }
+
+    fn run_batch_cow_sandboxed(&self, tests: &[String]) -> WorkerResponse {
+        match self.run_one_cow_batch(tests) {
+            SingleRunResult::Completed(results) => WorkerResponse::BatchCompleted { results },
+            SingleRunResult::Violated {
+                completed_count,
+                offending_test,
+                cause,
+                reason,
+            } => {
+                // When a multi-test batch violates after earlier tests ran, re-run the candidate
+                // solo in a fresh CoW fork to distinguish a true offender from intra-batch state
+                // or detached-thread contamination.
+                if tests.len() > 1
+                    && completed_count > 0
+                    && let Some(cand) = offending_test.as_ref()
+                {
+                    return match self.run_one_cow_batch(std::slice::from_ref(cand)) {
+                        SingleRunResult::Violated {
+                            reason: solo_reason,
+                            ..
+                        } => WorkerResponse::BatchViolated {
+                            offending_test: Some(cand.clone()),
+                            reason: solo_reason,
+                        },
+                        SingleRunResult::Completed(_) => WorkerResponse::BatchViolated {
+                            offending_test: None,
+                            reason: format!(
+                                "intra-batch contamination: test '{cand}' {cause} after earlier tests in batch, but passed when run solo"
+                            ),
+                        },
+                    };
+                }
+                WorkerResponse::BatchViolated {
+                    offending_test,
+                    reason,
+                }
             }
         }
     }
@@ -563,10 +734,6 @@ fn run_worker_loop(dylib_path: &Path) -> ExitCode {
                 Err(e) => WorkerResponse::Err(e),
             },
             WorkerRequest::RunBatch { tests } => state.run_batch_cow_sandboxed(&tests),
-            WorkerRequest::Shutdown => {
-                let _ = write_worker_response(&WorkerResponse::Ack);
-                break;
-            }
         };
         if write_worker_response(&resp).is_err() {
             break;
@@ -597,6 +764,7 @@ fn apply_os_sandbox(write_fd: libc::c_int) -> Result<(), ()> {
 (deny network* (with send-signal SIGKILL))
 (deny process-exec* (with send-signal SIGKILL))
 (deny process-fork (with send-signal SIGKILL))
+(deny signal (target others) (with send-signal SIGKILL))
 (deny mach-lookup (with send-signal SIGKILL))
 (deny ipc-posix* (with send-signal SIGKILL))
 (deny ipc-sysv* (with send-signal SIGKILL))
@@ -668,7 +836,7 @@ fn apply_os_sandbox(write_fd: libc::c_int) -> Result<(), ()> {
             libc::SYS_exit_group,
         ];
 
-        let mut prog: Vec<libc::sock_filter> = Vec::with_capacity(allowed_syscalls.len() * 2 + 16);
+        let mut prog: Vec<libc::sock_filter> = Vec::with_capacity(allowed_syscalls.len() * 2 + 24);
         prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, 4));
         prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, EXPECTED_ARCH, 1, 0));
         prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
@@ -683,7 +851,20 @@ fn apply_os_sandbox(write_fd: libc::c_int) -> Result<(), ()> {
         prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 2, 0, 1));
         prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
         prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
-        prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, 0));
+        // Allow `writev` ONLY to stdout (1, /dev/null) or stderr (2, /dev/null), never `write_fd`.
+        prog.push(jump(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            libc::SYS_writev as u32,
+            0,
+            7,
+        ));
+        prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, 20));
+        prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 4));
+        prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, 16));
+        prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 1, 1, 0));
+        prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, 2, 0, 1));
+        prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+        prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
         for &nr in allowed_syscalls {
             prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr as u32, 0, 1));
             prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));

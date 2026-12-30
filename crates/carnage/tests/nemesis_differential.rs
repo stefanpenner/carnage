@@ -946,6 +946,17 @@ fn nemesis_cow_sandbox_tier1_tier2_tier3_isolation() {
             r#"use std::sync::atomic::{{AtomicUsize, Ordering}};
 
 static HIDDEN_COUNTER: AtomicUsize = AtomicUsize::new(0);
+static POISON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn poison_flag() {{
+    POISON.store(true, Ordering::SeqCst);
+}}
+
+pub fn read_if_poisoned() {{
+    if POISON.load(Ordering::SeqCst) {{
+        let _ = std::fs::read("/etc/hosts");
+    }}
+}}
 
 pub fn bump_hidden_global() -> usize {{
     HIDDEN_COUNTER.fetch_add(1, Ordering::SeqCst)
@@ -1053,6 +1064,16 @@ mod tests {
     fn sees_cleared_env() {
         assert!(!ext_evil::hidden_env_present());
     }
+
+    #[test]
+    fn poisons_batch() {
+        ext_evil::poison_flag();
+    }
+
+    #[test]
+    fn victim_of_poison() {
+        ext_evil::read_if_poisoned();
+    }
 }
 "#;
     fs::write(ws.join("crates/app/src/lib.rs"), app_initial).unwrap();
@@ -1103,22 +1124,64 @@ mod tests {
         "sandboxed CoW child must execute Tier 1 JIT-patched code"
     );
 
-    // 4. Every hidden third-party boundary violation MUST return `BatchOutcome::Violated`
-    //    (NEVER false-green, NEVER crash worker/parent, NEVER mutate host filesystem)!
-    for violating_test in [
-        "app::tests::swallowed_fs_read",
-        "app::tests::writes_host_file",
-        "app::tests::opens_network_socket",
-        "app::tests::calls_early_exit_zero",
-        "app::tests::calls_abort",
+    // 4. Multi-test batch attribution + every hidden third-party violation MUST identify the
+    //    EXACT offending test with a clear human-readable cause (NEVER false-green, NEVER crash
+    //    worker/parent, NEVER mutate host filesystem)!
+    let multi_sandbox = hr
+        .run_batch(&[
+            "app::tests::pure_greet".into(),
+            "app::tests::swallowed_fs_read".into(),
+            "app::tests::sees_cleared_env".into(),
+        ])
+        .expect("worker must survive CoW child violation");
+    match multi_sandbox {
+        BatchOutcome::Violated {
+            offending_test,
+            reason,
+        } => {
+            assert_eq!(
+                offending_test.as_deref(),
+                Some("app::tests::swallowed_fs_read"),
+                "multi-test batch must pinpoint exact offending test; reason={reason}"
+            );
+            assert!(
+                reason.contains("app::tests::swallowed_fs_read")
+                    && (reason.contains("SIGKILL") || reason.contains("SIGSYS")),
+                "expected clear sandbox signal cause, got: {reason}"
+            );
+        }
+        other => panic!("expected Violated for swallowed_fs_read, got: {other:?}"),
+    }
+
+    for (violating_test, expected_substrs) in [
+        ("app::tests::writes_host_file", &["SIGKILL", "SIGSYS"][..]),
+        ("app::tests::opens_network_socket", &["SIGKILL", "SIGSYS"][..]),
+        ("app::tests::calls_early_exit_zero", &["exited early"][..]),
+        ("app::tests::calls_abort", &["SIGABRT"][..]),
     ] {
         let outcome = hr
-            .run_batch(&[violating_test.into()])
+            .run_batch(&["app::tests::pure_greet".into(), violating_test.into()])
             .expect("worker must survive CoW child violation and report Violated");
-        assert!(
-            matches!(outcome, BatchOutcome::Violated(_)),
-            "third-party boundary violation `{violating_test}` must return Violated, got: {outcome:?}"
-        );
+        match outcome {
+            BatchOutcome::Violated {
+                offending_test,
+                reason,
+            } => {
+                assert_eq!(
+                    offending_test.as_deref(),
+                    Some(violating_test),
+                    "expected offending test `{violating_test}`, got reason={reason}"
+                );
+                assert!(
+                    reason.contains(violating_test)
+                        && expected_substrs.iter().any(|s| reason.contains(s)),
+                    "expected clear cause matching {expected_substrs:?} for `{violating_test}`, got: {reason}"
+                );
+            }
+            other => panic!(
+                "third-party boundary violation `{violating_test}` must return Violated, got: {other:?}"
+            ),
+        }
     }
     assert!(
         !forbidden_file.exists(),
@@ -1130,6 +1193,34 @@ mod tests {
         hr.run_batch(&["app::tests::pure_greet".into()]).unwrap(),
         BatchOutcome::Completed(vec![TestRunResult::Pass])
     );
+
+    // 4b. Intra-batch contamination check: `poisons_batch` sets a hidden static that makes
+    //     `victim_of_poison` touch the filesystem ONLY when run in the same batch.
+    //     The solo CoW recheck proves `victim_of_poison` is clean alone -> `offending_test: None`
+    //     with an explicit contamination diagnostic!
+    match hr
+        .run_batch(&[
+            "app::tests::poisons_batch".into(),
+            "app::tests::victim_of_poison".into(),
+        ])
+        .unwrap()
+    {
+        BatchOutcome::Violated {
+            offending_test,
+            reason,
+        } => {
+            assert_eq!(
+                offending_test, None,
+                "intra-batch contamination must NOT frame victim_of_poison alone; reason={reason}"
+            );
+            assert!(
+                reason.contains("intra-batch contamination")
+                    && reason.contains("victim_of_poison"),
+                "expected contamination diagnostic, got: {reason}"
+            );
+        }
+        other => panic!("expected Violated contamination, got: {other:?}"),
+    }
 
     // 5. Tier 2 (Path B direct rustc) + sandboxed CoW batch on a clean HotRunner.
     fs::write(ws.join("crates/app/src/lib.rs"), app_initial).unwrap();
@@ -1170,7 +1261,7 @@ mod tests {
     )
     .unwrap();
     let after_edit = Command::new(carnage_bin)
-        .args(["test", "-w"])
+        .args(["test", "--json", "-w"])
         .arg(&ws)
         .args(["--", "swallowed_fs_read"])
         .output()
@@ -1180,6 +1271,11 @@ mod tests {
         "Tier 3 auto-demotion must catch broken calc() even when test violates OS sandbox:\n{}{}",
         String::from_utf8_lossy(&after_edit.stdout),
         String::from_utf8_lossy(&after_edit.stderr)
+    );
+    let json_stdout = String::from_utf8_lossy(&after_edit.stdout);
+    assert!(
+        json_stdout.contains("swallowed_fs_read") && json_stdout.contains("sandbox"),
+        "carnage test --json must surface the exact offending test and sandbox reason in fallback_reason:\n{json_stdout}"
     );
     let _ = Command::new(carnage_bin)
         .args(["stop", "-w"])
