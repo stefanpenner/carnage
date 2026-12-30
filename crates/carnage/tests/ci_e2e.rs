@@ -72,7 +72,18 @@ fn make_workspace(tag: &str, other_enables_extra: bool) -> (PathBuf, String) {
     fs::write(dir.join("crates/other/Cargo.toml"), format!("[package]\nname = \"other_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n{extra_dep}")).unwrap();
     fs::write(dir.join("crates/other/src/lib.rs"), "pub fn ping() -> &'static str { \"pong\" }\n#[cfg(test)]\nmod tests { #[test] fn pings() { assert_eq!(super::ping(), \"pong\"); } }\n").unwrap();
 
-    assert!(Command::new("cargo").arg("generate-lockfile").current_dir(&dir).env_remove("RUSTFLAGS").status().unwrap().success());
+    let lock_out = Command::new("cargo")
+        .arg("generate-lockfile")
+        .current_dir(&dir)
+        .env_remove("RUSTFLAGS")
+        .output()
+        .unwrap();
+    assert!(
+        lock_out.status.success(),
+        "cargo generate-lockfile failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&lock_out.stdout),
+        String::from_utf8_lossy(&lock_out.stderr),
+    );
     git(&dir, &["init", "-q"]);
     git(&dir, &["add", "."]);
     git(&dir, &["commit", "-q", "-m", "base"]);
@@ -170,6 +181,7 @@ fn scoped_crates_computes_rdeps_and_catches_rdep_and_doctest_only_failures() {
         base_sha: Some(base.clone()),
         skip_clippy: true,
         skip_ratchet: true,
+        quiet: true,
         ..CiOptions::default()
     };
 
@@ -339,7 +351,16 @@ fn bootstrap_script_verifies_sha256_tarball_and_cached_binary() {
     fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
     let tar_path = server_dir.join(&asset);
-    assert!(Command::new("tar").args(["-czf", tar_path.to_str().unwrap(), "-C", stage_dir.to_str().unwrap(), "carnage"]).status().unwrap().success());
+    let tar_out = Command::new("tar")
+        .args(["-czf", tar_path.to_str().unwrap(), "-C", stage_dir.to_str().unwrap(), "carnage"])
+        .output()
+        .unwrap();
+    assert!(
+        tar_out.status.success(),
+        "tar failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&tar_out.stdout),
+        String::from_utf8_lossy(&tar_out.stderr),
+    );
 
     let sha_out = Command::new("sha256sum").arg(&tar_path).output().unwrap_or_else(|_| Command::new("shasum").args(["-a", "256"]).arg(&tar_path).output().unwrap());
     let good_sha = String::from_utf8_lossy(&sha_out.stdout).split_whitespace().next().unwrap().to_string();

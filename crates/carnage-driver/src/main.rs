@@ -1473,8 +1473,14 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
         assert!(r4.ok, "Link C failed (E0460 regression!): {r4:?}");
 
         // 5. Execute C and prove it ran the NEW `x + 99` body via cached B!
-        let status = std::process::Command::new(&c_bin).status().unwrap();
-        assert!(status.success(), "c_bin exited with {status}");
+        let out = std::process::Command::new(&c_bin).output().unwrap();
+        assert!(
+            out.status.success(),
+            "c_bin exited with {}\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
         assert_eq!(
             OVERRIDE_SVH.load(Ordering::SeqCst),
             0,

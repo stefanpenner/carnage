@@ -13,6 +13,11 @@ use crate::workspace::WorkspaceState;
 type PatchSlotFn = unsafe extern "C" fn(*const u8, usize, usize) -> i32;
 type RunTestFn = unsafe extern "C" fn(*const u8, usize) -> i32;
 
+/// Serializes `HotRunner::run_test` calls that temporarily wrap the dynamic `libstd` panic hook
+/// inside `__carnage_harness` so concurrent calls never race on `std::panic::take_hook`/`set_hook`
+/// and the original hook is always restored before `dlclose`.
+static HOT_RUNNER_PANIC_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Detected `rustc_codegen_cranelift` availability and matching toolchain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CraneliftBackend {
@@ -1288,7 +1293,51 @@ impl HotRunner {
             .map_err(|e| format!("write harness Cargo.toml: {e}"))?;
 
         let harness_lib = format!(
-            r#"use std::sync::atomic::Ordering;
+            r#"use std::cell::Cell;
+use std::panic::PanicHookInfo;
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+
+type BoxedPanicHook = Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+static PREV_PANIC_HOOK: Mutex<Option<BoxedPanicHook>> = Mutex::new(None);
+
+std::thread_local! {{
+    static SUPPRESS_PANIC_PRINT: Cell<bool> = const {{ Cell::new(false) }};
+}}
+
+struct SuppressPanicHookGuard;
+
+impl SuppressPanicHookGuard {{
+    fn enter() -> Self {{
+        let prev = std::panic::take_hook();
+        *PREV_PANIC_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(prev);
+        SUPPRESS_PANIC_PRINT.with(|flag| flag.set(true));
+        std::panic::set_hook(Box::new(|info| {{
+            if !SUPPRESS_PANIC_PRINT.with(|flag| flag.get()) {{
+                if let Ok(guard) = PREV_PANIC_HOOK.lock() {{
+                    if let Some(ref hook) = *guard {{
+                        hook(info);
+                    }}
+                }}
+            }}
+        }}));
+        Self
+    }}
+}}
+
+impl Drop for SuppressPanicHookGuard {{
+    fn drop(&mut self) {{
+        SUPPRESS_PANIC_PRINT.with(|flag| flag.set(false));
+        let prev = PREV_PANIC_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(hook) = prev {{
+            std::panic::set_hook(hook);
+        }}
+    }}
+}}
 
 #[no_mangle]
 pub extern "C" fn carnage_patch_slot(name_ptr: *const u8, name_len: usize, fn_ptr: usize) -> i32 {{
@@ -1302,6 +1351,7 @@ pub extern "C" fn carnage_patch_slot(name_ptr: *const u8, name_len: usize, fn_pt
 #[no_mangle]
 pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
     let name = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) }};
+    let _suppress = SuppressPanicHookGuard::enter();
     let res = std::panic::catch_unwind(|| {{
         match name {{
 {test_cases}
@@ -1714,6 +1764,9 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
     /// Execute a single real Rust test function in-process inside the warm runner.
     /// Returns `Ok(true)` on pass, `Ok(false)` on test failure/panic, `Err` if unknown.
     pub fn run_test(&self, qualified_test_name: &str) -> Result<bool, String> {
+        let _hook_guard = HOT_RUNNER_PANIC_HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let code = unsafe {
             (self.run_test)(qualified_test_name.as_ptr(), qualified_test_name.len())
         };

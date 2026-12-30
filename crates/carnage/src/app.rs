@@ -1061,6 +1061,7 @@ pub fn run() -> ExitCode {
                 save_seed: ci_save_seed || d.save_seed,
                 cache_hit: ci_cache_hit.unwrap_or(d.cache_hit),
                 json_out,
+                quiet: false,
             };
             ci::run_cli(ci_action.as_deref(), &ci_opts)
         }
