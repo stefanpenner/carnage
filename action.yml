@@ -17,11 +17,9 @@ runs:
     - name: Bootstrap carnage
       id: boot
       shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
       run: >-
         "${{ github.action_path }}/scripts/bootstrap-carnage.sh"
-        --action-ref "${{ github.action_ref }}" --version v0.3.1
+        --action-ref "${{ github.action_ref }}" --version v0.3.2
 
     - name: Plan CI scope & cache keys
       id: plan
