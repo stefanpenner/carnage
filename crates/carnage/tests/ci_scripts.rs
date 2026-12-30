@@ -199,6 +199,24 @@ fn verify_script_emits_groups_summary_and_error_annotation_on_failure() {
     assert!(sum.contains("| Workspace tests | Passed |"));
     assert!(sum.contains("| Dogfood carnage ratchet | Passed |"));
 
+    // Empty CARNAGE_SEED_CACHE_HIT (actions/cache miss) MUST invoke save-seed.sh.
+    let miss_bin = dir.join("ci-bin-miss/carnage");
+    let out_miss = Command::new(&verify)
+        .env("CARNAGE_CARGO_BIN", &ok_cargo)
+        .env("CARNAGE_VERIFY_BIN", &ok_carnage)
+        .env("CARNAGE_SEED_CACHE_HIT", "")
+        .env("CARNAGE_CI_BIN", &miss_bin)
+        .env("CARNAGE_SKIP_PRECHECK", "1")
+        .env_remove("GITHUB_STEP_SUMMARY")
+        .output()
+        .expect("run verify.sh cache-miss path");
+    assert!(out_miss.status.success());
+    assert!(miss_bin.is_file(), "empty cache-hit must save cached carnage bin");
+    assert!(
+        String::from_utf8_lossy(&out_miss.stdout).contains("Save Registry-Only CoW Seed (debug)"),
+        "empty cache-hit must invoke save-seed.sh"
+    );
+
     // Failure path emits ::error and records Failed row in GITHUB_STEP_SUMMARY.
     let fail_cargo = dir.join("fake-cargo-fail");
     write_exec(

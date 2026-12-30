@@ -7,7 +7,7 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cargo_bin="${CARNAGE_CARGO_BIN:-cargo}"
 carnage_bin="${CARNAGE_VERIFY_BIN:-target/debug/carnage}"
-seed_cache_hit="${CARNAGE_SEED_CACHE_HIT:-true}"
+seed_cache_hit="${CARNAGE_SEED_CACHE_HIT:-false}"
 
 summary_rows=""
 total_start=$SECONDS
