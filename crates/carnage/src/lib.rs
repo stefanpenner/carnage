@@ -17,6 +17,7 @@ pub mod impact;
 pub mod init;
 #[cfg(test)]
 mod nemesis_tests;
+pub mod os_seam;
 pub mod profile;
 pub mod promises;
 pub mod proven;

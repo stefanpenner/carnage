@@ -3903,43 +3903,50 @@ impl ResidentWorker {
             && caps.len() == 1
             && !target_fns.is_empty()
             && drv.is_compatible(caps[0])
-            && let Ok((resp, stderr)) = drv.check_targeted(
+        {
+            let policy = crate::driver_client::load_driver_policy(
+                &self.state.root,
+                &cinfo.manifest_dir,
+                edited_files,
+            );
+            if let Ok((resp, stderr)) = drv.check_targeted_with_policy(
                 caps[0],
                 &cinfo.lib_name,
                 scratch_dir,
                 target_fns,
                 edited_files,
                 client_env,
-            )
-            && resp.targeted
-        {
-            if !resp.ok && (resp.dep_info_reported || client_env.is_none()) {
-                *used_driver = true;
-                let err_msg = if stderr.is_empty() {
-                    resp.error
-                        .unwrap_or_else(|| "carnage-driver reported error".into())
-                } else {
-                    stderr
-                };
-                return Ok(DirectCheckOutput {
-                    ok: false,
-                    stderr: err_msg,
-                    dep_infos: Vec::new(),
-                });
-            }
-            if resp.ok && resp.dep_info_reported {
-                *used_driver = true;
-                return Ok(DirectCheckOutput {
-                    ok: true,
-                    stderr,
-                    dep_infos: vec![EmittedDepInfo {
-                        cwd: caps[0].cwd.clone(),
-                        parsed: Ok(ParsedDepInfo {
-                            files: resp.dep_files,
-                            env_deps: resp.env_deps,
-                        }),
-                    }],
-                });
+                policy.as_ref(),
+            ) && resp.targeted
+            {
+                if !resp.ok && (resp.dep_info_reported || client_env.is_none()) {
+                    *used_driver = true;
+                    let err_msg = if stderr.is_empty() {
+                        resp.error
+                            .unwrap_or_else(|| "carnage-driver reported error".into())
+                    } else {
+                        stderr
+                    };
+                    return Ok(DirectCheckOutput {
+                        ok: false,
+                        stderr: err_msg,
+                        dep_infos: Vec::new(),
+                    });
+                }
+                if resp.ok && resp.dep_info_reported {
+                    *used_driver = true;
+                    return Ok(DirectCheckOutput {
+                        ok: true,
+                        stderr,
+                        dep_infos: vec![EmittedDepInfo {
+                            cwd: caps[0].cwd.clone(),
+                            parsed: Ok(ParsedDepInfo {
+                                files: resp.dep_files,
+                                env_deps: resp.env_deps,
+                            }),
+                        }],
+                    });
+                }
             }
         }
         run_direct_rustc_check_with_dep_info(
