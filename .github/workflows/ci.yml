@@ -25,11 +25,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - uses: stefanpenner/carnage@v0.4.5
+      - uses: stefanpenner/carnage@v0.4.6
         id: carnage
         with:
           rustflags: -D warnings
           explain: "true"
+          cgr1: "true"
       - name: Bench check + fault injection
         if: github.event_name == 'workflow_dispatch'
         run: cargo run --bin bench -- check 2
