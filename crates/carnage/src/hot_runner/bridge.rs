@@ -12,7 +12,7 @@ use syn::{Item, ItemFn, Visibility};
 
 use super::{arbitrary_fn_sig, scalar_fn_sig};
 use crate::gate::check_fn_isolation_eligibility;
-use crate::test_purity::{CratePurityGraph, TestKind, test_fn_kind};
+use crate::test_purity::{CratePurityGraph, TestKind};
 
 pub(super) struct LineIndex {
     line_starts: Vec<usize>,
@@ -557,10 +557,10 @@ impl<'a> InstrumentCtx<'a> {
         edits: &mut Vec<ByteEdit>,
         acc: &mut ScopeBridgeAcc,
     ) {
-        if !in_pure_test_mod || !self.purity.test_fn_is_pure(scope_files, mod_items, tf) {
+        if !in_pure_test_mod {
             return;
         }
-        let Ok(kind) = test_fn_kind(tf) else {
+        let Some(kind) = self.purity.pure_test_fn_kind(scope_files, mod_items, tf) else {
             return;
         };
         if matches!(kind, TestKind::ReturnsResult) && self.purity.has_non_unit_result_alias() {

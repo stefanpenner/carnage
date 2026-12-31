@@ -94,8 +94,13 @@ fn bench_workspace_test(n: usize) -> Result<(), String> {
     guard.restore()?;
     cargo_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Warmup brs test (must succeed)
-    time_cmd(Command::new(&brs).args(["test", "-w", "fixtures/bench-ws"]))?;
+    // Start a fresh daemon on the benchmark fixture and wait for HotRunner warmup before timing.
+    let _ = run_status(Command::new(&brs).args(["stop", "-w", "fixtures/bench-ws"]));
+    time_cmd(
+        Command::new(&brs)
+            .args(["test", "-w", "fixtures/bench-ws"])
+            .env("CARNAGE_HOT_RUNNER_WAIT_SECS", "60"),
+    )?;
     let mut brs_times = Vec::with_capacity(n);
     for i in 0..n {
         let rep = format!("base.wrapping_add({} - {})", i + 101, i + 100);
@@ -114,6 +119,7 @@ fn bench_workspace_test(n: usize) -> Result<(), String> {
     let broken_ok =
         run_status(Command::new(&brs).args(["test", "-w", "fixtures/bench-ws"]))?.success;
     guard.restore()?;
+    let _ = run_status(Command::new(&brs).args(["stop", "-w", "fixtures/bench-ws"]));
     if broken_ok {
         return Err("SOUNDNESS FAILURE: brs test passed with a broken body (edit was lost)!".to_string());
     }

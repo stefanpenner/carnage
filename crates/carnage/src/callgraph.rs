@@ -551,7 +551,7 @@ fn is_safe_builtin_test_macro(name: &str) -> bool {
     )
 }
 
-fn token_stream_has_macro_matching<F: FnMut(&str) -> bool>(
+fn token_stream_has_macro_matching<F: FnMut(&str, bool) -> bool>(
     stream: proc_macro2::TokenStream,
     require_group: bool,
     pred: &mut F,
@@ -562,7 +562,10 @@ fn token_stream_has_macro_matching<F: FnMut(&str) -> bool>(
             proc_macro2::TokenTree::Ident(id) => {
                 let has_bang = matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!');
                 let has_group = !require_group || matches!(tts.get(i + 2), Some(proc_macro2::TokenTree::Group(_)));
-                if has_bang && has_group && pred(&id.to_string()) {
+                let qualified = i >= 2
+                    && matches!(tts.get(i - 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':')
+                    && matches!(tts.get(i - 2), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':');
+                if has_bang && has_group && pred(&id.to_string(), qualified) {
                     return true;
                 }
             }
@@ -578,19 +581,35 @@ fn token_stream_has_macro_matching<F: FnMut(&str) -> bool>(
 }
 
 fn token_stream_has_include_bang(stream: proc_macro2::TokenStream) -> bool {
-    token_stream_has_macro_matching(stream, false, &mut |name| name == "include")
+    token_stream_has_macro_matching(stream, false, &mut |name, _| name == "include")
 }
 
 fn token_stream_has_any_macro_call(stream: proc_macro2::TokenStream) -> bool {
-    token_stream_has_macro_matching(stream, true, &mut |_| true)
+    token_stream_has_macro_matching(stream, true, &mut |_, _| true)
 }
 
 fn token_stream_has_custom_macro_call(
     stream: proc_macro2::TokenStream,
     shadowed_builtins: &BTreeSet<String>,
 ) -> bool {
-    token_stream_has_macro_matching(stream, true, &mut |name| {
+    token_stream_has_macro_matching(stream, true, &mut |name, _| {
         !is_safe_builtin_test_macro(name) || shadowed_builtins.contains(name)
+    })
+}
+
+fn token_stream_has_unresolved_macro_call(
+    stream: proc_macro2::TokenStream,
+    shadowed_builtins: &BTreeSet<String>,
+    simple_local_macros: &BTreeSet<String>,
+) -> bool {
+    token_stream_has_macro_matching(stream, true, &mut |name, qualified| {
+        if shadowed_builtins.contains(name) {
+            return true;
+        }
+        if is_safe_builtin_test_macro(name) {
+            return false;
+        }
+        qualified || !simple_local_macros.contains(name)
     })
 }
 
@@ -673,13 +692,24 @@ fn collect_shadowed_builtins_in_use(tree: &UseTree, prefix: &mut Vec<String>, ou
             collect_shadowed_builtins_in_use(&p.tree, prefix, out);
             prefix.pop();
         }
-        UseTree::Rename(r) if is_safe_builtin_test_macro(&r.rename.to_string()) => {
-            out.insert(r.rename.to_string());
+        UseTree::Rename(r) => {
+            let from_std = prefix
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "std" | "core" | "alloc" | "proptest"));
+            let name = r.rename.to_string();
+            if is_safe_builtin_test_macro(&name) || !from_std {
+                out.insert(name);
+            }
         }
         UseTree::Name(n) => {
             let name = n.ident.to_string();
-            let from_std = prefix.first().is_some_and(|s| matches!(s.as_str(), "std" | "core" | "alloc" | "proptest"));
-            if is_safe_builtin_test_macro(&name) && !from_std {
+            let from_std = prefix
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "std" | "core" | "alloc" | "proptest"));
+            let from_local = prefix
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "crate" | "super" | "self"));
+            if !from_std && (is_safe_builtin_test_macro(&name) || !from_local) {
                 out.insert(name);
             }
         }
@@ -757,11 +787,17 @@ impl<'ast> Visit<'ast> for TestBodyMacroAuditor<'_> {
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
         if let Some(seg) = node.path.segments.last() {
             let name = seg.ident.to_string();
+            let is_local_simple = node.path.segments.len() == 1
+                && self.simple_local_macros.contains(&name);
             if name == "include"
                 || token_stream_has_include_bang(node.tokens.clone())
                 || self.shadowed_builtins.contains(&name)
-                || (!is_safe_builtin_test_macro(&name) && !self.simple_local_macros.contains(&name))
-                || token_stream_has_custom_macro_call(node.tokens.clone(), self.shadowed_builtins)
+                || (!is_safe_builtin_test_macro(&name) && !is_local_simple)
+                || token_stream_has_unresolved_macro_call(
+                    node.tokens.clone(),
+                    self.shadowed_builtins,
+                    self.simple_local_macros,
+                )
             {
                 self.found_unresolved = true;
             }

@@ -467,3 +467,45 @@ fn nested_block_scoped_macro_alias_shadows_builtin_vec() {
     );
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn simple_local_macro_nested_in_builtin_macro_is_allowed_unless_qualified() {
+    let ws_ok = tmp_ws("nested_local_macro_ok", "local_ok");
+    fs::write(
+        ws_ok.join("src/lib.rs"),
+        "pub struct Rec(pub i64);\n#[macro_export]\nmacro_rules! make_rec { ($x:expr) => { $crate::Rec($x) }; }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn builds_vec() {\n        let xs = vec![make_rec!(1), make_rec!(2)];\n        assert_eq!(xs.len(), 2);\n    }\n}\n",
+    )
+    .unwrap();
+    assert!(
+        !collect_unresolved_test_macro_crates(&WorkspaceState::discover(&ws_ok).unwrap())
+            .contains("local_ok"),
+        "unqualified simple local macro inside vec![...] must stay on fast path"
+    );
+    let _ = fs::remove_dir_all(&ws_ok);
+
+    let ws_qual = tmp_ws("nested_local_macro_qual", "local_qual");
+    fs::write(
+        ws_qual.join("src/lib.rs"),
+        "pub struct Rec(pub i64);\n#[macro_export]\nmacro_rules! make_rec { ($x:expr) => { $crate::Rec($x) }; }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn calls_qualified() {\n        let xs = vec![ext::make_rec!(1)];\n        assert_eq!(xs.len(), 1);\n    }\n}\n",
+    )
+    .unwrap();
+    assert!(
+        collect_unresolved_test_macro_crates(&WorkspaceState::discover(&ws_qual).unwrap())
+            .contains("local_qual"),
+        "qualified ext::make_rec! inside vec![...] must fail closed"
+    );
+    let _ = fs::remove_dir_all(&ws_qual);
+
+    let ws_alias = tmp_ws("nested_local_macro_alias", "local_alias");
+    fs::write(
+        ws_alias.join("src/lib.rs"),
+        "pub struct Rec(pub i64);\n#[macro_export]\nmacro_rules! make_rec { ($x:expr) => { $crate::Rec($x) }; }\n#[cfg(test)]\nmod tests {\n    use external::evil as make_rec;\n    #[test]\n    fn calls_shadowed() {\n        let xs = vec![make_rec!(1)];\n        assert_eq!(xs.len(), 1);\n    }\n}\n",
+    )
+    .unwrap();
+    assert!(
+        collect_unresolved_test_macro_crates(&WorkspaceState::discover(&ws_alias).unwrap())
+            .contains("local_alias"),
+        "external alias shadowing local macro must fail closed"
+    );
+    let _ = fs::remove_dir_all(&ws_alias);
+}
