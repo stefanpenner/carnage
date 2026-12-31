@@ -12,6 +12,13 @@ use bridge::{
     SlotAbi, apply_byte_edits, build_patch_bridge_edits, instrument_crate_tree,
     resolve_patch_fn_chain,
 };
+mod manifest;
+use manifest::{
+    cargo_config_defines_rustflags, extract_root_workspace_resolver_toml,
+    extract_root_workspace_sections_toml, manifest_is_proc_macro_or_non_rust_lib,
+    rewrite_member_dep_paths_toml, sanitize_member_manifest_with_dev_deps,
+    toml_sets_dev_codegen_non_llvm, toml_sets_dev_panic_abort,
+};
 mod worker;
 use worker::HotWorkerClient;
 pub use worker::{BatchOutcome, TestRunResult, maybe_run_hot_worker};
@@ -109,290 +116,6 @@ fn shadow_rustflags_to_encoded(
     parts.push(format!("link-arg={rpath_arg}"));
     parts.extend(extra_args.iter().cloned());
     parts.join("\x1f")
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '#' => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn parse_toml_basic_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    if bytes.get(start) != Some(&b'"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut i = start + 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            return Some((out, i + 1));
-        }
-        if b == b'\\' {
-            i += 1;
-            let esc = *bytes.get(i)?;
-            match esc {
-                b'"' => {
-                    out.push('"');
-                    i += 1;
-                }
-                b'\\' => {
-                    out.push('\\');
-                    i += 1;
-                }
-                b'n' => {
-                    out.push('\n');
-                    i += 1;
-                }
-                b'r' => {
-                    out.push('\r');
-                    i += 1;
-                }
-                b't' => {
-                    out.push('\t');
-                    i += 1;
-                }
-                b'u' | b'U' => {
-                    let digits = if esc == b'u' { 4 } else { 8 };
-                    let hex_slice = bytes.get(i + 1..i + 1 + digits)?;
-                    let hex_str = std::str::from_utf8(hex_slice).ok()?;
-                    let code = u32::from_str_radix(hex_str, 16).ok()?;
-                    out.push(char::from_u32(code)?);
-                    i += 1 + digits;
-                }
-                other => {
-                    out.push(other as char);
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        let rest = std::str::from_utf8(&bytes[i..]).ok()?;
-        let ch = rest.chars().next()?;
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    None
-}
-
-fn parse_toml_key_segments(raw: &str) -> Option<Vec<String>> {
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    let mut segs = Vec::new();
-    loop {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let seg = if bytes[i] == b'"' {
-            let (s, next) = parse_toml_basic_string(bytes, i)?;
-            i = next;
-            s
-        } else if bytes[i] == b'\'' {
-            let start = i + 1;
-            let rel_end = bytes[start..].iter().position(|&b| b == b'\'')?;
-            let s = std::str::from_utf8(&bytes[start..start + rel_end])
-                .ok()?
-                .to_string();
-            i = start + rel_end + 1;
-            s
-        } else {
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
-            {
-                i += 1;
-            }
-            if i == start {
-                return None;
-            }
-            std::str::from_utf8(&bytes[start..i]).ok()?.to_string()
-        };
-        segs.push(seg);
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] == b'.' {
-            i += 1;
-            continue;
-        }
-        return None;
-    }
-    if segs.is_empty() { None } else { Some(segs) }
-}
-
-fn split_unquoted_eq(line: &str) -> Option<(&str, &str)> {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '=' => return Some((&line[..idx], &line[idx + 1..])),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn path_is_rustflags_key(full_path: &[String]) -> bool {
-    if full_path.len() == 2 && full_path[0] == "build" && full_path[1] == "rustflags" {
-        return true;
-    }
-    if full_path.len() >= 3
-        && full_path[0] == "target"
-        && full_path.last().map(String::as_str) == Some("rustflags")
-    {
-        return true;
-    }
-    if full_path.len() == 2
-        && full_path[0] == "env"
-        && matches!(
-            full_path[1].as_str(),
-            "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
-        )
-    {
-        return true;
-    }
-    false
-}
-
-fn inline_table_defines_rustflags(rhs: &str, prefix: &[String]) -> bool {
-    let trimmed = rhs.trim();
-    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-        return false;
-    };
-    let mut entries = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0usize;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in inner.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '{' | '[' => depth += 1,
-            '}' | ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                entries.push(&inner[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    entries.push(&inner[start..]);
-
-    for entry in entries {
-        let Some((lhs, val)) = split_unquoted_eq(entry.trim()) else {
-            continue;
-        };
-        let Some(segs) = parse_toml_key_segments(lhs) else {
-            continue;
-        };
-        let mut full = prefix.to_vec();
-        full.extend(segs);
-        if path_is_rustflags_key(&full) || inline_table_defines_rustflags(val, &full) {
-            return true;
-        }
-    }
-    false
-}
-
-fn cargo_config_defines_rustflags(contents: &str) -> bool {
-    let mut current_section: Vec<String> = Vec::new();
-    for raw_line in contents.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let header = line.trim_matches(|c| c == '[' || c == ']').trim();
-            current_section = parse_toml_key_segments(header).unwrap_or_default();
-            continue;
-        }
-        if let Some((lhs, rhs)) = split_unquoted_eq(line)
-            && let Some(key_segs) = parse_toml_key_segments(lhs)
-        {
-            let mut full_path = current_section.clone();
-            full_path.extend(key_segs);
-            if path_is_rustflags_key(&full_path)
-                || inline_table_defines_rustflags(rhs, &full_path)
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn find_cargo_config_rustflags(workspace_root: &Path) -> Option<PathBuf> {
@@ -877,286 +600,26 @@ fn copy_src_assets(src_dir: &Path, dst_src_dir: &Path) {
     }
 }
 
-/// Strip `[[example]]`, `[[bench]]`, `[[bin]]`, and `[[test]]` sections from a shadow
-/// member's `Cargo.toml`, disable Cargo's auto-discovery of non-lib targets, and merge
-/// non-cyclic `[dev-dependencies]` into `[dependencies]` so `cargo build --lib` with
-/// `--cfg test` resolves test-only crates without introducing dependency cycles.
 #[cfg(test)]
 fn sanitize_member_manifest(raw: &str) -> String {
-    sanitize_member_manifest_with_dev_deps(raw, &BTreeSet::new())
-}
-
-fn toml_bracket_delta(line: &str) -> isize {
-    let mut delta = 0isize;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in strip_toml_comment(line).chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '{' | '[' => delta += 1,
-            '}' | ']' => delta -= 1,
-            _ => {}
-        }
-    }
-    delta
-}
-
-fn manifest_is_proc_macro_or_non_rust_lib(raw: &str) -> bool {
-    let mut in_lib = false;
-    for raw_line in raw.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_lib = line == "[lib]";
-            continue;
-        }
-        if in_lib && let Some((k, v)) = split_unquoted_eq(line) {
-            let key = k.trim();
-            let val = v.trim();
-            if key == "proc-macro" && val == "true" {
-                return true;
-            }
-            if key == "crate-type"
-                && !val.contains("\"lib\"")
-                && !val.contains("\"rlib\"")
-                && !val.contains("'lib'")
-                && !val.contains("'rlib'")
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<String>) -> String {
-    let mut existing_deps = BTreeSet::new();
-    let mut dev_dep_entries: Vec<(String, String)> = Vec::new();
-    let mut in_deps = false;
-    let mut in_dev_deps = false;
-    let mut has_deps_section = false;
-    let mut pending_dev: Option<(String, String, isize)> = None;
-
-    for line in raw.lines() {
-        let trimmed = strip_toml_comment(line).trim();
-        if let Some((key, mut buf, mut depth)) = pending_dev.take() {
-            buf.push('\n');
-            buf.push_str(line);
-            depth += toml_bracket_delta(line);
-            if depth > 0 {
-                pending_dev = Some((key, buf, depth));
-            } else if !cyclic_deps.contains(&key) {
-                dev_dep_entries.push((key, buf));
-            }
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_deps = trimmed == "[dependencies]";
-            in_dev_deps = trimmed == "[dev-dependencies]";
-            if in_deps {
-                has_deps_section = true;
-            }
-            if let Some(sub) = trimmed
-                .strip_prefix("[dependencies.")
-                .and_then(|s| s.strip_suffix(']'))
-            {
-                existing_deps.insert(sub.trim().to_string());
-            }
-            continue;
-        }
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((k, _)) = split_unquoted_eq(trimmed) {
-            let key = k.trim().trim_matches('"').trim_matches('\'');
-            if in_deps {
-                existing_deps.insert(key.to_string());
-            } else if in_dev_deps {
-                let depth = toml_bracket_delta(line);
-                if depth > 0 {
-                    pending_dev = Some((key.to_string(), line.to_string(), depth));
-                } else if !cyclic_deps.contains(key) {
-                    dev_dep_entries.push((key.to_string(), line.to_string()));
-                }
-            }
-        }
-    }
-    if let Some((key, buf, _)) = pending_dev.take()
-        && !cyclic_deps.contains(&key)
-    {
-        dev_dep_entries.push((key, buf));
-    }
-
-    let extra_deps: Vec<String> = dev_dep_entries
-        .into_iter()
-        .filter(|(k, _)| !existing_deps.contains(k))
-        .map(|(_, entry)| entry)
-        .collect();
-
-    let mut out = String::with_capacity(raw.len() + 256);
-    let mut skip_section = false;
-    let mut injected_auto = false;
-    let mut injected_dev_deps = false;
-    let mut current_in_deps = false;
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if current_in_deps && !injected_dev_deps && !extra_deps.is_empty() {
-                for dep in &extra_deps {
-                    out.push_str(dep);
-                    out.push('\n');
-                }
-                injected_dev_deps = true;
-            }
-            current_in_deps = trimmed == "[dependencies]";
-            if let Some(sub) = trimmed
-                .strip_prefix("[dev-dependencies.")
-                .and_then(|s| s.strip_suffix(']'))
-            {
-                let dep_name = sub.trim();
-                if existing_deps.contains(dep_name) || cyclic_deps.contains(dep_name) {
-                    skip_section = true;
-                } else {
-                    skip_section = false;
-                    out.push_str(&format!("[dependencies.{dep_name}]\n"));
-                }
-                continue;
-            }
-            let is_target_dev_deps =
-                trimmed.starts_with("[target.") && trimmed.contains(".dev-dependencies");
-            skip_section = matches!(
-                trimmed,
-                "[[example]]"
-                    | "[[bench]]"
-                    | "[[bin]]"
-                    | "[[test]]"
-                    | "[dev-dependencies]"
-                    | "[workspace]"
-            ) || is_target_dev_deps
-                || trimmed.starts_with("[workspace.")
-                || trimmed.starts_with("[patch.")
-                || trimmed.starts_with("[profile.");
-            if !skip_section {
-                out.push_str(line);
-                out.push('\n');
-                if trimmed == "[package]" && !injected_auto {
-                    out.push_str("autobins = false\n");
-                    out.push_str("autoexamples = false\n");
-                    out.push_str("autotests = false\n");
-                    out.push_str("autobenches = false\n");
-                    injected_auto = true;
-                }
-            }
-            continue;
-        }
-        if skip_section {
-            continue;
-        }
-        // Avoid duplicate keys if the original manifest already set auto* flags,
-        // and strip `default-run` since `autobins = false` removes bin targets.
-        if trimmed.starts_with("autobins")
-            || trimmed.starts_with("autoexamples")
-            || trimmed.starts_with("autotests")
-            || trimmed.starts_with("autobenches")
-            || trimmed.starts_with("default-run")
-        {
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-
-    if !injected_dev_deps && !extra_deps.is_empty() {
-        if !has_deps_section {
-            out.push_str("\n[dependencies]\n");
-        }
-        for dep in &extra_deps {
-            out.push_str(dep);
-            out.push('\n');
-        }
-    }
-    out
-}
-
-fn is_inheritable_root_section(line: &str) -> bool {
-    let trimmed = strip_toml_comment(line).trim();
-    if trimmed.starts_with("[[") || !trimmed.starts_with('[') || !trimmed.ends_with(']') {
-        return false;
-    }
-    let inner = &trimmed[1..trimmed.len() - 1];
-    let Some(segs) = parse_toml_key_segments(inner) else {
-        return false;
-    };
-    match segs.first().map(String::as_str) {
-        Some("patch") => segs.len() >= 2,
-        Some("workspace") => matches!(
-            segs.get(1).map(String::as_str),
-            Some("package" | "dependencies" | "lints" | "metadata")
-        ),
-        _ => false,
-    }
+    sanitize_member_manifest_with_dev_deps(raw, &BTreeSet::new()).unwrap()
 }
 
 fn extract_root_workspace_resolver(root: &Path) -> &'static str {
     let Ok(raw) = fs::read_to_string(root.join("Cargo.toml")) else {
         return "2";
     };
-    let mut in_workspace = false;
-    for raw_line in raw.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let inner = line.trim_matches(|c| c == '[' || c == ']').trim();
-            in_workspace = parse_toml_key_segments(inner)
-                .is_some_and(|segs| segs.len() == 1 && segs[0] == "workspace");
-            continue;
-        }
-        if in_workspace
-            && let Some((lhs, rhs)) = split_unquoted_eq(line)
-            && parse_toml_key_segments(lhs)
-                .is_some_and(|segs| segs.len() == 1 && segs[0] == "resolver")
-        {
-            match rhs.trim().trim_matches(|c| c == '"' || c == '\'') {
-                "1" => return "1",
-                "2" => return "2",
-                "3" => return "3",
-                _ => {}
-            }
-        }
-    }
-    "2"
+    extract_root_workspace_resolver_toml(&raw)
 }
 
 /// Rewrite relative `path = "..."` dependency entries in a shadow member manifest so
 /// workspace members resolve to `../<member>` (even when the real member lives at workspace root)
 /// and external relative paths resolve to their canonical absolute paths.
-fn rewrite_member_dep_paths(raw: &str, manifest_dir: &Path, state: &WorkspaceState) -> String {
-    use std::fmt::Write as _;
+fn rewrite_member_dep_paths(
+    raw: &str,
+    manifest_dir: &Path,
+    state: &WorkspaceState,
+) -> Result<String, String> {
     let member_dirs: Vec<(PathBuf, String)> = state
         .crates
         .iter()
@@ -1166,42 +629,23 @@ fn rewrite_member_dep_paths(raw: &str, manifest_dir: &Path, state: &WorkspaceSta
             (dir, format!("../{name}"))
         })
         .collect();
-    let mut out = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        if let Some(pos) = line.find("path = \"") {
-            let start = pos + 8;
-            if let Some(end_rel) = line[start..].find('"') {
-                let rel_path = &line[start..start + end_rel];
-                if !Path::new(rel_path).is_absolute() {
-                    let resolved = fs::canonicalize(manifest_dir.join(rel_path))
-                        .unwrap_or_else(|_| manifest_dir.join(rel_path));
-                    out.push_str(&line[..start]);
-                    if let Some((_, shadow_rel)) =
-                        member_dirs.iter().find(|(dir, _)| *dir == resolved)
-                    {
-                        out.push_str(shadow_rel);
-                    } else {
-                        let _ = write!(out, "{}", resolved.display());
-                    }
-                    out.push_str(&line[start + end_rel..]);
-                    out.push('\n');
-                    continue;
-                }
-            }
+    rewrite_member_dep_paths_toml(raw, &|rel_path| {
+        if Path::new(rel_path).is_absolute() {
+            return None;
         }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
+        let resolved = fs::canonicalize(manifest_dir.join(rel_path))
+            .unwrap_or_else(|_| manifest_dir.join(rel_path));
+        if let Some((_, shadow_rel)) = member_dirs.iter().find(|(dir, _)| *dir == resolved) {
+            Some(shadow_rel.clone())
+        } else {
+            Some(resolved.to_string_lossy().into_owned())
+        }
+    })
 }
 
-/// Extract `[workspace.package]`, `[workspace.dependencies]` (including sub-tables
-/// `[workspace.dependencies.<name>]`), `[workspace.lints]` / `[workspace.lints.*]`,
-/// `[workspace.metadata]` / `[workspace.metadata.*]`, and `[patch.*]` sections from the real
-/// root `Cargo.toml`. Relative `path = "..."` entries pointing to shadow workspace members are
-/// rewritten to `crates/<member>`; external relative paths are rewritten to absolute paths.
+/// Extract `[workspace.package]`, `[workspace.dependencies]`, `[workspace.lints]`,
+/// `[workspace.metadata]`, and `[patch.*]` sections from the real root `Cargo.toml`.
 fn extract_root_workspace_sections(root: &Path, state: &WorkspaceState) -> String {
-    use std::fmt::Write as _;
     let Ok(raw) = fs::read_to_string(root.join("Cargo.toml")) else {
         return String::new();
     };
@@ -1215,83 +659,18 @@ fn extract_root_workspace_sections(root: &Path, state: &WorkspaceState) -> Strin
             (dir, format!("crates/{name}"))
         })
         .collect();
-    let mut out = String::with_capacity(raw.len());
-    let mut keep = false;
-    for line in raw.lines() {
-        let trimmed = strip_toml_comment(line).trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            keep = is_inheritable_root_section(trimmed);
+    extract_root_workspace_sections_toml(&raw, &|rel_path| {
+        if Path::new(rel_path).is_absolute() {
+            return None;
         }
-        if keep {
-            if let Some(pos) = line.find("path = \"") {
-                let start = pos + 8;
-                if let Some(end_rel) = line[start..].find('"') {
-                    let rel_path = &line[start..start + end_rel];
-                    if !Path::new(rel_path).is_absolute() {
-                        let resolved = fs::canonicalize(root.join(rel_path))
-                            .unwrap_or_else(|_| root.join(rel_path));
-                        out.push_str(&line[..start]);
-                        if let Some((_, shadow_rel)) =
-                            member_dirs.iter().find(|(dir, _)| *dir == resolved)
-                        {
-                            out.push_str(shadow_rel);
-                        } else {
-                            let _ = write!(out, "{}", resolved.display());
-                        }
-                        out.push_str(&line[start + end_rel..]);
-                        out.push('\n');
-                        continue;
-                    }
-                }
-            }
-            out.push_str(line);
-            out.push('\n');
+        let resolved = fs::canonicalize(root.join(rel_path))
+            .unwrap_or_else(|_| root.join(rel_path));
+        if let Some((_, shadow_rel)) = member_dirs.iter().find(|(dir, _)| *dir == resolved) {
+            Some(shadow_rel.clone())
+        } else {
+            Some(resolved.to_string_lossy().into_owned())
         }
-    }
-    out
-}
-
-fn toml_sets_dev_panic_abort(raw: &str) -> bool {
-    let mut section: Vec<String> = Vec::new();
-    for raw_line in raw.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let header = line.trim_matches(|c| c == '[' || c == ']').trim();
-            section = parse_toml_key_segments(header).unwrap_or_default();
-            continue;
-        }
-        if let Some((lhs, rhs)) = split_unquoted_eq(line)
-            && let Some(key_segs) = parse_toml_key_segments(lhs)
-        {
-            let mut full = section.clone();
-            full.extend(key_segs);
-            let is_dev_panic = full.len() == 3
-                && full[0] == "profile"
-                && (full[1] == "dev" || full[1] == "test")
-                && full[2] == "panic";
-            if is_dev_panic && rhs.trim().trim_matches('"').trim_matches('\'') == "abort" {
-                return true;
-            }
-            let is_dev_table =
-                full.len() == 2 && full[0] == "profile" && (full[1] == "dev" || full[1] == "test");
-            if is_dev_table
-                && let Some(inner) = rhs.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}'))
-            {
-                for entry in inner.split(',') {
-                    if let Some((k, v)) = split_unquoted_eq(entry)
-                        && k.trim().trim_matches('"').trim_matches('\'') == "panic"
-                        && v.trim().trim_matches('"').trim_matches('\'') == "abort"
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+    })
 }
 
 fn workspace_dev_panic_is_abort(root: &Path) -> bool {
@@ -1317,38 +696,6 @@ fn workspace_dev_panic_is_abort(root: &Path) -> bool {
             && toml_sets_dev_panic_abort(&raw)
         {
             return true;
-        }
-    }
-    false
-}
-
-fn toml_sets_dev_codegen_non_llvm(raw: &str) -> bool {
-    let mut section: Vec<String> = Vec::new();
-    for raw_line in raw.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let header = line.trim_matches(|c| c == '[' || c == ']').trim();
-            section = parse_toml_key_segments(header).unwrap_or_default();
-            continue;
-        }
-        if let Some((lhs, rhs)) = split_unquoted_eq(line)
-            && let Some(key_segs) = parse_toml_key_segments(lhs)
-        {
-            let mut full = section.clone();
-            full.extend(key_segs);
-            let is_dev_codegen = full.len() >= 3
-                && full[0] == "profile"
-                && (full[1] == "dev" || full[1] == "test")
-                && full.last().map(String::as_str) == Some("codegen-backend");
-            if is_dev_codegen {
-                let val = rhs.trim().trim_matches('"').trim_matches('\'');
-                if !val.is_empty() && val != "llvm" {
-                    return true;
-                }
-            }
         }
     }
     false
@@ -1440,8 +787,8 @@ impl HotRunner {
             let dst_toml = dst_crate_dir.join("Cargo.toml");
             let raw_toml = fs::read_to_string(&src_toml)
                 .map_err(|e| format!("read {}: {e}", src_toml.display()))?;
-            let sanitized = sanitize_member_manifest_with_dev_deps(&raw_toml, &cyclic_deps);
-            let rewritten = rewrite_member_dep_paths(&sanitized, &cinfo.manifest_dir, state);
+            let sanitized = sanitize_member_manifest_with_dev_deps(&raw_toml, &cyclic_deps)?;
+            let rewritten = rewrite_member_dep_paths(&sanitized, &cinfo.manifest_dir, state)?;
             fs::write(&dst_toml, rewritten)
                 .map_err(|e| format!("write {}: {e}", dst_toml.display()))?;
 

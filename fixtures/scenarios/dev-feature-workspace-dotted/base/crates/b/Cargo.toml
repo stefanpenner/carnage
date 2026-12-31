@@ -1,0 +1,10 @@
+[package]
+name = "scen_dep_b"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+scen_dep_a.workspace = true
+
+[dev-dependencies]
+scen_dep_a = { workspace = true, features = ["test-support"] }

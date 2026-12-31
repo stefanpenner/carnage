@@ -230,7 +230,7 @@ cyclic_parent = { path = "../cyclic_parent" }
     cyclic.insert("analysis".to_string());
     cyclic.insert("cyclic_parent".to_string());
 
-    let out = sanitize_member_manifest_with_dev_deps(raw, &cyclic);
+    let out = sanitize_member_manifest_with_dev_deps(raw, &cyclic).unwrap();
     assert!(out.contains("modules = { path = \"../modules\" }"));
     assert!(!out.contains("[dev-dependencies]"));
     assert!(!out.contains("cyclic_parent"));
@@ -1776,4 +1776,121 @@ fn issue27_nightly_toolchain_failing_hot_patch_reports_failure_without_aborting(
 
     let _ = run_carnage(&["stop", "-w", ws.to_str().unwrap()]);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn issue85_structured_toml_merges_dotted_subtable_and_renamed_dev_deps_and_fails_closed_on_conflicts()
+{
+    // 1. Exact #85 repro: `a.workspace = true` + `[dev-dependencies] a = { workspace = true, features = ["test-support"] }`.
+    let dotted = r#"[package]
+name = "b"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+a.workspace = true
+
+[dev-dependencies]
+a = { workspace = true, features = ["test-support"] }
+"#;
+    let out = sanitize_member_manifest(dotted);
+    let parsed: toml_edit::DocumentMut = out.parse().expect("valid TOML output");
+    let a = parsed["dependencies"]["a"].as_table_like().unwrap();
+    assert_eq!(a.get("workspace").and_then(toml_edit::Item::as_bool), Some(true));
+    let feats: Vec<&str> = a
+        .get("features")
+        .and_then(toml_edit::Item::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(toml_edit::Value::as_str)
+        .collect();
+    assert_eq!(feats, vec!["test-support"]);
+    assert!(parsed.get("dev-dependencies").is_none());
+
+    // 2. `[dependencies.a]` subtable + `[dev-dependencies.a]` subtable merges features deterministically.
+    let subtables = r#"[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies.a]
+workspace = true
+features = ["base"]
+default-features = false
+
+[dev-dependencies.a]
+workspace = true
+features = ["base", "test-support"]
+default-features = true
+"#;
+    let out_sub = sanitize_member_manifest(subtables);
+    let parsed_sub: toml_edit::DocumentMut = out_sub.parse().expect("valid TOML output");
+    let a_sub = parsed_sub["dependencies"]["a"].as_table_like().unwrap();
+    let feats_sub: Vec<&str> = a_sub
+        .get("features")
+        .and_then(toml_edit::Item::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(toml_edit::Value::as_str)
+        .collect();
+    assert_eq!(feats_sub, vec!["base", "test-support"]);
+    assert_eq!(
+        a_sub
+            .get("default-features")
+            .and_then(toml_edit::Item::as_bool),
+        Some(true)
+    );
+
+    // 3. Renamed `package = "..."` alias preserves alias key and merges features.
+    let renamed = r#"[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies]
+alias_a = { package = "a", path = "../a" }
+
+[dev-dependencies]
+alias_a = { package = "a", path = "../a", features = ["test-support"] }
+"#;
+    let out_ren = sanitize_member_manifest(renamed);
+    let parsed_ren: toml_edit::DocumentMut = out_ren.parse().expect("valid TOML output");
+    let a_ren = parsed_ren["dependencies"]["alias_a"].as_table_like().unwrap();
+    assert_eq!(a_ren.get("package").and_then(toml_edit::Item::as_str), Some("a"));
+    let feats_ren: Vec<&str> = a_ren
+        .get("features")
+        .and_then(toml_edit::Item::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(toml_edit::Value::as_str)
+        .collect();
+    assert_eq!(feats_ren, vec!["test-support"]);
+
+    // 4. Optional normal dependency promoted by dev-dependency fails closed.
+    let opt_conflict = r#"[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies]
+a = { path = "../a", optional = true }
+
+[dev-dependencies]
+a = { path = "../a", features = ["test-support"] }
+"#;
+    let err = sanitize_member_manifest_with_dev_deps(opt_conflict, &BTreeSet::new())
+        .expect_err("optional normal dep promoted by dev-dep must fail closed");
+    assert!(err.contains("optional"), "{err}");
+
+    // 5. Conflicting `package` names on the same alias fail closed.
+    let pkg_conflict = r#"[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies]
+a = { package = "real_a", path = "../a" }
+
+[dev-dependencies]
+a = { package = "other_a", path = "../other" }
+"#;
+    let err2 = sanitize_member_manifest_with_dev_deps(pkg_conflict, &BTreeSet::new())
+        .expect_err("conflicting package names must fail closed");
+    assert!(err2.contains("conflicting `package`"), "{err2}");
 }
