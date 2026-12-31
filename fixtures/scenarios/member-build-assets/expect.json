@@ -1,0 +1,5 @@
+{
+  "hot_runner_ready": true,
+  "test_mode": "daemon-callgraph-scoped",
+  "expect_no_fallback": true
+}

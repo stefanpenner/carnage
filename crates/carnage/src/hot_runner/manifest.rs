@@ -380,55 +380,144 @@ pub(super) fn extract_root_workspace_resolver_toml(raw: &str) -> &'static str {
     let Ok(doc) = DocumentMut::from_str(raw) else {
         return "2";
     };
-    match doc
+    if let Some(res) = doc
         .get("workspace")
         .and_then(Item::as_table_like)
         .and_then(|ws| ws.get("resolver"))
         .and_then(Item::as_str)
     {
-        Some("1") => "1",
-        Some("3") => "3",
-        _ => "2",
+        return match res {
+            "1" => "1",
+            "3" => "3",
+            _ => "2",
+        };
     }
+    if doc
+        .get("package")
+        .and_then(Item::as_table_like)
+        .and_then(|pkg| pkg.get("edition"))
+        .and_then(Item::as_str)
+        == Some("2024")
+    {
+        return "3";
+    }
+    "2"
 }
 
-pub(super) fn extract_root_workspace_sections_toml(
-    raw: &str,
-    rewrite: &dyn Fn(&str) -> Option<String>,
-) -> String {
-    let Ok(src_doc) = DocumentMut::from_str(raw) else {
-        return String::new();
+/// Build `shadow_ws/Cargo.toml`:
+/// - If `root_pkg_sanitized` is `Some`, keeps the root `[package]` at the shadow workspace root
+///   and merges `[workspace]` + inheritable workspace sections + shadow dev profiles into it.
+/// - If `root_pkg_sanitized` is `None` (virtual workspace or bin-only root package), builds a
+///   virtual `[workspace]` manifest with the same inheritable sections and shadow dev profiles.
+pub(super) fn build_shadow_root_manifest(
+    real_root_raw: &str,
+    root_pkg_sanitized: Option<&str>,
+    member_rel_paths: &[String],
+    rewrite_path: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let resolver = extract_root_workspace_resolver_toml(real_root_raw);
+    let mut doc = if let Some(sanitized_root) = root_pkg_sanitized {
+        DocumentMut::from_str(sanitized_root)
+            .map_err(|e| format!("parse sanitized root Cargo.toml: {e}"))?
+    } else {
+        DocumentMut::new()
     };
-    let mut out_doc = DocumentMut::new();
-    if let Some(ws) = src_doc.get("workspace").and_then(Item::as_table_like) {
-        let mut ws_out = Table::new();
-        ws_out.set_implicit(true);
-        for key in ["package", "dependencies", "lints", "metadata"] {
-            if let Some(item) = ws.get(key) {
-                let mut cloned = item.clone();
-                if key == "dependencies"
-                    && let Some(tbl) = cloned.as_table_like_mut()
-                {
-                    rewrite_dep_table_paths(tbl, rewrite);
-                }
-                ws_out.insert(key, cloned);
-            }
-        }
-        if !ws_out.is_empty() {
-            out_doc.insert("workspace", Item::Table(ws_out));
-        }
+
+    let mut ws_tbl = Table::new();
+    ws_tbl.insert("resolver", Item::Value(Value::from(resolver)));
+    let mut members_arr = Array::new();
+    for m in member_rel_paths {
+        members_arr.push(m.as_str());
     }
-    if let Some(patch) = src_doc.get("patch") {
-        let mut cloned = patch.clone();
-        if let Some(patch_tbl) = cloned.as_table_like_mut() {
-            let pkeys: Vec<String> = patch_tbl.iter().map(|(k, _)| k.to_string()).collect();
-            for pk in pkeys {
-                if let Some(reg_tbl) = patch_tbl.get_mut(&pk).and_then(Item::as_table_like_mut) {
-                    rewrite_dep_table_paths(reg_tbl, rewrite);
+    ws_tbl.insert("members", Item::Value(Value::Array(members_arr)));
+
+    if let Ok(src_doc) = DocumentMut::from_str(real_root_raw) {
+        if let Some(src_ws) = src_doc.get("workspace").and_then(Item::as_table_like) {
+            for key in ["package", "dependencies", "lints", "metadata"] {
+                if let Some(item) = src_ws.get(key) {
+                    let mut cloned = item.clone();
+                    if key == "dependencies"
+                        && let Some(tbl) = cloned.as_table_like_mut()
+                    {
+                        rewrite_dep_table_paths(tbl, rewrite_path);
+                    }
+                    ws_tbl.insert(key, cloned);
                 }
             }
         }
-        out_doc.insert("patch", cloned);
+        if let Some(patch) = src_doc.get("patch") {
+            let mut cloned = patch.clone();
+            if let Some(patch_tbl) = cloned.as_table_like_mut() {
+                let pkeys: Vec<String> = patch_tbl.iter().map(|(k, _)| k.to_string()).collect();
+                for pk in pkeys {
+                    if let Some(reg_tbl) = patch_tbl.get_mut(&pk).and_then(Item::as_table_like_mut)
+                    {
+                        rewrite_dep_table_paths(reg_tbl, rewrite_path);
+                    }
+                }
+            }
+            doc.insert("patch", cloned);
+        }
     }
-    out_doc.to_string()
+    doc.insert("workspace", Item::Table(ws_tbl));
+
+    // Apply shadow profile split: `-O1` for workspace crates, `-O2` for third-party deps.
+    let mut profile_tbl = Table::new();
+    profile_tbl.set_implicit(true);
+    let mut dev_tbl = Table::new();
+    dev_tbl.insert("opt-level", Item::Value(Value::from(1)));
+    let mut pkg_tbl = Table::new();
+    pkg_tbl.set_implicit(true);
+    let mut star_tbl = Table::new();
+    star_tbl.insert("opt-level", Item::Value(Value::from(2)));
+    pkg_tbl.insert("*", Item::Table(star_tbl));
+    dev_tbl.insert("package", Item::Table(pkg_tbl));
+    profile_tbl.insert("dev", Item::Table(dev_tbl));
+    doc.insert("profile", Item::Table(profile_tbl));
+
+    Ok(doc.to_string())
+}
+
+/// Add `.carnage-generated/__carnage_patch` to `[workspace].members` and set
+/// `[profile.dev.package.__carnage_patch] opt-level = 0` via structured TOML editing.
+pub(super) fn add_patch_member_to_workspace_toml(
+    raw: &str,
+    patch_member_rel: &str,
+) -> Result<String, String> {
+    let mut doc =
+        DocumentMut::from_str(raw).map_err(|e| format!("parse shadow Cargo.toml: {e}"))?;
+    if let Some(members) = doc
+        .get_mut("workspace")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|ws| ws.get_mut("members"))
+        .and_then(Item::as_array_mut)
+    {
+        let already = members
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|m| m == patch_member_rel);
+        if !already {
+            members.push(patch_member_rel);
+        }
+    }
+    if let Some(dev_tbl) = doc
+        .get_mut("profile")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|p| p.get_mut("dev"))
+        .and_then(Item::as_table_like_mut)
+    {
+        if !dev_tbl.contains_key("package") {
+            let mut pkg_tbl = Table::new();
+            pkg_tbl.set_implicit(true);
+            dev_tbl.insert("package", Item::Table(pkg_tbl));
+        }
+        if let Some(pkg_tbl) = dev_tbl.get_mut("package").and_then(Item::as_table_like_mut)
+            && !pkg_tbl.contains_key("__carnage_patch")
+        {
+            let mut patch_prof = Table::new();
+            patch_prof.insert("opt-level", Item::Value(Value::from(0)));
+            pkg_tbl.insert("__carnage_patch", Item::Table(patch_prof));
+        }
+    }
+    Ok(doc.to_string())
 }

@@ -14,10 +14,10 @@ use bridge::{
 };
 mod manifest;
 use manifest::{
-    cargo_config_defines_rustflags, extract_root_workspace_resolver_toml,
-    extract_root_workspace_sections_toml, manifest_is_proc_macro_or_non_rust_lib,
-    rewrite_member_dep_paths_toml, sanitize_member_manifest_with_dev_deps,
-    toml_sets_dev_codegen_non_llvm, toml_sets_dev_panic_abort,
+    add_patch_member_to_workspace_toml, build_shadow_root_manifest, cargo_config_defines_rustflags,
+    manifest_is_proc_macro_or_non_rust_lib, rewrite_member_dep_paths_toml,
+    sanitize_member_manifest_with_dev_deps, toml_sets_dev_codegen_non_llvm,
+    toml_sets_dev_panic_abort,
 };
 mod worker;
 use worker::HotWorkerClient;
@@ -332,11 +332,17 @@ impl ResolvedToolchain {
     }
 }
 
-/// Single owner for shadow workspace toolchain, flags, build key, and Cargo command construction.
+const SHADOW_GENERATED_DIR: &str = ".carnage-generated";
+
+/// Single owner for shadow workspace toolchain, mirrored layout, flags, build key, and Cargo
+/// command construction.
 #[derive(Debug, Clone)]
 struct ShadowPlan {
     workspace_root: PathBuf,
+    canon_workspace_root: PathBuf,
+    #[allow(dead_code)]
     shadow_root: PathBuf,
+    shadow_ws_root: PathBuf,
     shadow_target: PathBuf,
     toolchain: ResolvedToolchain,
     encoded_rustflags: String,
@@ -361,7 +367,10 @@ impl ShadowPlan {
             );
         }
         let toolchain = ResolvedToolchain::resolve(&state.root)?;
-        let remap_args = shadow_remap_args(state, &shadow_root);
+        let shadow_ws_root = shadow_root.join("ws");
+        let canon_workspace_root =
+            fs::canonicalize(&state.root).unwrap_or_else(|_| state.root.clone());
+        let remap_args = shadow_remap_args(&state.root, &canon_workspace_root, &shadow_ws_root);
         let existing_rf = std::env::var("RUSTFLAGS").ok();
         let existing_enc = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
         let base_flags = build_shadow_rustflags(existing_rf.as_deref(), existing_enc.as_deref())?;
@@ -373,7 +382,7 @@ impl ShadowPlan {
         hasher.update(b"\0");
         hasher.update(encoded_rustflags.as_bytes());
         hasher.update(b"\0");
-        hasher.update(shadow_root.to_string_lossy().as_bytes());
+        hasher.update(shadow_ws_root.to_string_lossy().as_bytes());
         let build_key = hasher.finalize().to_hex()[..16].to_string();
 
         let shadow_target = shadow_root.join("target");
@@ -381,7 +390,9 @@ impl ShadowPlan {
         let patch_inc_dir = shadow_target.join(format!("patch_inc_{build_key}"));
         Ok(Self {
             workspace_root: state.root.clone(),
+            canon_workspace_root,
             shadow_root,
+            shadow_ws_root,
             shadow_target,
             toolchain,
             encoded_rustflags,
@@ -389,6 +400,42 @@ impl ShadowPlan {
             capture_dir,
             patch_inc_dir,
         })
+    }
+
+    /// Map a real crate `manifest_dir` to its workspace-relative directory inside `shadow_ws_root`.
+    /// Root packages map to `""`, in-tree members map to their original relative path (e.g. `crates/a`),
+    /// and out-of-tree members map to `.carnage-generated/ext/<crate_name>`.
+    fn crate_rel_dir(&self, manifest_dir: &Path, crate_name: &str) -> PathBuf {
+        let canon_manifest =
+            fs::canonicalize(manifest_dir).unwrap_or_else(|_| manifest_dir.to_path_buf());
+        if let Ok(rel) = canon_manifest
+            .strip_prefix(&self.canon_workspace_root)
+            .or_else(|_| manifest_dir.strip_prefix(&self.workspace_root))
+        {
+            rel.to_path_buf()
+        } else {
+            PathBuf::from(SHADOW_GENERATED_DIR)
+                .join("ext")
+                .join(crate_name)
+        }
+    }
+
+    fn crate_shadow_dir(&self, manifest_dir: &Path, crate_name: &str) -> PathBuf {
+        let rel = self.crate_rel_dir(manifest_dir, crate_name);
+        if rel.as_os_str().is_empty() {
+            self.shadow_ws_root.clone()
+        } else {
+            self.shadow_ws_root.join(rel)
+        }
+    }
+
+    /// Path from `.carnage-generated/<harness_or_patch>/` to a crate at `rel`.
+    fn path_from_generated_crate(rel: &Path) -> String {
+        if rel.as_os_str().is_empty() {
+            "../..".to_string()
+        } else {
+            format!("../../{}", rel.to_string_lossy().replace('\\', "/"))
+        }
     }
 
     fn sync_target_stamp(&self) {
@@ -434,7 +481,7 @@ impl ShadowPlan {
         cmd.current_dir(&self.workspace_root)
             .arg("build")
             .arg("--manifest-path")
-            .arg(self.shadow_root.join("Cargo.toml"))
+            .arg(self.shadow_ws_root.join("Cargo.toml"))
             .args(["-p", pkg])
             .args(extra_args);
         for flag in crate::check::cargo_lock_offline_flags(&self.workspace_root) {
@@ -488,49 +535,28 @@ fn push_remap_arg(args: &mut Vec<String>, buf: &mut String, from: &str, to: &str
     args.push(buf.clone());
 }
 
-fn shadow_remap_args(state: &WorkspaceState, shadow_root: &Path) -> Vec<String> {
-    let mut args = Vec::with_capacity(state.crates.len() * 3);
+fn shadow_remap_args(
+    workspace_root: &Path,
+    canon_workspace_root: &Path,
+    shadow_ws_root: &Path,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(2);
     let mut buf = String::with_capacity(128);
-    let mut from_buf = String::with_capacity(128);
-    let mut to_buf = String::with_capacity(128);
-    let canon_root = fs::canonicalize(&state.root).unwrap_or_else(|_| state.root.clone());
-    let canon_shadow = fs::canonicalize(shadow_root).unwrap_or_else(|_| shadow_root.to_path_buf());
-    for (crate_name, cinfo) in &state.crates {
-        if cinfo.is_bin_only {
-            continue;
-        }
-        let canon_manifest =
-            fs::canonicalize(&cinfo.manifest_dir).unwrap_or_else(|_| cinfo.manifest_dir.clone());
-        let rel_real = canon_manifest
-            .strip_prefix(&canon_root)
-            .or_else(|_| cinfo.manifest_dir.strip_prefix(&state.root))
-            .ok();
-        if let Some(rel) = rel_real {
-            from_buf.clear();
-            to_buf.clear();
-            if rel.as_os_str().is_empty() {
-                let _ = write!(from_buf, "crates/{crate_name}/");
-            } else {
-                let _ = write!(from_buf, "crates/{crate_name}");
-                let _ = write!(to_buf, "{}", rel.display());
-            }
-            push_remap_arg(&mut args, &mut buf, &from_buf, &to_buf);
-        }
-        let abs_shadow = shadow_root.join("crates").join(crate_name);
-        from_buf.clear();
-        to_buf.clear();
-        let _ = write!(from_buf, "{}", abs_shadow.display());
-        let _ = write!(to_buf, "{}", cinfo.manifest_dir.display());
-        push_remap_arg(&mut args, &mut buf, &from_buf, &to_buf);
-
-        let canon_abs_shadow = canon_shadow.join("crates").join(crate_name);
-        if canon_abs_shadow != abs_shadow {
-            from_buf.clear();
-            to_buf.clear();
-            let _ = write!(from_buf, "{}", canon_abs_shadow.display());
-            let _ = write!(to_buf, "{}", canon_manifest.display());
-            push_remap_arg(&mut args, &mut buf, &from_buf, &to_buf);
-        }
+    push_remap_arg(
+        &mut args,
+        &mut buf,
+        &shadow_ws_root.display().to_string(),
+        &workspace_root.display().to_string(),
+    );
+    let canon_shadow_ws =
+        fs::canonicalize(shadow_ws_root).unwrap_or_else(|_| shadow_ws_root.to_path_buf());
+    if canon_shadow_ws != shadow_ws_root {
+        push_remap_arg(
+            &mut args,
+            &mut buf,
+            &canon_shadow_ws.display().to_string(),
+            &canon_workspace_root.display().to_string(),
+        );
     }
     args
 }
@@ -575,27 +601,118 @@ pub struct HotRunner {
     pub registered_tests: BTreeSet<String>,
 }
 
-/// Recursively copy non-`.rs` asset files (e.g. `flags.json` for `include_str!`) from `src_dir`
-/// into `dst_src_dir`, preserving subdirectory structure.
-fn copy_src_assets(src_dir: &Path, dst_src_dir: &Path) {
-    let Ok(entries) = fs::read_dir(src_dir) else {
+fn remove_path_any(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
+    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn is_skipped_mirror_entry(name: &str, is_root: bool) -> bool {
+    matches!(
+        name,
+        "target" | ".git" | ".carnage" | ".brs" | SHADOW_GENERATED_DIR
+    ) || (is_root && (name == "local" || name.starts_with("bazel-")))
+}
+
+/// Mirror untouched workspace directories and non-source assets into `shadow_dir` at the exact
+/// original relative paths:
+/// - Directories in `owned_dirs` are created as real directories and traversed recursively so
+///   HotRunner never writes instrumented sources or manifests through a symlink into the real repo.
+/// - Untouched sibling directories (e.g. `assets/`, `templates/`, `third_party/`, `shared/`) are
+///   CoW-cloned in O(1) via APFS `clonefile` on macOS, or symlinked in O(1) on non-CoW filesystems
+///   such as Linux `ext4` (zero byte copies).
+/// - Regular files outside `owned_files` (e.g. `README.md`, `build.rs`, `src/flags.json`) are
+///   synced with byte comparison to preserve incremental mtimes.
+/// - Stale entries that disappeared from `real_dir` are pruned.
+fn mirror_workspace_assets(
+    real_dir: &Path,
+    shadow_dir: &Path,
+    owned_dirs: &BTreeSet<PathBuf>,
+    owned_files: &BTreeSet<PathBuf>,
+    is_root: bool,
+) {
+    let _ = fs::create_dir_all(shadow_dir);
+    let Ok(entries) = fs::read_dir(real_dir) else {
+        return;
+    };
+
+    let mut present_names: BTreeSet<std::ffi::OsString> = BTreeSet::new();
     for entry in entries.flatten() {
-        let path = entry.path();
         let name = entry.file_name();
-        if matches!(
-            name.to_string_lossy().as_ref(),
-            "Cargo.toml" | "Cargo.lock" | "target" | ".git" | ".carnage"
-        ) {
+        let name_str = name.to_string_lossy();
+        if is_skipped_mirror_entry(&name_str, is_root) {
             continue;
         }
-        let dst = dst_src_dir.join(&name);
-        if path.is_dir() {
-            let _ = fs::create_dir_all(&dst);
-            copy_src_assets(&path, &dst);
-        } else if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-            let _ = fs::copy(&path, &dst);
+        present_names.insert(name.clone());
+
+        let real_path = entry.path();
+        let canon_real = fs::canonicalize(&real_path).unwrap_or_else(|_| real_path.clone());
+        let shadow_path = shadow_dir.join(&name);
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+
+        if ft.is_dir() {
+            if owned_dirs.contains(&canon_real) {
+                // Ensure `shadow_path` is a real directory (not a stale symlink from an earlier layout).
+                if fs::symlink_metadata(&shadow_path)
+                    .is_ok_and(|m| m.file_type().is_symlink() || !m.file_type().is_dir())
+                {
+                    remove_path_any(&shadow_path);
+                }
+                mirror_workspace_assets(&real_path, &shadow_path, owned_dirs, owned_files, false);
+            } else {
+                // Untouched asset/data directory: refresh O(1) CoW clone (macOS APFS) or symlink (ext4).
+                remove_path_any(&shadow_path);
+                if !crate::seed::try_cow_clone_dir(&real_path, &shadow_path) {
+                    #[cfg(unix)]
+                    {
+                        let _ = std::os::unix::fs::symlink(&real_path, &shadow_path);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = crate::seed::os::clone_tree(&real_path, &shadow_path);
+                    }
+                }
+            }
+        } else if ft.is_file() || ft.is_symlink() {
+            if owned_files.contains(&canon_real) {
+                continue;
+            }
+            if is_root && matches!(name_str.as_ref(), "Cargo.toml" | "Cargo.lock") {
+                continue;
+            }
+            if name_str == "Cargo.toml" && owned_dirs.contains(&fs::canonicalize(real_dir).unwrap_or_else(|_| real_dir.to_path_buf())) {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&real_path) {
+                let unchanged = fs::read(&shadow_path).ok().as_deref() == Some(bytes.as_slice());
+                if !unchanged {
+                    remove_path_any(&shadow_path);
+                    let _ = fs::write(&shadow_path, bytes);
+                }
+            }
+        }
+    }
+
+    // Prune stale mirrored entries that no longer exist in `real_dir`.
+    if let Ok(shadow_entries) = fs::read_dir(shadow_dir) {
+        for entry in shadow_entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == SHADOW_GENERATED_DIR
+                || (is_root && matches!(name_str.as_ref(), "Cargo.toml" | "Cargo.lock"))
+            {
+                continue;
+            }
+            if !present_names.contains(&name) {
+                remove_path_any(&entry.path());
+            }
         }
     }
 }
@@ -605,68 +722,41 @@ fn sanitize_member_manifest(raw: &str) -> String {
     sanitize_member_manifest_with_dev_deps(raw, &BTreeSet::new()).unwrap()
 }
 
-fn extract_root_workspace_resolver(root: &Path) -> &'static str {
-    let Ok(raw) = fs::read_to_string(root.join("Cargo.toml")) else {
-        return "2";
-    };
-    extract_root_workspace_resolver_toml(&raw)
-}
-
-/// Rewrite relative `path = "..."` dependency entries in a shadow member manifest so
-/// workspace members resolve to `../<member>` (even when the real member lives at workspace root)
-/// and external relative paths resolve to their canonical absolute paths.
-fn rewrite_member_dep_paths(
+/// Rewrite ONLY external relative `path = "..."` entries that escape `workspace_root` (or when
+/// a member itself was placed out-of-tree under `.carnage-generated/ext/`). In-tree relative paths
+/// stay intact because the shadow workspace preserves the real workspace topology 1:1.
+fn rewrite_external_dep_paths(
     raw: &str,
     manifest_dir: &Path,
+    plan: &ShadowPlan,
     state: &WorkspaceState,
 ) -> Result<String, String> {
-    let member_dirs: Vec<(PathBuf, String)> = state
+    let member_dirs: Vec<(PathBuf, PathBuf)> = state
         .crates
         .iter()
         .map(|(name, info)| {
-            let dir = fs::canonicalize(&info.manifest_dir)
+            let canon = fs::canonicalize(&info.manifest_dir)
                 .unwrap_or_else(|_| info.manifest_dir.clone());
-            (dir, format!("../{name}"))
+            let shadow = plan.crate_shadow_dir(&info.manifest_dir, name);
+            (canon, shadow)
         })
         .collect();
+    let in_tree_member = fs::canonicalize(manifest_dir)
+        .unwrap_or_else(|_| manifest_dir.to_path_buf())
+        .starts_with(&plan.canon_workspace_root);
+
     rewrite_member_dep_paths_toml(raw, &|rel_path| {
         if Path::new(rel_path).is_absolute() {
             return None;
         }
         let resolved = fs::canonicalize(manifest_dir.join(rel_path))
             .unwrap_or_else(|_| manifest_dir.join(rel_path));
-        if let Some((_, shadow_rel)) = member_dirs.iter().find(|(dir, _)| *dir == resolved) {
-            Some(shadow_rel.clone())
-        } else {
-            Some(resolved.to_string_lossy().into_owned())
-        }
-    })
-}
-
-/// Extract `[workspace.package]`, `[workspace.dependencies]`, `[workspace.lints]`,
-/// `[workspace.metadata]`, and `[patch.*]` sections from the real root `Cargo.toml`.
-fn extract_root_workspace_sections(root: &Path, state: &WorkspaceState) -> String {
-    let Ok(raw) = fs::read_to_string(root.join("Cargo.toml")) else {
-        return String::new();
-    };
-    let member_dirs: Vec<(PathBuf, String)> = state
-        .crates
-        .iter()
-        .filter(|(_, info)| !info.is_bin_only)
-        .map(|(name, info)| {
-            let dir = fs::canonicalize(&info.manifest_dir)
-                .unwrap_or_else(|_| info.manifest_dir.clone());
-            (dir, format!("crates/{name}"))
-        })
-        .collect();
-    extract_root_workspace_sections_toml(&raw, &|rel_path| {
-        if Path::new(rel_path).is_absolute() {
+        if in_tree_member && resolved.starts_with(&plan.canon_workspace_root) {
+            // Same relative topology inside `shadow_ws_root`: no rewrite needed.
             return None;
         }
-        let resolved = fs::canonicalize(root.join(rel_path))
-            .unwrap_or_else(|_| root.join(rel_path));
-        if let Some((_, shadow_rel)) = member_dirs.iter().find(|(dir, _)| *dir == resolved) {
-            Some(shadow_rel.clone())
+        if let Some((_, shadow_target)) = member_dirs.iter().find(|(dir, _)| *dir == resolved) {
+            Some(shadow_target.to_string_lossy().into_owned())
         } else {
             Some(resolved.to_string_lossy().into_owned())
         }
@@ -740,10 +830,11 @@ impl HotRunner {
     pub fn build_and_load(state: &WorkspaceState) -> Result<Self, String> {
         let shadow_root = crate::workspace::ensure_cache_dir(&state.root)?.join("hot_runner");
         let plan = ShadowPlan::resolve(state, shadow_root.clone())?;
-        let crates_dir = shadow_root.join("crates");
-        fs::create_dir_all(&crates_dir).map_err(|e| format!("create hot_runner dir: {e}"))?;
+        let shadow_ws = &plan.shadow_ws_root;
+        let generated_dir = shadow_ws.join(SHADOW_GENERATED_DIR);
+        fs::create_dir_all(&generated_dir).map_err(|e| format!("create shadow generated dir: {e}"))?;
 
-        let mut member_paths = Vec::new();
+        let mut member_rel_paths: Vec<String> = Vec::new();
         let mut harness_deps = Vec::new();
         let mut harness_patch_dispatches = Vec::new();
         let mut harness_has_patch_dispatches = Vec::new();
@@ -754,11 +845,62 @@ impl HotRunner {
         let mut patchable_abis = BTreeMap::new();
         let mut registered_tests = BTreeSet::new();
 
+        // Collect every directory and file owned by HotRunner (manifests + instrumented `.rs` files)
+        // so `mirror_workspace_assets` creates real directories along every ancestor path and never
+        // writes through a symlink into the real workspace.
+        let mut owned_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut owned_files: BTreeSet<PathBuf> = BTreeSet::new();
+        owned_dirs.insert(plan.canon_workspace_root.clone());
+        let mut mark_owned_dir = |dir: &Path| {
+            let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            let mut cur = canon.as_path();
+            while cur.starts_with(&plan.canon_workspace_root) {
+                if !owned_dirs.insert(cur.to_path_buf()) {
+                    break;
+                }
+                let Some(p) = cur.parent() else {
+                    break;
+                };
+                cur = p;
+            }
+        };
+        for cinfo in state.crates.values() {
+            if cinfo.is_bin_only {
+                continue;
+            }
+            mark_owned_dir(&cinfo.manifest_dir);
+            if let Some(p) = cinfo.src_root.parent() {
+                mark_owned_dir(p);
+            }
+            for rs in &cinfo.rs_files {
+                if !cinfo.is_integration_test_file(rs) {
+                    if let Some(p) = rs.parent() {
+                        mark_owned_dir(p);
+                    }
+                    owned_files.insert(fs::canonicalize(rs).unwrap_or_else(|_| rs.clone()));
+                }
+            }
+            let manifest_file = cinfo.manifest_dir.join("Cargo.toml");
+            owned_files
+                .insert(fs::canonicalize(&manifest_file).unwrap_or(manifest_file));
+        }
+
+        // Mirror untouched workspace directories (CoW on APFS, symlink on ext4) and sibling assets
+        // BEFORE writing instrumented sources and sanitized manifests.
+        mirror_workspace_assets(
+            &state.root,
+            shadow_ws,
+            &owned_dirs,
+            &owned_files,
+            true,
+        );
+
         // Compute workspace crate purity graphs in topological order (deps before dependents)
         // so upstream workspace impure symbols propagate soundly across crate boundaries.
         let ordered_crates = topo_order_crates(state);
         let mut crate_purities: BTreeMap<String, CratePurityGraph> = BTreeMap::new();
         let mut crate_upstream_impure: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut root_pkg_sanitized: Option<String> = None;
 
         for crate_name in &ordered_crates {
             let Some(cinfo) = state.crates.get(crate_name) else {
@@ -767,12 +909,13 @@ impl HotRunner {
             if cinfo.is_bin_only {
                 continue;
             }
-            let rel_crate_dir = format!("crates/{crate_name}");
-            let dst_crate_dir = shadow_root.join(&rel_crate_dir);
+            let rel_crate_dir = plan.crate_rel_dir(&cinfo.manifest_dir, crate_name);
+            let is_root_pkg = rel_crate_dir.as_os_str().is_empty();
+            let dst_crate_dir = plan.crate_shadow_dir(&cinfo.manifest_dir, crate_name);
             let dst_src_dir = dst_crate_dir.join("src");
             fs::create_dir_all(&dst_src_dir).map_err(|e| format!("create shadow src: {e}"))?;
 
-            // Copy & sanitize Cargo.toml (strip non-lib targets, merge non-cyclic dev-dependencies)
+            // Sanitize Cargo.toml (strip non-lib targets, merge non-cyclic dev-dependencies).
             let mut cyclic_deps = BTreeSet::new();
             cyclic_deps.insert(crate_name.clone());
             let mut stack = vec![crate_name.clone()];
@@ -784,26 +927,33 @@ impl HotRunner {
                 }
             }
             let src_toml = cinfo.manifest_dir.join("Cargo.toml");
-            let dst_toml = dst_crate_dir.join("Cargo.toml");
             let raw_toml = fs::read_to_string(&src_toml)
                 .map_err(|e| format!("read {}: {e}", src_toml.display()))?;
             let sanitized = sanitize_member_manifest_with_dev_deps(&raw_toml, &cyclic_deps)?;
-            let rewritten = rewrite_member_dep_paths(&sanitized, &cinfo.manifest_dir, state)?;
-            fs::write(&dst_toml, rewritten)
-                .map_err(|e| format!("write {}: {e}", dst_toml.display()))?;
-
-            // Copy build script(s) if the crate uses a build script (default or custom `build = "..."`).
-            let src_build_rs = cinfo.manifest_dir.join("build.rs");
-            if src_build_rs.is_file() {
-                let _ = fs::copy(&src_build_rs, dst_crate_dir.join("build.rs"));
+            let rewritten = rewrite_external_dep_paths(&sanitized, &cinfo.manifest_dir, &plan, state)?;
+            if is_root_pkg {
+                root_pkg_sanitized = Some(rewritten);
+            } else {
+                write_if_changed(&dst_crate_dir.join("Cargo.toml"), &rewritten)?;
             }
-            for bs in &cinfo.build_script_paths {
-                if let Ok(rel) = bs.strip_prefix(&cinfo.manifest_dir) {
-                    let dst_bs = dst_crate_dir.join(rel);
-                    if let Some(parent) = dst_bs.parent() {
-                        let _ = fs::create_dir_all(parent);
+
+            // Copy build script(s) for any out-of-tree crate not covered by workspace mirroring.
+            if !fs::canonicalize(&cinfo.manifest_dir)
+                .unwrap_or_else(|_| cinfo.manifest_dir.clone())
+                .starts_with(&plan.canon_workspace_root)
+            {
+                let src_build_rs = cinfo.manifest_dir.join("build.rs");
+                if src_build_rs.is_file() {
+                    let _ = fs::copy(&src_build_rs, dst_crate_dir.join("build.rs"));
+                }
+                for bs in &cinfo.build_script_paths {
+                    if let Ok(rel) = bs.strip_prefix(&cinfo.manifest_dir) {
+                        let dst_bs = dst_crate_dir.join(rel);
+                        if let Some(parent) = dst_bs.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::copy(bs, dst_bs);
                     }
-                    let _ = fs::copy(bs, dst_bs);
                 }
             }
 
@@ -817,8 +967,6 @@ impl HotRunner {
             if let Some(parent) = dst_lib_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let src_dir = cinfo.src_root.parent().unwrap_or(&cinfo.manifest_dir);
-            let dst_lib_dir = dst_lib_path.parent().unwrap_or(&dst_src_dir);
 
             let mut upstream_impure = BTreeSet::new();
             for dep in &cinfo.deps {
@@ -837,11 +985,10 @@ impl HotRunner {
             if is_non_linkable_lib {
                 let lib_src = fs::read_to_string(&cinfo.src_root)
                     .map_err(|e| format!("read {}: {e}", cinfo.src_root.display()))?;
-                fs::write(&dst_lib_path, lib_src)
-                    .map_err(|e| format!("write shadow {}: {e}", dst_lib_path.display()))?;
+                write_if_changed(&dst_lib_path, &lib_src)?;
                 for rs in &cinfo.rs_files {
-                    if rs != &cinfo.src_root {
-                        write_shadow_rs_file(rs, src_dir, dst_lib_dir, None)?;
+                    if rs != &cinfo.src_root && !cinfo.is_integration_test_file(rs) {
+                        write_shadow_rs_file(rs, &cinfo.manifest_dir, &dst_crate_dir, None)?;
                     }
                 }
             } else {
@@ -860,18 +1007,22 @@ impl HotRunner {
                     .files
                     .get(&canon_root)
                     .ok_or_else(|| format!("missing instrumented root for {crate_name}"))?;
-                fs::write(&dst_lib_path, root_out)
-                    .map_err(|e| format!("write shadow {}: {e}", dst_lib_path.display()))?;
+                write_if_changed(&dst_lib_path, root_out)?;
 
                 for rs in &cinfo.rs_files {
-                    if rs == &cinfo.src_root {
+                    if rs == &cinfo.src_root || cinfo.is_integration_test_file(rs) {
                         continue;
                     }
                     let canon_rs = fs::canonicalize(rs).unwrap_or_else(|_| rs.clone());
                     if let Some(transformed_sub) = instrumented.files.get(&canon_rs) {
-                        write_shadow_rs_file(rs, src_dir, dst_lib_dir, Some(transformed_sub))?;
+                        write_shadow_rs_file(
+                            rs,
+                            &cinfo.manifest_dir,
+                            &dst_crate_dir,
+                            Some(transformed_sub),
+                        )?;
                     } else {
-                        write_shadow_rs_file(rs, src_dir, dst_lib_dir, None)?;
+                        write_shadow_rs_file(rs, &cinfo.manifest_dir, &dst_crate_dir, None)?;
                     }
                 }
 
@@ -898,31 +1049,29 @@ impl HotRunner {
             }
             crate_purities.insert(crate_name.clone(), purity);
 
-            // Copy non-.rs assets (e.g. JSON/TOML/data files used by `include_str!` / `include_bytes!`).
-            copy_src_assets(src_dir, dst_lib_dir);
-
-            member_paths.push(format!("    \"{rel_crate_dir}\","));
+            if is_root_pkg {
+                member_rel_paths.push(".".to_string());
+            } else {
+                member_rel_paths.push(rel_crate_dir.to_string_lossy().replace('\\', "/"));
+            }
             if !is_non_linkable_lib {
-                harness_deps.push(format!("{crate_name} = {{ path = \"../{crate_name}\" }}"));
+                let dep_path = ShadowPlan::path_from_generated_crate(&rel_crate_dir);
+                harness_deps.push(format!("{crate_name} = {{ path = \"{dep_path}\" }}"));
             }
         }
 
-        // Remove stale legacy `__brs_*` shadow crates if present from older runs.
-        let _ = fs::remove_dir_all(crates_dir.join("__brs_harness"));
-        let _ = fs::remove_dir_all(crates_dir.join("__brs_patch"));
-
-        // Write __carnage_harness cdylib crate
-        let harness_dir = crates_dir.join("__carnage_harness");
+        // Write __carnage_harness cdylib crate under `.carnage-generated/__carnage_harness`.
+        let harness_rel = format!("{SHADOW_GENERATED_DIR}/__carnage_harness");
+        let harness_dir = shadow_ws.join(&harness_rel);
         let harness_src = harness_dir.join("src");
         fs::create_dir_all(&harness_src).map_err(|e| format!("create harness src: {e}"))?;
-        member_paths.push("    \"crates/__carnage_harness\",".to_string());
+        member_rel_paths.push(harness_rel);
 
         let harness_toml = format!(
             "[package]\nname = \"__carnage_harness\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[lints]\n\n[dependencies]\n{}\n",
             harness_deps.join("\n")
         );
-        fs::write(harness_dir.join("Cargo.toml"), harness_toml)
-            .map_err(|e| format!("write harness Cargo.toml: {e}"))?;
+        write_if_changed(&harness_dir.join("Cargo.toml"), &harness_toml)?;
 
         let harness_lib = format!(
             r#"use std::cell::Cell;
@@ -1048,28 +1197,33 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             expect_panic_dispatches = harness_expect_panic_dispatches.join("\n"),
             test_dispatches = harness_test_dispatches.join("\n"),
         );
-        fs::write(harness_src.join("lib.rs"), harness_lib)
-            .map_err(|e| format!("write harness lib.rs: {e}"))?;
+        write_if_changed(&harness_src.join("lib.rs"), &harness_lib)?;
 
-        let resolver = extract_root_workspace_resolver(&state.root);
-        let extra_ws_sections = extract_root_workspace_sections(&state.root, state);
-        let ws_toml = format!(
-            "[workspace]\nresolver = \"{resolver}\"\nmembers = [\n{}\n]\n\n[profile.dev]\nopt-level = 1\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n\n{}",
-            member_paths.join("\n"),
-            extra_ws_sections
-        );
-        fs::write(shadow_root.join("Cargo.toml"), ws_toml)
-            .map_err(|e| format!("write shadow Cargo.toml: {e}"))?;
+        let real_root_raw = fs::read_to_string(state.root.join("Cargo.toml")).unwrap_or_default();
+        let ws_toml = build_shadow_root_manifest(
+            &real_root_raw,
+            root_pkg_sanitized.as_deref(),
+            &member_rel_paths,
+            &|rel_path| {
+                if Path::new(rel_path).is_absolute() {
+                    return None;
+                }
+                let resolved = fs::canonicalize(state.root.join(rel_path))
+                    .unwrap_or_else(|_| state.root.join(rel_path));
+                if resolved.starts_with(&plan.canon_workspace_root) {
+                    None
+                } else {
+                    Some(resolved.to_string_lossy().into_owned())
+                }
+            },
+        )?;
+        write_if_changed(&shadow_ws.join("Cargo.toml"), &ws_toml)?;
 
         // Preserve Cargo.lock if present so dependency versions match the real workspace.
         let root_lock = state.root.join("Cargo.lock");
         if root_lock.exists() {
-            let _ = fs::copy(&root_lock, shadow_root.join("Cargo.lock"));
+            let _ = fs::copy(&root_lock, shadow_ws.join("Cargo.lock"));
         }
-
-        // Symlink non-member top-level workspace directories (e.g. `third_party/`) so
-        // `include_dir!("$CARGO_MANIFEST_DIR/../../third_party/...")` and similar macros resolve.
-        symlink_root_assets(&state.root, &shadow_root);
 
         let wrapper_exe = resolve_shadow_wrapper_exe();
         plan.sync_target_stamp();
@@ -1186,7 +1340,6 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             .crates
             .get(crate_name)
             .ok_or_else(|| format!("unknown crate {crate_name}"))?;
-        let src_dir = cinfo.src_root.parent().unwrap_or(&cinfo.manifest_dir);
         let parsed_files = load_and_parse_crate_files(cinfo)?;
         let empty_upstream = BTreeSet::new();
         let upstream_impure = self
@@ -1216,8 +1369,8 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         let shadows_scalar = crate::test_purity::file_shadows_scalar_primitives(target_parsed)
             || crate::test_purity::block_shadows_scalar_primitives(&resolved.item_fn.block);
 
-        let shadow_root = crate::workspace::ensure_cache_dir(&state.root)?.join("hot_runner");
-        let dst_crate_dir = shadow_root.join("crates").join(crate_name);
+        let rel_crate_dir = self.plan.crate_rel_dir(&cinfo.manifest_dir, crate_name);
+        let dst_crate_dir = self.plan.crate_shadow_dir(&cinfo.manifest_dir, crate_name);
         let dst_src_dir = dst_crate_dir.join("src");
         fs::create_dir_all(&dst_src_dir).map_err(|e| format!("create patch src: {e}"))?;
 
@@ -1293,7 +1446,6 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         if let Some(parent) = dst_lib_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let dst_lib_dir = dst_lib_path.parent().unwrap_or(&dst_src_dir);
 
         // Sync `.rs` files into the shadow crate only when contents change so `rustc`
         // preserves incremental green CGUs for every unchanged submodule. Shadow builds
@@ -1309,14 +1461,15 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             if *canon_path == canon_root {
                 write_if_changed(&dst_lib_path, &patched)?;
             } else {
-                write_shadow_rs_file(canon_path, src_dir, dst_lib_dir, Some(&patched))?;
+                write_shadow_rs_file(canon_path, &cinfo.manifest_dir, &dst_crate_dir, Some(&patched))?;
             }
         }
 
         let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
         let pid = std::process::id();
-        let unique_path = shadow_root
-            .join("target")
+        let unique_path = self
+            .plan
+            .shadow_target
             .join("debug")
             .join(format!("lib__carnage_patch_{pid}_{seq}.{ext}"));
 
@@ -1345,12 +1498,14 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         if !direct_ok {
             // Fallback when no shadow rustc capture is available (e.g. unit test without
             // sibling `carnage` wrapper binary): build via `__carnage_patch` Cargo wrapper.
-            let patch_crate_dir = shadow_root.join("crates").join("__carnage_patch");
+            let patch_rel = format!("{SHADOW_GENERATED_DIR}/__carnage_patch");
+            let patch_crate_dir = self.plan.shadow_ws_root.join(&patch_rel);
             let patch_src_dir = patch_crate_dir.join("src");
             fs::create_dir_all(&patch_src_dir)
                 .map_err(|e| format!("create __carnage_patch: {e}"))?;
+            let dep_path = ShadowPlan::path_from_generated_crate(&rel_crate_dir);
             let patch_toml = format!(
-                "[package]\nname = \"__carnage_patch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[lints]\n\n[dependencies]\n{crate_name} = {{ path = \"../{crate_name}\" }}\n"
+                "[package]\nname = \"__carnage_patch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[lints]\n\n[dependencies]\n{crate_name} = {{ path = \"{dep_path}\" }}\n"
             );
             write_if_changed(&patch_crate_dir.join("Cargo.toml"), &patch_toml)?;
             write_if_changed(
@@ -1358,20 +1513,11 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 &format!("pub use {}::{sym_name};\n", cinfo.lib_name),
             )?;
 
-            let ws_toml_path = shadow_root.join("Cargo.toml");
+            let ws_toml_path = self.plan.shadow_ws_root.join("Cargo.toml");
             let ws_toml = fs::read_to_string(&ws_toml_path)
                 .map_err(|e| format!("read shadow Cargo.toml: {e}"))?;
-            if !ws_toml.contains("\"crates/__carnage_patch\"") {
-                let mut updated = ws_toml.replace(
-                    "\"crates/__carnage_harness\",",
-                    "\"crates/__carnage_harness\",\n    \"crates/__carnage_patch\",",
-                );
-                if !updated.contains("[profile.dev.package.__carnage_patch]") {
-                    updated.push_str("\n[profile.dev.package.__carnage_patch]\nopt-level = 0\n");
-                }
-                fs::write(&ws_toml_path, updated)
-                    .map_err(|e| format!("update shadow Cargo.toml: {e}"))?;
-            }
+            let updated = add_patch_member_to_workspace_toml(&ws_toml, &patch_rel)?;
+            write_if_changed(&ws_toml_path, &updated)?;
 
             let wrapper_exe = resolve_shadow_wrapper_exe();
             let patch_opt0_cfg = format!("profile.dev.package.\"{crate_name}\".opt-level=0");
@@ -1908,17 +2054,18 @@ fn write_shadow_rs_file(
     override_contents: Option<&str>,
 ) -> Result<(), String> {
     let canon_src_dir = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
-    let rel_opt = rs
+    let canon_rs = fs::canonicalize(rs).unwrap_or_else(|_| rs.to_path_buf());
+    let rel = rs
         .strip_prefix(src_dir)
-        .or_else(|_| rs.strip_prefix(&canon_src_dir))
-        .ok();
-    let dst_file = if let Some(rel) = rel_opt {
-        dst_lib_dir.join(rel)
-    } else if let Some(fname) = rs.file_name() {
-        dst_lib_dir.join(fname)
-    } else {
-        return Ok(());
-    };
+        .or_else(|_| canon_rs.strip_prefix(&canon_src_dir))
+        .map_err(|_| {
+            format!(
+                "source file {} escapes crate source root {}; failing closed",
+                rs.display(),
+                src_dir.display()
+            )
+        })?;
+    let dst_file = dst_lib_dir.join(rel);
     if let Some(parent) = dst_file.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create shadow dir: {e}"))?;
     }
@@ -1985,38 +2132,6 @@ fn transform_crate_lib(
         .get(&virtual_root)
         .cloned()
         .ok_or_else(|| format!("missing transformed output for {crate_name}"))
-}
-
-/// Symlink non-member top-level workspace directories (e.g. `third_party/`) into the shadow
-/// workspace root so `include_dir!("$CARGO_MANIFEST_DIR/../../...")` resolves cleanly.
-fn symlink_root_assets(ws_root: &Path, shadow_root: &Path) {
-    let Ok(entries) = fs::read_dir(ws_root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if matches!(
-            name_str.as_ref(),
-            "target" | ".git" | ".carnage" | "local" | "Cargo.toml" | "Cargo.lock"
-        ) {
-            continue;
-        }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() {
-            continue;
-        }
-        let dst = shadow_root.join(&name);
-        if dst.symlink_metadata().is_ok() {
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            let _ = std::os::unix::fs::symlink(entry.path(), &dst);
-        }
-    }
 }
 
 #[cfg(test)]

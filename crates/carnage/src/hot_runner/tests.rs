@@ -68,22 +68,34 @@ block = { path = "third_party/block" }
 }
 
 #[test]
-fn copy_src_assets_preserves_nested_json_files() {
+fn mirror_workspace_assets_preserves_nested_json_and_prunes_stale_entries() {
     let base = std::env::temp_dir().join(format!("carnage_assets_{}", std::process::id()));
-    let src = base.join("src");
-    let dst = base.join("dst");
+    let ws = base.join("ws");
+    let shadow = base.join("shadow");
     let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(src.join("nested")).unwrap();
-    fs::create_dir_all(&dst).unwrap();
-    fs::write(src.join("flags.json"), "{}").unwrap();
-    fs::write(src.join("nested/data.txt"), "hello").unwrap();
-    fs::write(src.join("lib.rs"), "pub fn f() {}").unwrap();
+    fs::create_dir_all(ws.join("src/nested")).unwrap();
+    fs::write(ws.join("src/flags.json"), "{}").unwrap();
+    fs::write(ws.join("src/nested/data.txt"), "hello").unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn f() {}").unwrap();
+    fs::write(ws.join("README.md"), "# readme\n").unwrap();
 
-    copy_src_assets(&src, &dst);
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+    let canon_src = fs::canonicalize(ws.join("src")).unwrap();
+    let canon_lib = fs::canonicalize(ws.join("src/lib.rs")).unwrap();
+    let owned_dirs = BTreeSet::from([canon_ws, canon_src]);
+    let owned_files = BTreeSet::from([canon_lib]);
 
-    assert!(dst.join("flags.json").exists());
-    assert!(dst.join("nested/data.txt").exists());
-    assert!(!dst.join("lib.rs").exists());
+    mirror_workspace_assets(&ws, &shadow, &owned_dirs, &owned_files, true);
+
+    assert!(shadow.join("src/flags.json").exists());
+    assert!(shadow.join("src/nested/data.txt").exists());
+    assert!(shadow.join("README.md").exists());
+    assert!(!shadow.join("src/lib.rs").exists());
+
+    // Delete `README.md` and confirm stale mirrored entry is pruned on next mirror pass.
+    fs::remove_file(ws.join("README.md")).unwrap();
+    mirror_workspace_assets(&ws, &shadow, &owned_dirs, &owned_files, true);
+    assert!(!shadow.join("README.md").exists());
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -181,9 +193,9 @@ fn reads_cfg_test_field() {
 }
 
 #[test]
-fn symlink_root_assets_links_third_party_and_skips_excluded() {
+fn mirror_workspace_assets_clones_or_links_third_party_and_skips_excluded() {
     let base = std::env::temp_dir().join(format!(
-        "carnage_symlink_assets_{}",
+        "carnage_mirror_assets_{}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&base);
@@ -198,10 +210,12 @@ fn symlink_root_assets_links_third_party_and_skips_excluded() {
     fs::write(ws.join("Cargo.toml"), "[workspace]\n").unwrap();
     fs::write(ws.join("Cargo.lock"), "").unwrap();
 
-    fs::create_dir_all(shadow.join("crates")).unwrap();
-    fs::write(shadow.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+    let canon_crates = fs::canonicalize(ws.join("crates")).unwrap();
+    let owned_dirs = BTreeSet::from([canon_ws, canon_crates]);
+    let owned_files = BTreeSet::new();
 
-    symlink_root_assets(&ws, &shadow);
+    mirror_workspace_assets(&ws, &shadow, &owned_dirs, &owned_files, true);
 
     assert!(shadow.join("third_party/builtins_bzl/a.bzl").exists());
     assert!(!shadow.join("target").exists());
@@ -440,13 +454,14 @@ fn check_count() {
     assert!(hr.run_test("patch_demo::tests::check_count").unwrap());
 
     // Verify shadow workspace Cargo.toml applies `-O1` harness + `-O2` deps profile split.
-    let shadow_toml_path = crate::workspace::ensure_cache_dir(&state.root)
-        .unwrap()
-        .join("hot_runner")
-        .join("Cargo.toml");
+    let shadow_toml_path = hr.plan.shadow_ws_root.join("Cargo.toml");
     let shadow_toml = fs::read_to_string(&shadow_toml_path).unwrap();
-    assert!(shadow_toml.contains("[profile.dev]\nopt-level = 1"));
-    assert!(shadow_toml.contains("[profile.dev.package.\"*\"]\nopt-level = 2"));
+    let shadow_doc: toml_edit::DocumentMut = shadow_toml.parse().unwrap();
+    assert_eq!(shadow_doc["profile"]["dev"]["opt-level"].as_integer(), Some(1));
+    assert_eq!(
+        shadow_doc["profile"]["dev"]["package"]["*"]["opt-level"].as_integer(),
+        Some(2)
+    );
     assert!(!shadow_toml.contains("__brs_"));
 
     // Edit root `&str -> usize` body and compile Path B dylib via `compile_rustc_patch_dylib`.
@@ -460,9 +475,10 @@ fn check_count() {
     let used_direct_rustc = hr.plan.patch_inc_dir.join("patch_demo").is_dir();
     if !used_direct_rustc {
         let shadow_toml_after_patch = fs::read_to_string(&shadow_toml_path).unwrap();
-        assert!(
-            shadow_toml_after_patch
-                .contains("[profile.dev.package.__carnage_patch]\nopt-level = 0")
+        let patch_doc: toml_edit::DocumentMut = shadow_toml_after_patch.parse().unwrap();
+        assert_eq!(
+            patch_doc["profile"]["dev"]["package"]["__carnage_patch"]["opt-level"].as_integer(),
+            Some(0)
         );
     }
 
@@ -1893,4 +1909,46 @@ a = { package = "other_a", path = "../other" }
     let err2 = sanitize_member_manifest_with_dev_deps(pkg_conflict, &BTreeSet::new())
         .expect_err("conflicting package names must fail closed");
     assert!(err2.contains("conflicting `package`"), "{err2}");
+}
+
+#[test]
+fn issue67_bin_only_root_package_builds_member_lib_with_preserved_layout() {
+    #[allow(clippy::disallowed_types)]
+    let uniq = format!(
+        "carnage_issue67_bin_root_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let ws = std::env::temp_dir().join(&uniq);
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join("crates/core_lib/src")).unwrap();
+    fs::create_dir_all(ws.join("crates/shared")).unwrap();
+    fs::write(ws.join("crates/shared/num.txt"), "42\n").unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"root_cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nresolver = \"2\"\nmembers = [\"crates/core_lib\"]\n",
+    )
+    .unwrap();
+    fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        ws.join("crates/core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("crates/core_lib/src/lib.rs"),
+        "const NUM: &str = include_str!(\"../../shared/num.txt\");\npub fn answer() -> &'static str { NUM.trim() }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_answer() { assert_eq!(super::answer(), \"42\"); }\n}\n",
+    )
+    .unwrap();
+
+    let state = WorkspaceState::discover(&ws).unwrap();
+    let hr = HotRunner::build_and_load(&state)
+        .expect("HotRunner must strip bin-only root [package] and build lib member cleanly");
+    assert!(hr.run_test("core_lib::tests::checks_answer").unwrap());
+
+    let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+    let _ = fs::remove_dir_all(&ws);
 }

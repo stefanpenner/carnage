@@ -15,6 +15,30 @@ unsafe extern "C" {
     fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
 }
 
+/// Attempt a single-syscall O(1) CoW directory clone (`clonefile` on macOS APFS).
+/// Returns `false` on non-CoW filesystems (such as Linux `ext4`) so callers can
+/// symlink read-only asset trees in O(1) instead of byte-copying.
+pub fn try_cow_clone_dir(src: &Path, dst: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let Ok(c_dst) = CString::new(dst.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths; flags=0 requests APFS CoW clone.
+        unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) == 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (src, dst);
+        false
+    }
+}
+
 /// Atomically clone `src` directory into `dst` (staged via sibling temp dir + rename).
 pub fn clone_tree(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), String> {
     if !src.is_dir() {

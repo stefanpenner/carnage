@@ -10,6 +10,7 @@
 //!   `bazel-out/` untouched.
 
 mod os;
+pub(crate) use os::try_cow_clone_dir;
 pub mod ws;
 #[cfg(test)]
 mod tests;
