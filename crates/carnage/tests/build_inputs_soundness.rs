@@ -159,3 +159,108 @@ fn cli_check_fails_closed_on_manifest_config_build_rs_new_targets_and_rustflags(
     let _ = fs::remove_dir_all(cache_dir(&ws));
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+#[allow(clippy::disallowed_types)]
+fn cli_check_fails_closed_on_non_member_and_transitive_path_dependencies() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let ws = std::env::temp_dir().join(format!(
+        "carnage-non-member-path-dep-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join("vendor/helper/src")).unwrap();
+    fs::create_dir_all(ws.join("vendor/leaf/src")).unwrap();
+
+    // Explicit `[workspace] exclude` + direct and transitive non-member local path deps + include_str! asset.
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nhelper = { path = \"vendor/helper\" }\n\n[workspace]\nexclude = [\"vendor/helper\", \"vendor/leaf\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/main.rs"),
+        "fn main() { println!(\"{} {}\", helper::answer(), helper::banner()); }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("vendor/helper/Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nleaf = { path = \"../leaf\" }\n",
+    )
+    .unwrap();
+    fs::write(ws.join("vendor/helper/banner.txt"), "ok\n").unwrap();
+    fs::write(
+        ws.join("vendor/helper/src/lib.rs"),
+        "pub fn answer() -> u32 { leaf::val() }\npub fn banner() -> &'static str { include_str!(\"../banner.txt\") }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("vendor/leaf/Cargo.toml"),
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(ws.join("vendor/leaf/src/lib.rs"), "pub fn val() -> u32 { 42 }\n").unwrap();
+
+    // 1. Cold baseline succeeds and caches state.
+    let (ok, base) = run_cli_check(&ws, &[]);
+    assert!(ok && base.ok, "baseline failed: {}", base.stderr);
+    let (ok, warm) = run_cli_check(&ws, &[]);
+    assert!(ok && warm.ok);
+    assert_eq!(warm.mode, "no-change");
+
+    // 2. Break direct non-member path dep (issue #100): must fail, and must STILL fail after cargo check fails.
+    fs::write(
+        ws.join("vendor/helper/src/lib.rs"),
+        "pub fn answer() -> u32 { \"not a number\" }\npub fn banner() -> &'static str { include_str!(\"../banner.txt\") }\n",
+    )
+    .unwrap();
+    let (ok1, r1) = run_cli_check(&ws, &[]);
+    assert!(!ok1 && !r1.ok, "direct non-member path dep error must fail: {r1:?}");
+    let cargo_out = Command::new("cargo")
+        .arg("check")
+        .current_dir(&ws)
+        .output()
+        .expect("run cargo check");
+    assert!(!cargo_out.status.success());
+    let (ok2, r2) = run_cli_check(&ws, &[]);
+    assert!(
+        !ok2 && !r2.ok,
+        "second carnage check after failed cargo check must still fail: {r2:?}"
+    );
+
+    // Restore direct path dep -> recovers green.
+    fs::write(
+        ws.join("vendor/helper/src/lib.rs"),
+        "pub fn answer() -> u32 { leaf::val() }\npub fn banner() -> &'static str { include_str!(\"../banner.txt\") }\n",
+    )
+    .unwrap();
+    assert!(run_cli_check(&ws, &[]).0);
+
+    // 3. Break transitive non-member path dep (`vendor/leaf/src/lib.rs`): must fail.
+    fs::write(
+        ws.join("vendor/leaf/src/lib.rs"),
+        "pub fn val() -> u32 { \"broken_leaf\" }\n",
+    )
+    .unwrap();
+    let (ok_leaf, r_leaf) = run_cli_check(&ws, &[]);
+    assert!(
+        !ok_leaf && !r_leaf.ok,
+        "transitive non-member path dep error must fail: {r_leaf:?}"
+    );
+    fs::write(ws.join("vendor/leaf/src/lib.rs"), "pub fn val() -> u32 { 42 }\n").unwrap();
+    assert!(run_cli_check(&ws, &[]).0);
+
+    // 4. Delete `include_str!("../banner.txt")` asset inside non-member path dep: must fail.
+    fs::remove_file(ws.join("vendor/helper/banner.txt")).unwrap();
+    let (ok_asset, r_asset) = run_cli_check(&ws, &[]);
+    assert!(
+        !ok_asset && !r_asset.ok,
+        "deleted include_str! asset in non-member path dep must fail: {r_asset:?}"
+    );
+
+    let _ = fs::remove_dir_all(cache_dir(&ws));
+    let _ = fs::remove_dir_all(&ws);
+}

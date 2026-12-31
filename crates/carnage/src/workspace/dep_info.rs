@@ -1,9 +1,11 @@
 //! IO helpers for workspace build-input snapshots and compiler-truth `.d` dep-info ingestion.
 #![forbid(unsafe_code)]
 
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::build_inputs::{
     BuildInputSnapshot, EmittedDepInfo, ParsedDepInfo, dep_info_path_from_rustc_args,
@@ -465,4 +467,253 @@ pub fn merge_target_dep_info_into_build_inputs(
         }
     }
     changed
+}
+
+/// Non-workspace-member local path dependency discovered via `cargo metadata`.
+pub(crate) struct NonMemberPathPkg {
+    pub name: String,
+    pub manifest_path: PathBuf,
+    pub target_src_paths: Vec<PathBuf>,
+    pub build_script_paths: Vec<PathBuf>,
+    pub target_stems: BTreeSet<String>,
+}
+
+fn record_build_input_file(path: &Path, build_inputs: &mut BuildInputSnapshot) {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    build_inputs
+        .files
+        .insert(canon.clone(), read_file_stamp(&canon));
+    build_inputs
+        .dep_file_hashes
+        .insert(canon, read_file_blake3(path));
+}
+
+fn walk_path_dep_source_dir(
+    dir: &Path,
+    excluded_dirs: &BTreeSet<PathBuf>,
+    build_inputs: &mut BuildInputSnapshot,
+    visited: &mut BTreeSet<PathBuf>,
+) {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if excluded_dirs.contains(&canon) || !visited.insert(canon.clone()) || !canon.is_dir() {
+        return;
+    }
+    build_inputs
+        .watched_dirs
+        .insert(canon.clone(), read_sorted_dir_entries(&canon));
+    let Ok(entries) = fs::read_dir(&canon) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name();
+        if matches!(
+            name.to_string_lossy().as_ref(),
+            "target" | ".git" | "node_modules"
+        ) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&p) else {
+            continue;
+        };
+        if meta.is_dir() {
+            walk_path_dep_source_dir(&p, excluded_dirs, build_inputs, visited);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+            record_build_input_file(&p, build_inputs);
+        }
+    }
+}
+
+/// Snapshot manifests, build scripts, `.rs` sources, source directories, and any emitted `.d`
+/// dep-info files for resolved local path dependencies that are not workspace members
+/// (direct `path = "..."`, `exclude = [...]`, `[patch]` path overrides, or transitive path deps).
+pub(crate) fn track_non_member_path_deps(
+    root: &Path,
+    state_target_dir: &Path,
+    crates: &BTreeMap<String, CrateInfo>,
+    file_to_crate: &BTreeMap<PathBuf, String>,
+    pkgs: &[NonMemberPathPkg],
+    build_inputs: &mut BuildInputSnapshot,
+) {
+    if pkgs.is_empty() {
+        return;
+    }
+    let mut excluded_dirs = BTreeSet::new();
+    excluded_dirs.insert(fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    excluded_dirs
+        .insert(fs::canonicalize(state_target_dir).unwrap_or_else(|_| state_target_dir.to_path_buf()));
+    for cinfo in crates.values() {
+        excluded_dirs.insert(
+            fs::canonicalize(&cinfo.manifest_dir)
+                .unwrap_or_else(|_| cinfo.manifest_dir.clone()),
+        );
+    }
+
+    let profile_dir = resolve_target_profile_dir(root, state_target_dir, None);
+    let mut visited_dirs = BTreeSet::new();
+    let mut dep_files = BTreeSet::new();
+    let mut stems = BTreeSet::new();
+    let mut lib_buf = String::with_capacity(64);
+
+    for pkg in pkgs {
+        record_build_input_file(&pkg.manifest_path, build_inputs);
+        let manifest_dir = pkg.manifest_path.parent().unwrap_or(root);
+        let default_build = manifest_dir.join("build.rs");
+        if default_build.is_file() {
+            record_build_input_file(&default_build, build_inputs);
+        }
+        for bs in &pkg.build_script_paths {
+            record_build_input_file(bs, build_inputs);
+            if let Some(parent) = bs.parent()
+                && parent != manifest_dir
+                && parent.is_dir()
+            {
+                walk_path_dep_source_dir(parent, &excluded_dirs, build_inputs, &mut visited_dirs);
+            }
+        }
+        let default_src = manifest_dir.join("src");
+        if default_src.is_dir() {
+            walk_path_dep_source_dir(&default_src, &excluded_dirs, build_inputs, &mut visited_dirs);
+        }
+        for src in &pkg.target_src_paths {
+            record_build_input_file(src, build_inputs);
+            if let Some(parent) = src.parent()
+                && parent != manifest_dir
+                && parent.is_dir()
+            {
+                walk_path_dep_source_dir(parent, &excluded_dirs, build_inputs, &mut visited_dirs);
+            }
+        }
+
+        // Ingest any Cargo-emitted `.d` dep-info files for this path dependency (e.g. `include_str!`,
+        // `include_bytes!`, `#[path]`, `# env-dep:`).
+        dep_files.clear();
+        stems.clear();
+        collect_build_layout_dep_files(&profile_dir.join("build").join(&pkg.name), &mut dep_files);
+        for stem in &pkg.target_stems {
+            stems.insert(stem.clone());
+            lib_buf.clear();
+            lib_buf.push_str("lib");
+            lib_buf.push_str(stem);
+            stems.insert(lib_buf.clone());
+        }
+        collect_matching_d_files(&profile_dir.join("deps"), &stems, &mut dep_files);
+        collect_matching_d_files(&profile_dir, &stems, &mut dep_files);
+        for dep_path in &dep_files {
+            match read_and_parse_dep_file(dep_path) {
+                Ok(parsed) => {
+                    merge_parsed_dep_info(
+                        crates,
+                        file_to_crate,
+                        root,
+                        &parsed,
+                        build_inputs,
+                        None,
+                    );
+                }
+                Err(err) => {
+                    build_inputs.dep_info_error = Some(err);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CargoMetadata {
+    pub workspace_root: PathBuf,
+    pub target_directory: PathBuf,
+    pub packages: Vec<CargoPackage>,
+    pub workspace_members: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CargoPackage {
+    pub id: String,
+    pub name: String,
+    pub edition: String,
+    pub manifest_path: PathBuf,
+    #[serde(default)]
+    pub source: Option<String>,
+    pub dependencies: Vec<CargoDep>,
+    pub targets: Vec<CargoTarget>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CargoDep {
+    pub name: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub rename: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CargoTarget {
+    pub kind: Vec<String>,
+    pub name: String,
+    pub src_path: PathBuf,
+}
+
+pub(crate) fn load_cargo_metadata(
+    workspace_dir: &Path,
+    include_deps: bool,
+) -> Result<CargoMetadata, String> {
+    let run = |args: &[&str]| {
+        Command::new("cargo")
+            .args(args)
+            .current_dir(workspace_dir)
+            .output()
+            .map_err(|e| format!("run cargo metadata: {e}"))
+    };
+    let out = if !include_deps {
+        run(&["metadata", "--no-deps", "--format-version", "1"])?
+    } else {
+        let offline = run(&["metadata", "--format-version", "1", "--offline"])?;
+        if offline.status.success() {
+            offline
+        } else {
+            run(&["metadata", "--format-version", "1"])?
+        }
+    };
+    if !out.status.success() {
+        return Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("parse metadata: {e}"))
+}
+
+pub(crate) fn collect_non_member_path_pkgs(
+    packages: &[CargoPackage],
+    member_ids: &BTreeSet<&str>,
+) -> Vec<NonMemberPathPkg> {
+    let mut out = Vec::new();
+    for pkg in packages {
+        if member_ids.contains(pkg.id.as_str()) || pkg.source.is_some() {
+            continue;
+        }
+        let mut target_src_paths = Vec::new();
+        let mut build_script_paths = Vec::new();
+        let mut target_stems = BTreeSet::new();
+        target_stems.insert(pkg.name.replace('-', "_"));
+        for t in &pkg.targets {
+            target_stems.insert(t.name.replace('-', "_"));
+            if t.kind.iter().any(|k| k == "custom-build") {
+                build_script_paths.push(t.src_path.clone());
+            } else {
+                target_src_paths.push(t.src_path.clone());
+            }
+        }
+        out.push(NonMemberPathPkg {
+            name: pkg.name.clone(),
+            manifest_path: pkg.manifest_path.clone(),
+            target_src_paths,
+            build_script_paths,
+            target_stems,
+        });
+    }
+    out
 }

@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::UNIX_EPOCH;
 use syn::visit::Visit;
 
@@ -16,7 +15,10 @@ pub use dep_info::{
     merge_emitted_dep_infos_into_build_inputs, merge_target_dep_info_into_build_inputs,
     read_file_blake3, snapshot_cargo_configs,
 };
-use dep_info::read_sorted_dir_entries;
+use dep_info::{
+    collect_non_member_path_pkgs, load_cargo_metadata, read_sorted_dir_entries,
+    track_non_member_path_deps,
+};
 
 mod out_dir;
 pub use out_dir::{
@@ -388,40 +390,6 @@ pub struct WorkspaceState {
     pub rustc_invocations: BTreeMap<String, CapturedRustc>,
 }
 
-#[derive(Deserialize)]
-struct CargoMetadata {
-    workspace_root: PathBuf,
-    target_directory: PathBuf,
-    packages: Vec<CargoPackage>,
-    workspace_members: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct CargoPackage {
-    id: String,
-    name: String,
-    edition: String,
-    manifest_path: PathBuf,
-    dependencies: Vec<CargoDep>,
-    targets: Vec<CargoTarget>,
-}
-
-#[derive(Deserialize)]
-struct CargoDep {
-    name: String,
-    #[serde(default)]
-    kind: Option<String>,
-    #[serde(default)]
-    rename: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CargoTarget {
-    kind: Vec<String>,
-    name: String,
-    src_path: PathBuf,
-}
-
 const CACHEDIR_TAG_CONTENT: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by carnage.\n";
 
 fn resolve_cache_base_dir(
@@ -604,30 +572,18 @@ impl WorkspaceState {
     }
 
     fn discover_inner(workspace_dir: &Path, include_fingerprints: bool) -> Result<Self, String> {
-        let out = Command::new("cargo")
-            .args(["metadata", "--no-deps", "--format-version", "1"])
-            .current_dir(workspace_dir)
-            .output()
-            .map_err(|e| format!("run cargo metadata: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "cargo metadata failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        let meta: CargoMetadata =
-            serde_json::from_slice(&out.stdout).map_err(|e| format!("parse metadata: {e}"))?;
+        let meta = load_cargo_metadata(workspace_dir, include_fingerprints)?;
 
         let member_ids: BTreeSet<&str> =
             meta.workspace_members.iter().map(|s| s.as_str()).collect();
         let mut crates: BTreeMap<String, CrateInfo> = BTreeMap::new();
         let mut ws_names: BTreeSet<String> = BTreeSet::new();
+        let non_member_path_pkgs = collect_non_member_path_pkgs(&meta.packages, &member_ids);
 
         for pkg in &meta.packages {
-            if !member_ids.contains(pkg.id.as_str()) {
-                continue;
+            if member_ids.contains(pkg.id.as_str()) {
+                ws_names.insert(pkg.name.clone());
             }
-            ws_names.insert(pkg.name.clone());
         }
 
         // Load any captured rustc invocations from `<cache_dir>/rustc_args/` first so
@@ -864,6 +820,14 @@ impl WorkspaceState {
             &rustc_invocations,
             &mut build_inputs,
             None,
+        );
+        track_non_member_path_deps(
+            &meta.workspace_root,
+            &meta.target_directory,
+            &crates,
+            &file_to_crate,
+            &non_member_path_pkgs,
+            &mut build_inputs,
         );
 
         Ok(Self {
