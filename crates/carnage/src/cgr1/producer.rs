@@ -1312,12 +1312,11 @@ fn assemble_cgr1_with_context(
         .map(|(k, v)| (k, v.into_iter().collect()))
         .collect();
 
-    let feature_unification_unsafe = has_excluded_local_dep
-        || ws_graph.members.iter().any(|m| {
-            let closure = crate::scope::reverse_dep_closure(&BTreeSet::from([m.clone()]), &ws_graph.rdeps);
-            closure.len() < ws_graph.members.len()
-                && ws_graph.has_skipped_feature_unification(&closure)
-        });
+    // `CGR1` indexes `cargo test --workspace --no-run` (exact workspace-unified features), and
+    // `carnage ci` preserves `--workspace --no-run` whenever sibling feature unification exists
+    // (`TargetPlan::compile_workspace_for_features`), so only unindexed external path deps mark
+    // the archive globally unsafe.
+    let feature_unification_unsafe = has_excluded_local_dep;
 
     let mut ws_crate_idents: BTreeSet<String> = ws_graph
         .members

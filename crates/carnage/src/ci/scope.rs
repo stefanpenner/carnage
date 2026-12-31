@@ -384,6 +384,11 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         }
         let meta = fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
+            let is_rs_name = path.extension().and_then(|e| e.to_str()) == Some("rs");
+            if !is_rs_name && fs::metadata(&path).is_ok_and(|tm| tm.is_file()) {
+                // Non-`.rs` regular-file symlinks (e.g. `LICENSE -> ../LICENSE`) cannot hold Rust source.
+                continue;
+            }
             return Err(format!("symlink: {}", path.display()));
         }
         if meta.is_dir() {
@@ -821,5 +826,38 @@ pub fn classify_ci_diff(
         | crate::scope::ScopeVerdict::BodyOnly { .. } => {
             full("unexpected narrow verdict in crate-level CI classifier".into())
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod symlink_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn collect_rs_files_skips_non_rs_file_symlinks_and_fails_closed_on_rs_or_dir_symlinks() {
+        let base = std::env::temp_dir().join(format!("carnage_symlink_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("crate_a/src")).unwrap();
+        fs::write(base.join("LICENSE"), "MIT\n").unwrap();
+        fs::write(base.join("crate_a/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        symlink(base.join("LICENSE"), base.join("crate_a/LICENSE")).unwrap();
+
+        let mut files = Vec::new();
+        collect_rs_files(&base.join("crate_a"), &mut files).expect("LICENSE symlink must be skipped");
+        assert_eq!(files.len(), 1);
+
+        // `.rs` symlink MUST fail closed.
+        symlink(base.join("crate_a/src/lib.rs"), base.join("crate_a/src/alias.rs")).unwrap();
+        let mut files2 = Vec::new();
+        assert!(collect_rs_files(&base.join("crate_a"), &mut files2).is_err());
+        let _ = fs::remove_file(base.join("crate_a/src/alias.rs"));
+
+        // Directory symlink MUST fail closed.
+        fs::create_dir_all(base.join("ext_dir")).unwrap();
+        symlink(base.join("ext_dir"), base.join("crate_a/src/linked")).unwrap();
+        let mut files3 = Vec::new();
+        assert!(collect_rs_files(&base.join("crate_a"), &mut files3).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 }

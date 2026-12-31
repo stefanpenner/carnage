@@ -6,11 +6,36 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use super::{CiOptions, CiPlan, env_bool, executor};
+use super::{CiOptions, CiPlan, env_bool, executor, scope};
 use crate::cgr1::wire::{Cgr1Directory, Cgr1TargetKind};
 use crate::seed;
 
 pub(super) type Cgr1SpliceCtx = (PathBuf, String, String, Vec<String>);
+
+/// Ensures non-full `CGR1` / `git-mq` target plans compile with `--workspace --no-run` whenever
+/// skipped workspace members would otherwise drop unified features on the planned test crates.
+pub(super) fn apply_feature_unification_guard(root: &Path, plan: &mut executor::TargetPlan) {
+    if plan.full || !plan.has_tests() {
+        return;
+    }
+    let planned_crates = plan.test_crates();
+    if planned_crates.is_empty() {
+        return;
+    }
+    match scope::load_workspace_graph(root, false) {
+        Ok(ws) => {
+            if planned_crates.len() < ws.members.len()
+                && ws.has_skipped_feature_unification(&planned_crates)
+            {
+                plan.compile_workspace_for_features = true;
+            }
+        }
+        Err(_) => {
+            // Fail closed on metadata error: preserve workspace compilation features.
+            plan.compile_workspace_for_features = true;
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_cgr1_ghcr_select(
