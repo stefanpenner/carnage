@@ -23,79 +23,13 @@ use crate::workspace::{CapturedRustc, WorkspaceState};
 /// a previously `dlopen`ed patch dylib filename.
 static GLOBAL_PATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Detected `rustc_codegen_cranelift` availability and matching toolchain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CraneliftBackend {
-    /// No usable `rustc_codegen_cranelift` backend found; use default toolchain (LLVM).
-    None,
-    /// Default `rustc` accepts `-Z codegen-backend=cranelift` and has the backend installed.
-    DefaultRustc,
-    /// `rustc +nightly` accepts `-Z codegen-backend=cranelift` and has the backend installed.
-    #[allow(dead_code)]
-    NightlyToolchain,
-}
-
-fn sysroot_has_cranelift(toolchain_arg: Option<&str>) -> bool {
-    let mut cmd = Command::new("rustc");
-    if let Some(tc) = toolchain_arg {
-        cmd.arg(tc);
-    }
-    let Ok(out) = cmd.args(["--print", "sysroot"]).output() else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let rustlib = sysroot.join("lib").join("rustlib");
-    let Ok(entries) = fs::read_dir(&rustlib) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let backends_dir = entry.path().join("codegen-backends");
-        if let Ok(backends) = fs::read_dir(&backends_dir) {
-            for b in backends.flatten() {
-                if b.file_name()
-                    .to_string_lossy()
-                    .contains("rustc_codegen_cranelift")
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn detect_cranelift_backend() -> CraneliftBackend {
-    if std::env::var("CARNAGE_NO_CRANELIFT")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
-        return CraneliftBackend::None;
-    }
-    let default_ok = Command::new("rustc")
-        .args(["-Z", "codegen-backend=cranelift", "--version"])
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if default_ok && sysroot_has_cranelift(None) {
-        return CraneliftBackend::DefaultRustc;
-    }
-    // Never mix a `+nightly` Cranelift dylib into a stable host process: unwinding a panic
-    // across mismatched Rust std/unwind ABIs aborts with "Rust cannot catch foreign exceptions".
-    CraneliftBackend::None
-}
-
-/// Non-LTO dev `RUSTFLAGS` for shadow hot-runner builds (`-C embed-bitcode=no` cuts dev `.rlib`
-/// size by ~41% and skips LLVM bitcode serialization with zero effect on release/LTO builds;
-/// `--cap-lints=allow` lets generated shadow trampolines compile under `#![forbid(unsafe_code)]`,
-/// module `#[forbid]`, `[workspace.lints.*]`, `[lints.*]`, `clippy::*`, and `RUSTFLAGS="-D warnings"`
-/// while still rejecting real compiler errors).
-fn hot_runner_rustflags(use_cranelift: bool) -> &'static str {
-    if use_cranelift {
-        "-Z codegen-backend=cranelift -C embed-bitcode=no --cap-lints=allow"
-    } else {
-        "-C embed-bitcode=no --cap-lints=allow"
-    }
+/// Non-LTO dev `RUSTFLAGS` for shadow hot-runner builds. Always uses LLVM (never
+/// `rustc_codegen_cranelift`, which aborts on `std::panic::catch_unwind`):
+/// - `-C embed-bitcode=no` skips LLVM bitcode serialization on dev `.rlib`s
+/// - `--cap-lints=allow` lets generated trampolines compile under `#![forbid(unsafe_code)]`,
+///   `[workspace.lints.*]`, and `RUSTFLAGS="-D warnings"` while preserving real compiler errors.
+fn hot_runner_rustflags() -> &'static str {
+    "-C embed-bitcode=no --cap-lints=allow"
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,26 +50,17 @@ fn flag_conflicts_with_shadow(flag: &str) -> bool {
         || cg.starts_with("lto=")
         || f.starts_with("codegen-backend=")
         || f.starts_with("-Zcodegen-backend=")
+        || f.starts_with("codegen_backend=")
+        || f.starts_with("-Zcodegen_backend=")
         || f == "--cap-lints"
         || f.starts_with("--cap-lints=")
 }
 
 fn build_shadow_rustflags(
-    use_cranelift: bool,
     existing_rustflags: Option<&str>,
     existing_encoded: Option<&str>,
 ) -> Result<ShadowRustflags, String> {
-    let extra_parts: &[&str] = if use_cranelift {
-        &[
-            "-Z",
-            "codegen-backend=cranelift",
-            "-C",
-            "embed-bitcode=no",
-            "--cap-lints=allow",
-        ]
-    } else {
-        &["-C", "embed-bitcode=no", "--cap-lints=allow"]
-    };
+    let extra_parts: &[&str] = &["-C", "embed-bitcode=no", "--cap-lints=allow"];
     if let Some(enc) = existing_encoded
         && !enc.is_empty()
     {
@@ -159,13 +84,31 @@ fn build_shadow_rustflags(
             }
             return Ok(ShadowRustflags::Rustflags(format!(
                 "{trimmed} {}",
-                hot_runner_rustflags(use_cranelift)
+                hot_runner_rustflags()
             )));
         }
     }
     Ok(ShadowRustflags::Rustflags(
-        hot_runner_rustflags(use_cranelift).to_string(),
+        hot_runner_rustflags().to_string(),
     ))
+}
+
+fn shadow_rustflags_to_encoded(
+    flags: ShadowRustflags,
+    target_libdir: &Path,
+    extra_args: &[String],
+) -> String {
+    let rpath_arg = format!("-Wl,-rpath,{}", target_libdir.display());
+    let mut parts: Vec<String> = match flags {
+        ShadowRustflags::Rustflags(s) => s.split_whitespace().map(str::to_string).collect(),
+        ShadowRustflags::EncodedRustflags(s) => s.split('\x1f').map(str::to_string).collect(),
+    };
+    parts.push("-C".into());
+    parts.push("prefer-dynamic".into());
+    parts.push("-C".into());
+    parts.push(format!("link-arg={rpath_arg}"));
+    parts.extend(extra_args.iter().cloned());
+    parts.join("\x1f")
 }
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -502,33 +445,318 @@ fn ensure_no_cargo_config_rustflags(workspace_root: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// Locate the `rustc` target libdir (for the exact toolchain used by the shadow build)
-/// and verify it contains a dynamic `libstd-*.{dylib,so}` so shadow `cdylib`s link the
-/// SAME shared `libstd` runtime and unwind panics across patch boundaries cleanly.
-fn rustc_target_libdir(use_nightly: bool) -> Option<PathBuf> {
-    let mut cmd = Command::new("rustc");
-    if use_nightly {
-        cmd.arg("+nightly");
+/// Immutable workspace toolchain resolved once in `state.root` so `rustc_target_libdir`,
+/// shadow `cargo build`, and direct `rustc` patches can never disagree on compiler or `libstd`.
+#[derive(Debug, Clone)]
+struct ResolvedToolchain {
+    cargo: PathBuf,
+    rustc: PathBuf,
+    #[allow(dead_code)]
+    sysroot: PathBuf,
+    target_libdir: PathBuf,
+    #[allow(dead_code)]
+    rustc_vv: String,
+    identity: [u8; 32],
+    rustup_toolchain: Option<String>,
+}
+
+impl ResolvedToolchain {
+    fn resolve(workspace_root: &Path) -> Result<Self, String> {
+        let mut rustup_toolchain = std::env::var("RUSTUP_TOOLCHAIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let rustup_rustc = Command::new("rustup")
+            .args(["which", "rustc"])
+            .current_dir(workspace_root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+            .filter(|p| p.is_file());
+
+        let rustup_cargo = Command::new("rustup")
+            .args(["which", "cargo"])
+            .current_dir(workspace_root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+            .filter(|p| p.is_file());
+
+        if rustup_toolchain.is_none() && rustup_rustc.is_some() {
+            rustup_toolchain = Command::new("rustup")
+                .args(["show", "active-toolchain"])
+                .current_dir(workspace_root)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .next()
+                        .map(str::to_string)
+                })
+                .filter(|s| !s.is_empty());
+        }
+
+        let explicit_rustc = std::env::var_os("RUSTC")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let rustc = rustup_rustc
+            .or(explicit_rustc)
+            .unwrap_or_else(|| PathBuf::from("rustc"));
+        let cargo = rustup_cargo.unwrap_or_else(|| PathBuf::from("cargo"));
+
+        let mut vv_cmd = Command::new(&rustc);
+        vv_cmd.arg("-vV").current_dir(workspace_root);
+        if let Some(tc) = &rustup_toolchain {
+            vv_cmd.env("RUSTUP_TOOLCHAIN", tc);
+        }
+        let vv_out = vv_cmd
+            .output()
+            .map_err(|e| format!("probe {} -vV: {e}", rustc.display()))?;
+        if !vv_out.status.success() {
+            return Err(format!(
+                "rustc -vV failed for {}: {}",
+                rustc.display(),
+                String::from_utf8_lossy(&vv_out.stderr).trim()
+            ));
+        }
+        let rustc_vv = String::from_utf8_lossy(&vv_out.stdout).into_owned();
+
+        let mut sys_cmd = Command::new(&rustc);
+        sys_cmd
+            .args(["--print", "sysroot"])
+            .current_dir(workspace_root);
+        if let Some(tc) = &rustup_toolchain {
+            sys_cmd.env("RUSTUP_TOOLCHAIN", tc);
+        }
+        let sys_out = sys_cmd
+            .output()
+            .map_err(|e| format!("probe {} --print sysroot: {e}", rustc.display()))?;
+        if !sys_out.status.success() {
+            return Err(format!(
+                "rustc --print sysroot failed for {}",
+                rustc.display()
+            ));
+        }
+        let sysroot = PathBuf::from(String::from_utf8_lossy(&sys_out.stdout).trim());
+
+        let mut lib_cmd = Command::new(&rustc);
+        lib_cmd
+            .args(["--print", "target-libdir"])
+            .current_dir(workspace_root);
+        if let Some(tc) = &rustup_toolchain {
+            lib_cmd.env("RUSTUP_TOOLCHAIN", tc);
+        }
+        let lib_out = lib_cmd
+            .output()
+            .map_err(|e| format!("probe {} --print target-libdir: {e}", rustc.display()))?;
+        if !lib_out.status.success() {
+            return Err(format!(
+                "rustc --print target-libdir failed for {}",
+                rustc.display()
+            ));
+        }
+        let target_libdir = PathBuf::from(String::from_utf8_lossy(&lib_out.stdout).trim());
+        if !target_libdir.is_dir() {
+            return Err(format!(
+                "missing rustc target-libdir {}; failing closed to cargo test",
+                target_libdir.display()
+            ));
+        }
+        let ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let has_shared_std = fs::read_dir(&target_libdir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("libstd-") && name.ends_with(&format!(".{ext}"))
+            });
+        if !has_shared_std {
+            return Err(format!(
+                "cannot locate shared dynamic libstd in {}; failing closed to cargo test",
+                target_libdir.display()
+            ));
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(rustc.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(rustc_vv.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(target_libdir.to_string_lossy().as_bytes());
+        let identity = *hasher.finalize().as_bytes();
+
+        Ok(Self {
+            cargo,
+            rustc,
+            sysroot,
+            target_libdir,
+            rustc_vv,
+            identity,
+            rustup_toolchain,
+        })
     }
-    let out = cmd.args(["--print", "target-libdir"]).output().ok()?;
-    if !out.status.success() {
-        return None;
+}
+
+/// Single owner for shadow workspace toolchain, flags, build key, and Cargo command construction.
+#[derive(Debug, Clone)]
+struct ShadowPlan {
+    workspace_root: PathBuf,
+    shadow_root: PathBuf,
+    shadow_target: PathBuf,
+    toolchain: ResolvedToolchain,
+    encoded_rustflags: String,
+    build_key: String,
+    capture_dir: PathBuf,
+    patch_inc_dir: PathBuf,
+}
+
+impl ShadowPlan {
+    fn resolve(state: &WorkspaceState, shadow_root: PathBuf) -> Result<Self, String> {
+        ensure_no_cargo_config_rustflags(&state.root)?;
+        if workspace_dev_panic_is_abort(&state.root) {
+            return Err(
+                "workspace uses panic = \"abort\" in dev/test profile; HotRunner fails closed to cargo test"
+                    .into(),
+            );
+        }
+        if workspace_dev_codegen_is_non_llvm(&state.root) {
+            return Err(
+                "workspace sets non-LLVM codegen-backend in dev/test profile; HotRunner fails closed to cargo test"
+                    .into(),
+            );
+        }
+        let toolchain = ResolvedToolchain::resolve(&state.root)?;
+        let remap_args = shadow_remap_args(state, &shadow_root);
+        let existing_rf = std::env::var("RUSTFLAGS").ok();
+        let existing_enc = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
+        let base_flags = build_shadow_rustflags(existing_rf.as_deref(), existing_enc.as_deref())?;
+        let encoded_rustflags =
+            shadow_rustflags_to_encoded(base_flags, &toolchain.target_libdir, &remap_args);
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&toolchain.identity);
+        hasher.update(b"\0");
+        hasher.update(encoded_rustflags.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(shadow_root.to_string_lossy().as_bytes());
+        let build_key = hasher.finalize().to_hex()[..16].to_string();
+
+        let shadow_target = shadow_root.join("target");
+        let capture_dir = shadow_root.join(format!("captures_{build_key}"));
+        let patch_inc_dir = shadow_target.join(format!("patch_inc_{build_key}"));
+        Ok(Self {
+            workspace_root: state.root.clone(),
+            shadow_root,
+            shadow_target,
+            toolchain,
+            encoded_rustflags,
+            build_key,
+            capture_dir,
+            patch_inc_dir,
+        })
     }
-    let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    if !dir.is_dir() {
-        return None;
+
+    fn sync_target_stamp(&self) {
+        let stamp_path = self.shadow_target.join(".carnage-build-key");
+        let matches = fs::read_to_string(&stamp_path)
+            .ok()
+            .is_some_and(|s| s.trim() == self.build_key);
+        if !matches && self.shadow_target.exists() {
+            let _ = fs::remove_dir_all(&self.shadow_target);
+            let _ = fs::remove_dir_all(&self.capture_dir);
+        }
     }
-    let ext = if cfg!(target_os = "macos") {
-        "dylib"
-    } else {
-        "so"
-    };
-    let has_shared_std = fs::read_dir(&dir).ok()?.flatten().any(|entry| {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        name.starts_with("libstd-") && name.ends_with(&format!(".{ext}"))
-    });
-    has_shared_std.then_some(dir)
+
+    fn write_target_stamp(&self) {
+        let _ = fs::create_dir_all(&self.shadow_target);
+        let _ = fs::write(self.shadow_target.join(".carnage-build-key"), &self.build_key);
+    }
+
+    fn seed_env(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "RUSTC".to_string(),
+            self.toolchain.rustc.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "CARGO_ENCODED_RUSTFLAGS".to_string(),
+            self.encoded_rustflags.clone(),
+        );
+        if let Some(tc) = &self.toolchain.rustup_toolchain {
+            env.insert("RUSTUP_TOOLCHAIN".to_string(), tc.clone());
+        }
+        env
+    }
+
+    fn cargo_build_cmd(
+        &self,
+        pkg: &str,
+        extra_args: &[&str],
+        capture_dir: Option<&Path>,
+        wrapper_exe: Option<&Path>,
+    ) -> Command {
+        let mut cmd = Command::new(&self.toolchain.cargo);
+        cmd.current_dir(&self.workspace_root)
+            .arg("build")
+            .arg("--manifest-path")
+            .arg(self.shadow_root.join("Cargo.toml"))
+            .args(["-p", pkg])
+            .args(extra_args);
+        for flag in crate::check::cargo_lock_offline_flags(&self.workspace_root) {
+            if flag != "--locked" {
+                cmd.arg(flag);
+            }
+        }
+        // On macOS, default CC to /usr/bin/clang when unset so non-Apple cc wrappers (e.g. zig cc)
+        // do not inject `___ubsan_handle_add_overflow` into C deps during cdylib linking.
+        if cfg!(target_os = "macos")
+            && std::env::var_os("CC").is_none()
+            && Path::new("/usr/bin/clang").exists()
+        {
+            cmd.env("CC", "/usr/bin/clang");
+        }
+        crate::check::apply_cached_macos_sdkroot(&mut cmd);
+        cmd.env("RUSTC", &self.toolchain.rustc)
+            .env("CARGO_TARGET_DIR", &self.shadow_target)
+            .env("CARGO_ENCODED_RUSTFLAGS", &self.encoded_rustflags)
+            .env("RUSTC_WRAPPER", "")
+            .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_PROFILE_DEV_LTO")
+            .env_remove("CARGO_PROFILE_DEV_CODEGEN_BACKEND")
+            .env_remove("CARGO_PROFILE_TEST_CODEGEN_BACKEND");
+        if let Some(tc) = &self.toolchain.rustup_toolchain {
+            cmd.env("RUSTUP_TOOLCHAIN", tc);
+        }
+        if let Some(exe) = wrapper_exe {
+            cmd.env("RUSTC_WORKSPACE_WRAPPER", exe)
+                .env("CARNAGE_SHADOW_CFG_TEST", "1")
+                .env("CARNAGE_SHADOW_EXPECTED_RUSTC", &self.toolchain.rustc);
+            if let Some(cap_dir) = capture_dir {
+                cmd.env("CARNAGE_SHADOW_CAPTURE_DIR", cap_dir);
+            } else {
+                cmd.env_remove("CARNAGE_SHADOW_CAPTURE_DIR");
+            }
+        } else {
+            cmd.env_remove("RUSTC_WORKSPACE_WRAPPER")
+                .env_remove("CARNAGE_SHADOW_CFG_TEST")
+                .env_remove("CARNAGE_SHADOW_EXPECTED_RUSTC")
+                .env_remove("CARNAGE_SHADOW_CAPTURE_DIR");
+        }
+        cmd
+    }
 }
 
 fn push_remap_arg(args: &mut Vec<String>, buf: &mut String, from: &str, to: &str) {
@@ -584,61 +812,6 @@ fn shadow_remap_args(state: &WorkspaceState, shadow_root: &Path) -> Vec<String> 
     args
 }
 
-fn apply_shadow_rustflags(
-    cmd: &mut Command,
-    workspace_root: &Path,
-    use_cranelift: bool,
-    use_nightly: bool,
-    extra_args: &[String],
-) -> Result<(), String> {
-    ensure_no_cargo_config_rustflags(workspace_root)?;
-    let existing_rf = std::env::var("RUSTFLAGS").ok();
-    let existing_enc = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
-    let target_libdir = rustc_target_libdir(use_nightly).ok_or_else(|| {
-        "cannot locate shared dynamic libstd in rustc target-libdir; failing closed to cargo test"
-            .to_string()
-    })?;
-    let rpath_arg = format!("-Wl,-rpath,{}", target_libdir.display());
-    let needs_encoded = rpath_arg.chars().any(char::is_whitespace)
-        || extra_args.iter().any(|a| a.chars().any(char::is_whitespace));
-    match build_shadow_rustflags(
-        use_cranelift,
-        existing_rf.as_deref(),
-        existing_enc.as_deref(),
-    )? {
-        ShadowRustflags::Rustflags(mut flags) => {
-            if needs_encoded {
-                let mut parts: Vec<String> = flags.split_whitespace().map(str::to_string).collect();
-                parts.push("-C".into());
-                parts.push("prefer-dynamic".into());
-                parts.push("-C".into());
-                parts.push(format!("link-arg={rpath_arg}"));
-                parts.extend(extra_args.iter().cloned());
-                cmd.env_remove("RUSTFLAGS")
-                    .env("CARGO_ENCODED_RUSTFLAGS", parts.join("\x1f"));
-            } else {
-                flags.push_str(&format!(" -C prefer-dynamic -C link-arg={rpath_arg}"));
-                for arg in extra_args {
-                    flags.push(' ');
-                    flags.push_str(arg);
-                }
-                cmd.env_remove("CARGO_ENCODED_RUSTFLAGS")
-                    .env("RUSTFLAGS", flags);
-            }
-        }
-        ShadowRustflags::EncodedRustflags(mut flags) => {
-            flags.push_str(&format!("\x1f-C\x1fprefer-dynamic\x1f-C\x1flink-arg={rpath_arg}"));
-            for arg in extra_args {
-                flags.push('\x1f');
-                flags.push_str(arg);
-            }
-            cmd.env_remove("RUSTFLAGS")
-                .env("CARGO_ENCODED_RUSTFLAGS", flags);
-        }
-    }
-    Ok(())
-}
-
 /// Locate the `carnage` binary to use as `RUSTC_WORKSPACE_WRAPPER` for shadow `--cfg test`
 /// builds. Returns `None` under `cargo test` if no sibling `carnage` binary exists.
 fn resolve_shadow_wrapper_exe() -> Option<PathBuf> {
@@ -669,7 +842,7 @@ fn resolve_shadow_wrapper_exe() -> Option<PathBuf> {
 /// executes every test batch inside a fresh CoW `fork()` child under a kill-on-violation OS sandbox.
 pub struct HotRunner {
     worker: std::sync::Mutex<HotWorkerClient>,
-    cranelift_backend: CraneliftBackend,
+    plan: ShadowPlan,
     shadow_captures: BTreeMap<String, CapturedRustc>,
     crate_upstream_impure: BTreeMap<String, BTreeSet<String>>,
     patchable_abis: BTreeMap<String, SlotAbi>,
@@ -1149,17 +1322,77 @@ fn workspace_dev_panic_is_abort(root: &Path) -> bool {
     false
 }
 
+fn toml_sets_dev_codegen_non_llvm(raw: &str) -> bool {
+    let mut section: Vec<String> = Vec::new();
+    for raw_line in raw.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = line.trim_matches(|c| c == '[' || c == ']').trim();
+            section = parse_toml_key_segments(header).unwrap_or_default();
+            continue;
+        }
+        if let Some((lhs, rhs)) = split_unquoted_eq(line)
+            && let Some(key_segs) = parse_toml_key_segments(lhs)
+        {
+            let mut full = section.clone();
+            full.extend(key_segs);
+            let is_dev_codegen = full.len() >= 3
+                && full[0] == "profile"
+                && (full[1] == "dev" || full[1] == "test")
+                && full.last().map(String::as_str) == Some("codegen-backend");
+            if is_dev_codegen {
+                let val = rhs.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() && val != "llvm" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn workspace_dev_codegen_is_non_llvm(root: &Path) -> bool {
+    for var in [
+        "CARGO_PROFILE_DEV_CODEGEN_BACKEND",
+        "CARGO_PROFILE_TEST_CODEGEN_BACKEND",
+    ] {
+        if let Ok(v) = std::env::var(var) {
+            let t = v.trim();
+            if !t.is_empty() && !t.eq_ignore_ascii_case("llvm") {
+                return true;
+            }
+        }
+    }
+    let mut candidates = vec![
+        root.join("Cargo.toml"),
+        root.join(".cargo").join("config.toml"),
+        root.join(".cargo").join("config"),
+    ];
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+    {
+        candidates.push(cargo_home.join("config.toml"));
+        candidates.push(cargo_home.join("config"));
+    }
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(&path)
+            && toml_sets_dev_codegen_non_llvm(&raw)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl HotRunner {
     /// Build (once per interface hash) and dlopen the shadow hot-runner dylib inside `<cache_dir>/hot_runner/`.
     pub fn build_and_load(state: &WorkspaceState) -> Result<Self, String> {
-        ensure_no_cargo_config_rustflags(&state.root)?;
-        if workspace_dev_panic_is_abort(&state.root) {
-            return Err(
-                "workspace uses panic = \"abort\" in dev/test profile; HotRunner fails closed to cargo test"
-                    .into(),
-            );
-        }
         let shadow_root = crate::workspace::ensure_cache_dir(&state.root)?.join("hot_runner");
+        let plan = ShadowPlan::resolve(state, shadow_root.clone())?;
         let crates_dir = shadow_root.join("crates");
         fs::create_dir_all(&crates_dir).map_err(|e| format!("create hot_runner dir: {e}"))?;
 
@@ -1421,6 +1654,22 @@ fn expected_panic_for(name: &str) -> Option<Option<&'static str>> {{
 }}
 
 #[no_mangle]
+pub extern "C" fn carnage_unwind_canary() -> i32 {{
+    let _suppress = SuppressPanicHookGuard::enter();
+    match std::panic::catch_unwind(|| {{
+        panic!("__carnage_unwind_canary__");
+    }}) {{
+        Ok(()) => 1,
+        Err(payload) => {{
+            let ok = payload
+                .downcast_ref::<&str>()
+                .is_some_and(|s| *s == "__carnage_unwind_canary__");
+            if ok {{ 0 }} else {{ 2 }}
+        }}
+    }}
+}}
+
+#[no_mangle]
 pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
     let name = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) }};
     let expected_panic = expected_panic_for(name);
@@ -1475,87 +1724,37 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         // `include_dir!("$CARGO_MANIFEST_DIR/../../third_party/...")` and similar macros resolve.
         symlink_root_assets(&state.root, &shadow_root);
 
-        // Detect `rustc_codegen_cranelift` before building so harness and patch dylibs always
-        // use the exact same `rustc` toolchain (ABI-compatible). If `+nightly` fails to build
-        // the harness, fall back cleanly to default stable `cargo` with `CraneliftBackend::None`.
-        let mut cranelift_backend = detect_cranelift_backend();
         let wrapper_exe = resolve_shadow_wrapper_exe();
-        let remap_args = shadow_remap_args(state, &shadow_root);
-        let backend_tag = |b: CraneliftBackend| match b {
-            CraneliftBackend::None => "llvm",
-            CraneliftBackend::DefaultRustc => "cranelift_default",
-            CraneliftBackend::NightlyToolchain => "cranelift_nightly",
-        };
-        let run_harness_build = |backend: CraneliftBackend| {
-            let shadow_capture_dir = shadow_root.join(format!("captures_{}", backend_tag(backend)));
-            let mut build_cmd = Command::new("cargo");
-            if backend == CraneliftBackend::NightlyToolchain {
-                build_cmd.arg("+nightly");
+        plan.sync_target_stamp();
+        let run_harness_build = || {
+            if !plan.shadow_target.exists() {
+                let _ = fs::remove_dir_all(&plan.capture_dir);
+                let seed_env = plan.seed_env();
+                let _ = crate::seed::try_seed_if_empty_with_env(
+                    &plan.workspace_root,
+                    &plan.shadow_target,
+                    "debug",
+                    Some(&seed_env),
+                );
             }
-            build_cmd.args(["build", "-p", "__carnage_harness"]);
-            for flag in crate::check::cargo_lock_offline_flags(&state.root) {
-                if flag != "--locked" {
-                    build_cmd.arg(flag);
-                }
-            }
-            // On macOS, default CC to /usr/bin/clang when unset so non-Apple cc wrappers (e.g. zig cc)
-            // do not inject `___ubsan_handle_add_overflow` into C deps during cdylib linking.
-            if cfg!(target_os = "macos")
-                && std::env::var_os("CC").is_none()
-                && Path::new("/usr/bin/clang").exists()
-            {
-                build_cmd.env("CC", "/usr/bin/clang");
-            }
-            crate::check::apply_cached_macos_sdkroot(&mut build_cmd);
-            build_cmd.env_remove("CARGO_PROFILE_DEV_LTO");
-            apply_shadow_rustflags(
-                &mut build_cmd,
-                &state.root,
-                backend != CraneliftBackend::None,
-                backend == CraneliftBackend::NightlyToolchain,
-                &remap_args,
-            )?;
-            let shadow_target = shadow_root.join("target");
-            if !shadow_target.exists() {
-                let _ = fs::remove_dir_all(&shadow_capture_dir);
-            }
-            let _ = crate::seed::try_seed_if_empty(&state.root, &shadow_target, "debug");
+            let mut build_cmd = plan.cargo_build_cmd(
+                "__carnage_harness",
+                &[],
+                Some(&plan.capture_dir),
+                wrapper_exe.as_deref(),
+            );
             build_cmd
-                .env("CARGO_TARGET_DIR", &shadow_target)
-                .env("RUSTC_WRAPPER", "")
-                .env("CARGO_BUILD_RUSTC_WRAPPER", "");
-            if let Some(exe) = &wrapper_exe {
-                build_cmd
-                    .env("RUSTC_WORKSPACE_WRAPPER", exe)
-                    .env("CARNAGE_SHADOW_CFG_TEST", "1")
-                    .env("CARNAGE_SHADOW_CAPTURE_DIR", &shadow_capture_dir);
-            } else {
-                build_cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
-            }
-            build_cmd
-                .current_dir(&shadow_root)
                 .output()
                 .map_err(|e| format!("build hot_runner: {e}"))
         };
-        let mut out = run_harness_build(cranelift_backend)?;
-        if !out.status.success() && cranelift_backend != CraneliftBackend::None {
-            // Cranelift/nightly failed to build the shadow harness: fall back soundly to stable LLVM.
-            let _ = fs::remove_dir_all(shadow_root.join("target"));
-            let _ = fs::remove_dir_all(
-                shadow_root.join(format!("captures_{}", backend_tag(cranelift_backend))),
-            );
-            cranelift_backend = CraneliftBackend::None;
-            out = run_harness_build(CraneliftBackend::None)?;
-        }
+        let mut out = run_harness_build()?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             if stderr.contains("no such file or directory") && stderr.contains(".rlib") {
                 // Recover from a stale/interrupted shadow target/debug/deps directory.
-                let _ = fs::remove_dir_all(shadow_root.join("target"));
-                let _ = fs::remove_dir_all(
-                    shadow_root.join(format!("captures_{}", backend_tag(cranelift_backend))),
-                );
-                out = run_harness_build(cranelift_backend)?;
+                let _ = fs::remove_dir_all(&plan.shadow_target);
+                let _ = fs::remove_dir_all(&plan.capture_dir);
+                out = run_harness_build()?;
             }
         }
         if !out.status.success() {
@@ -1564,14 +1763,15 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
+        plan.write_target_stamp();
 
         let ext = if cfg!(target_os = "macos") {
             "dylib"
         } else {
             "so"
         };
-        let dylib_path = shadow_root
-            .join("target")
+        let dylib_path = plan
+            .shadow_target
             .join("debug")
             .join(format!("lib__carnage_harness.{ext}"));
         if !dylib_path.exists() {
@@ -1588,9 +1788,7 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             registered_tests.iter().cloned().collect(),
         )?;
 
-        let shadow_capture_dir =
-            shadow_root.join(format!("captures_{}", backend_tag(cranelift_backend)));
-        let shadow_captures = load_shadow_captures(&shadow_capture_dir);
+        let shadow_captures = load_shadow_captures(&plan.capture_dir);
 
         // Retain ONLY symbols that `rustc` actually compiled into the dylib under active `#[cfg]`s.
         patchable_fns = verified_patches.into_iter().collect();
@@ -1599,7 +1797,7 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
 
         Ok(Self {
             worker: std::sync::Mutex::new(worker),
-            cranelift_backend,
+            plan,
             shadow_captures,
             crate_upstream_impure,
             patchable_abis,
@@ -1776,18 +1974,24 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             .join(format!("lib__carnage_patch_{pid}_{seq}.{ext}"));
 
         // Fast path: invoke the captured `rustc` directly as `--crate-type cdylib` with
-        // `-C opt-level=0 -C debuginfo=0 -C codegen-units=256` and a backend-keyed persistent
+        // `-C opt-level=0 -C debuginfo=0 -C codegen-units=256` and a plan-keyed persistent
         // incremental cache directory, bypassing Cargo startup and the `__carnage_patch` wrapper.
-        let backend_key = match self.cranelift_backend {
-            CraneliftBackend::None => "llvm",
-            CraneliftBackend::DefaultRustc => "cranelift_default",
-            CraneliftBackend::NightlyToolchain => "cranelift_nightly",
-        };
         let direct_ok = self
             .shadow_captures
             .get(&cinfo.lib_name)
             .is_some_and(|cap| {
-                compile_direct_rustc_patch(cap, &shadow_root, backend_key, crate_name, &unique_path)
+                let actual_p = Path::new(&cap.rustc);
+                let expected_p = &self.plan.toolchain.rustc;
+                let matches_tc = actual_p == expected_p
+                    || (fs::canonicalize(actual_p).ok().is_some()
+                        && fs::canonicalize(actual_p).ok() == fs::canonicalize(expected_p).ok());
+                matches_tc
+                    && compile_direct_rustc_patch(
+                        cap,
+                        &self.plan.patch_inc_dir,
+                        crate_name,
+                        &unique_path,
+                    )
                     .is_ok()
             });
 
@@ -1823,44 +2027,14 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             }
 
             let wrapper_exe = resolve_shadow_wrapper_exe();
-            let remap_args = shadow_remap_args(state, &shadow_root);
             let patch_opt0_cfg = format!("profile.dev.package.\"{crate_name}\".opt-level=0");
-            let mut cmd = Command::new("cargo");
-            if self.cranelift_backend == CraneliftBackend::NightlyToolchain {
-                cmd.arg("+nightly");
-            }
-            cmd.args(["build", "-p", "__carnage_patch", "--config", &patch_opt0_cfg]);
-            for flag in crate::check::cargo_lock_offline_flags(&state.root) {
-                if flag != "--locked" {
-                    cmd.arg(flag);
-                }
-            }
-            if cfg!(target_os = "macos")
-                && std::env::var_os("CC").is_none()
-                && Path::new("/usr/bin/clang").exists()
-            {
-                cmd.env("CC", "/usr/bin/clang");
-            }
-            crate::check::apply_cached_macos_sdkroot(&mut cmd);
-            cmd.env_remove("CARGO_PROFILE_DEV_LTO");
-            apply_shadow_rustflags(
-                &mut cmd,
-                &state.root,
-                self.cranelift_backend != CraneliftBackend::None,
-                self.cranelift_backend == CraneliftBackend::NightlyToolchain,
-                &remap_args,
-            )?;
-            cmd.env("CARGO_TARGET_DIR", shadow_root.join("target"))
-                .env("RUSTC_WRAPPER", "")
-                .env("CARGO_BUILD_RUSTC_WRAPPER", "");
-            if let Some(exe) = &wrapper_exe {
-                cmd.env("RUSTC_WORKSPACE_WRAPPER", exe)
-                    .env("CARNAGE_SHADOW_CFG_TEST", "1");
-            } else {
-                cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
-            }
+            let mut cmd = self.plan.cargo_build_cmd(
+                "__carnage_patch",
+                &["--config", &patch_opt0_cfg],
+                None,
+                wrapper_exe.as_deref(),
+            );
             let out = cmd
-                .current_dir(&shadow_root)
                 .output()
                 .map_err(|e| format!("build __carnage_patch: {e}"))?;
             if !out.status.success() {
@@ -1869,8 +2043,9 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                     String::from_utf8_lossy(&out.stderr)
                 ));
             }
-            let built_path = shadow_root
-                .join("target")
+            let built_path = self
+                .plan
+                .shadow_target
                 .join("debug")
                 .join(format!("lib__carnage_patch.{ext}"));
             fs::copy(&built_path, &unique_path)
@@ -2262,15 +2437,11 @@ fn load_shadow_captures(capture_dir: &Path) -> BTreeMap<String, CapturedRustc> {
 
 fn compile_direct_rustc_patch(
     cap: &CapturedRustc,
-    shadow_root: &Path,
-    backend_key: &str,
+    patch_inc_root: &Path,
     crate_name: &str,
     out_dylib: &Path,
 ) -> Result<(), String> {
-    let inc_dir = shadow_root
-        .join("target")
-        .join(format!("patch_inc_{backend_key}"))
-        .join(crate_name);
+    let inc_dir = patch_inc_root.join(crate_name);
     fs::create_dir_all(&inc_dir).map_err(|e| format!("create patch_inc dir: {e}"))?;
     if let Some(parent) = out_dylib.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create patch out dir: {e}"))?;

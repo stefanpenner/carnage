@@ -32,6 +32,7 @@ const MIN_PIPE_FD: libc::c_int = 64;
 type PatchSlotFn = unsafe extern "C" fn(*const u8, usize, usize) -> i32;
 type RunTestFn = unsafe extern "C" fn(*const u8, usize) -> i32;
 type HasSymbolFn = unsafe extern "C" fn(*const u8, usize) -> i32;
+type UnwindCanaryFn = unsafe extern "C" fn() -> i32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestRunResult {
@@ -325,6 +326,7 @@ struct WorkerState {
     run_test: RunTestFn,
     has_patch: HasSymbolFn,
     has_test: HasSymbolFn,
+    unwind_canary: UnwindCanaryFn,
     clif: Option<CraneliftCache>,
 }
 
@@ -340,10 +342,12 @@ impl WorkerState {
         let test_raw = unsafe { libc::dlsym(handle, c"carnage_run_test".as_ptr()) };
         let has_patch_raw = unsafe { libc::dlsym(handle, c"carnage_has_patch".as_ptr()) };
         let has_test_raw = unsafe { libc::dlsym(handle, c"carnage_has_test".as_ptr()) };
+        let canary_raw = unsafe { libc::dlsym(handle, c"carnage_unwind_canary".as_ptr()) };
         if patch_raw.is_null()
             || test_raw.is_null()
             || has_patch_raw.is_null()
             || has_test_raw.is_null()
+            || canary_raw.is_null()
         {
             unsafe { libc::dlclose(handle) };
             return Err("dlsym failed for carnage harness entrypoints".into());
@@ -359,8 +363,113 @@ impl WorkerState {
             has_test: unsafe {
                 std::mem::transmute::<*mut libc::c_void, HasSymbolFn>(has_test_raw)
             },
+            unwind_canary: unsafe {
+                std::mem::transmute::<*mut libc::c_void, UnwindCanaryFn>(canary_raw)
+            },
             clif: None,
         })
+    }
+
+    /// Prove inside an isolated CoW child that `std::panic::catch_unwind` catches and downcasts
+    /// panics cleanly across the harness boundary (fails closed if a non-unwinding backend aborts).
+    fn verify_unwind_canary(&self) -> Result<(), String> {
+        let mut fds = [-1i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err("unwind canary pipe() failed".into());
+        }
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+            return Err("unwind canary fork() failed".into());
+        }
+        if pid == 0 {
+            unsafe {
+                libc::close(read_fd);
+                let devnull_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+                if devnull_fd < 0 {
+                    libc::_exit(98);
+                }
+                if libc::dup2(devnull_fd, 0) < 0
+                    || libc::dup2(devnull_fd, 1) < 0
+                    || libc::dup2(devnull_fd, 2) < 0
+                {
+                    libc::_exit(98);
+                }
+                if devnull_fd > 2 {
+                    libc::close(devnull_fd);
+                }
+            }
+            let pipe_fd = unsafe { libc::fcntl(write_fd, libc::F_DUPFD_CLOEXEC, MIN_PIPE_FD) };
+            unsafe { libc::close(write_fd) };
+            if pipe_fd < 0 {
+                unsafe { libc::_exit(98) };
+            }
+            let keys: Vec<std::ffi::OsString> = std::env::vars_os().map(|(k, _)| k).collect();
+            for k in keys {
+                unsafe { std::env::remove_var(k) };
+            }
+            if apply_os_sandbox(pipe_fd).is_err() {
+                unsafe { libc::_exit(98) };
+            }
+            if !write_byte_retry_eintr(pipe_fd, READY_BYTE) {
+                unsafe { libc::_exit(97) };
+            }
+            let rc = unsafe { (self.unwind_canary)() };
+            let b = if rc == 0 { PASS_BYTE } else { FAIL_BYTE };
+            if !write_byte_retry_eintr(pipe_fd, b) || !write_byte_retry_eintr(pipe_fd, DONE_BYTE) {
+                unsafe { libc::_exit(97) };
+            }
+            unsafe {
+                libc::close(pipe_fd);
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(write_fd) };
+        let mut buf = Vec::with_capacity(4);
+        let mut chunk = [0u8; 16];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    read_fd,
+                    chunk.as_mut_ptr().cast::<libc::c_void>(),
+                    chunk.len(),
+                )
+            };
+            if n > 0 {
+                let take = (4usize.saturating_sub(buf.len())).min(n as usize);
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() >= 4 {
+                    break;
+                }
+            } else if n == 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+        unsafe { libc::close(read_fd) };
+        let mut status: libc::c_int = 0;
+        loop {
+            let w = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if w >= 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+        if libc::WIFEXITED(status)
+            && libc::WEXITSTATUS(status) == 0
+            && buf == [READY_BYTE, PASS_BYTE, DONE_BYTE]
+        {
+            Ok(())
+        } else {
+            let cause = describe_wait_cause(status);
+            Err(format!("unwind canary failed ({cause}, bytes={buf:?})"))
+        }
     }
 
     fn patch_scalar(
@@ -671,7 +780,10 @@ impl Drop for WorkerState {
 }
 
 fn run_worker_loop(dylib_path: &Path) -> ExitCode {
-    let mut state = match WorkerState::load(dylib_path) {
+    let mut state = match WorkerState::load(dylib_path).and_then(|s| {
+        s.verify_unwind_canary()?;
+        Ok(s)
+    }) {
         Ok(s) => {
             if write_worker_response(&WorkerResponse::Ack).is_err() {
                 return ExitCode::from(1);

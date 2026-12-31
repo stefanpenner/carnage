@@ -1,0 +1,7 @@
+{
+  "hot_runner_ready": true,
+  "test_mode": "daemon-hot-patch",
+  "tests_failed": ["scen_expect_panic::tests::panics_with_expected_msg"],
+  "expect_no_fallback": true,
+  "verify_worker_survives": true
+}
