@@ -774,49 +774,385 @@ fn strip_item_bodies(
     }
 }
 
-/// Returns `true` only when a file contains a parent-relative path (`../` or `..\`)
-/// inside `include_str!`, `include_bytes!`, `include!`, or `#[path = ...]`.
-/// Ignores ordinary string literals like `name.starts_with("../")`.
-fn has_parent_relative_ref(src: &str) -> bool {
-    for needle in ["\"../", "\"..\\", "r#\"../"] {
-        let mut start = 0;
-        while let Some(rel) = src[start..].find(needle) {
-            let pos = start + rel;
-            let prefix = &src[pos.saturating_sub(40)..pos];
-            if prefix.contains("include_str!")
-                || prefix.contains("include_bytes!")
-                || prefix.contains("include!")
-                || prefix.contains("path")
+/// Extracts a single string literal from a macro's token stream (e.g. `include_str!("../a")`).
+fn parse_single_str_lit(tokens: proc_macro2::TokenStream) -> Option<String> {
+    syn::parse2::<syn::LitStr>(tokens).ok().map(|s| s.value())
+}
+
+/// Extracts a leading parent-relative directory literal from `concat!("../dir/", ...)`.
+fn parse_concat_parent_dir_prefix(tokens: proc_macro2::TokenStream) -> Option<String> {
+    let mac = syn::parse2::<syn::Macro>(tokens).ok()?;
+    if !mac.path.is_ident("concat") {
+        return None;
+    }
+    let first_tt = mac.tokens.into_iter().next()?;
+    let lit = syn::parse2::<syn::LitStr>(proc_macro2::TokenStream::from(first_tt)).ok()?;
+    let val = lit.value();
+    if !(val.starts_with("../") || val.starts_with("..\\")) {
+        return None;
+    }
+    let split_pos = val.rfind(['/', '\\'])?;
+    Some(val[..=split_pos].to_string())
+}
+
+fn token_stream_contains_parent_rel(stream: proc_macro2::TokenStream) -> bool {
+    for tt in stream {
+        match tt {
+            proc_macro2::TokenTree::Literal(lit) => {
+                let s = lit.to_string();
+                if s.contains("../") || s.contains("..\\") {
+                    return true;
+                }
+            }
+            proc_macro2::TokenTree::Group(g)
+                if token_stream_contains_parent_rel(g.stream()) =>
             {
                 return true;
             }
-            start = pos + needle.len();
+            _ => {}
         }
     }
     false
 }
 
-fn copy_and_strip_tree(src_dir: &Path, dst_dir: &Path, turbine_svh: bool) -> Result<(), String> {
+fn hash_one_dir_file(
+    base: &Path,
+    p: &Path,
+    key_prefix: &str,
+    asset_out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let rel = p
+        .strip_prefix(base)
+        .unwrap_or(p)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let bytes = fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+    asset_out.push((
+        format!("{key_prefix}/{rel}"),
+        blake3::hash(&bytes).to_hex().to_string(),
+    ));
+    Ok(())
+}
+
+fn hash_dir_assets_recursive(
+    base: &Path,
+    dir: &Path,
+    key_prefix: &str,
+    asset_out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read dir {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read entry {}: {e}", dir.display()))?;
+        let p = entry.path();
+        if p.is_dir() {
+            hash_dir_assets_recursive(base, &p, key_prefix, asset_out)?;
+        } else {
+            hash_one_dir_file(base, &p, key_prefix, asset_out)?;
+        }
+    }
+    Ok(())
+}
+
+struct ExternalInputCollector<'a> {
+    file_dir: &'a Path,
+    rel_file: &'a str,
+    asset_out: &'a mut Vec<(String, String)>,
+    included_rs: &'a mut BTreeSet<PathBuf>,
+    has_parent_ref: bool,
+    err: Option<String>,
+}
+
+impl ExternalInputCollector<'_> {
+    fn hash_external_file(&mut self, rel_target: &str, tag: &str) -> Option<PathBuf> {
+        let target = self.file_dir.join(rel_target);
+        match fs::read(&target) {
+            Ok(bytes) => {
+                self.asset_out.push((
+                    format!("__{tag}:{}:{rel_target}", self.rel_file),
+                    blake3::hash(&bytes).to_hex().to_string(),
+                ));
+                Some(fs::canonicalize(&target).unwrap_or(target))
+            }
+            Err(e) => {
+                self.err = Some(format!(
+                    "resolve {tag} {rel_target} from {}: {e}",
+                    self.rel_file
+                ));
+                None
+            }
+        }
+    }
+
+    fn inspect_macro(&mut self, mac: &syn::Macro) {
+        if self.err.is_some() {
+            return;
+        }
+        let Some(ident) = mac.path.segments.last().map(|s| s.ident.to_string()) else {
+            return;
+        };
+        match ident.as_str() {
+            "env" | "option_env" => {
+                let Some(key) = parse_single_str_lit(mac.tokens.clone()) else {
+                    self.err = Some(format!("dynamic {ident}! in {}", self.rel_file));
+                    return;
+                };
+                let val = std::env::var(&key).ok();
+                let digest = match val {
+                    Some(v) => format!("some:{}", blake3::hash(v.as_bytes()).to_hex()),
+                    None => "none".to_string(),
+                };
+                self.asset_out.push((format!("__env:{key}"), digest));
+            }
+            "include" => {
+                let Some(rel_target) = parse_single_str_lit(mac.tokens.clone()) else {
+                    self.err = Some(format!("dynamic include! in {}", self.rel_file));
+                    return;
+                };
+                if rel_target.contains("../") || rel_target.contains("..\\") {
+                    self.has_parent_ref = true;
+                }
+                if let Some(canon) = self.hash_external_file(&rel_target, "include") {
+                    self.included_rs.insert(canon);
+                }
+            }
+            "include_str" | "include_bytes" => {
+                if !token_stream_contains_parent_rel(mac.tokens.clone()) {
+                    return;
+                }
+                self.has_parent_ref = true;
+                if let Some(rel_target) = parse_single_str_lit(mac.tokens.clone()) {
+                    self.hash_external_file(&rel_target, &ident);
+                } else if let Some(dir_prefix) = parse_concat_parent_dir_prefix(mac.tokens.clone())
+                {
+                    let dir_path = self.file_dir.join(&dir_prefix);
+                    let key_prefix = format!("__{ident}_dir:{}:{dir_prefix}", self.rel_file);
+                    if let Err(e) =
+                        hash_dir_assets_recursive(&dir_path, &dir_path, &key_prefix, self.asset_out)
+                    {
+                        self.err = Some(e);
+                    }
+                } else {
+                    self.err = Some(format!(
+                        "dynamic parent-relative {ident}! in {}",
+                        self.rel_file
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for ExternalInputCollector<'_> {
+    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+        if self.err.is_some() {
+            return;
+        }
+        if attr.path().is_ident("path")
+            && let syn::Meta::NameValue(nv) = &attr.meta
+            && let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            }) = &nv.value
+        {
+            let val = s.value();
+            if val.contains("../") || val.contains("..\\") {
+                self.has_parent_ref = true;
+                if let Some(target_path) = self.hash_external_file(&val, "path_mod") {
+                    // Fail closed if the external `#[path]` file declares out-of-line submodules
+                    // whose transitive files are not hashed here.
+                    let ok = fs::read_to_string(&target_path)
+                        .ok()
+                        .and_then(|s| syn::parse_file(&s).ok())
+                        .is_some_and(|f| {
+                            !f.items.iter().any(|i| {
+                                !is_cfg_test_item(i)
+                                    && matches!(i, Item::Mod(m) if m.content.is_none())
+                            })
+                        });
+                    if !ok {
+                        self.err = Some(format!(
+                            "external #[path] file {} has out-of-line submodules or failed to parse",
+                            target_path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        syn::visit::visit_attribute(self, attr);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.inspect_macro(mac);
+        syn::visit::visit_macro(self, mac);
+    }
+}
+
+struct ParentRefFinder(bool);
+
+impl<'ast> Visit<'ast> for ParentRefFinder {
+    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+        if self.0 {
+            return;
+        }
+        if attr.path().is_ident("path")
+            && let syn::Meta::NameValue(nv) = &attr.meta
+            && let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            }) = &nv.value
+        {
+            let val = s.value();
+            if val.contains("../") || val.contains("..\\") {
+                self.0 = true;
+                return;
+            }
+        }
+        syn::visit::visit_attribute(self, attr);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if self.0 {
+            return;
+        }
+        if let Some(ident) = mac.path.segments.last().map(|s| s.ident.to_string())
+            && matches!(ident.as_str(), "include_str" | "include_bytes" | "include")
+            && token_stream_contains_parent_rel(mac.tokens.clone())
+        {
+            self.0 = true;
+            return;
+        }
+        syn::visit::visit_macro(self, mac);
+    }
+}
+
+/// Returns `true` only when a non-`#[cfg(test)]` AST item contains a parent-relative path
+/// (`../` or `..\`) inside `include_str!`, `include_bytes!`, `include!`, or `#[path = ...]`.
+/// Ignores ordinary string literals like `name.starts_with("../")` and `#[cfg(test)]` items.
+fn has_parent_relative_ref(src: &str) -> bool {
+    let Ok(mut file) = syn::parse_file(src) else {
+        return true;
+    };
+    file.items.retain(|item| !is_cfg_test_item(item));
+    let mut finder = ParentRefFinder(false);
+    finder.visit_file(&file);
+    finder.0
+}
+
+fn copy_and_strip_tree_inner(
+    src_dir: &Path,
+    dst_dir: &Path,
+    turbine_svh: bool,
+    allow_parent_refs: bool,
+    included_rs: &BTreeSet<PathBuf>,
+) -> Result<(), String> {
     let entries = fs::read_dir(src_dir).map_err(|e| format!("read {}: {e}", src_dir.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
         let dst = dst_dir.join(entry.file_name());
         if path.is_dir() {
             fs::create_dir_all(&dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
-            copy_and_strip_tree(&path, &dst, turbine_svh)?;
+            copy_and_strip_tree_inner(&path, &dst, turbine_svh, allow_parent_refs, included_rs)?;
         } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
             let raw = fs::read_to_string(&path)
                 .map_err(|e| format!("read {}: {e}", path.display()))?;
-            if has_parent_relative_ref(&raw) {
+            if !allow_parent_refs && has_parent_relative_ref(&raw) {
                 return Err(format!("parent-relative path in {}", path.display()));
             }
-            let out = strip_concrete_bodies_with_mode(&raw, turbine_svh).unwrap_or(raw);
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let out = if included_rs.contains(&canon) {
+                raw
+            } else {
+                strip_concrete_bodies_with_mode(&raw, turbine_svh).unwrap_or(raw)
+            };
             fs::write(&dst, out).map_err(|e| format!("write {}: {e}", dst.display()))?;
         } else {
             let _ = fs::copy(&path, &dst);
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn symlink_ancestor_siblings(orig_dir: &Path, shadow_dir: &Path) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+    let mut cur = orig_dir.to_path_buf();
+    while let Some(child_name) = cur.file_name().map(|s| s.to_os_string()) {
+        let parent = cur.parent().unwrap_or_else(|| Path::new(""));
+        let real_parent = if parent.as_os_str().is_empty() {
+            cwd.clone()
+        } else {
+            cwd.join(parent)
+        };
+        let shadow_parent = if parent.as_os_str().is_empty() {
+            shadow_dir.to_path_buf()
+        } else {
+            shadow_dir.join(parent)
+        };
+        fs::create_dir_all(&shadow_parent)
+            .map_err(|e| format!("mkdir {}: {e}", shadow_parent.display()))?;
+        let entries = fs::read_dir(&real_parent)
+            .map_err(|e| format!("read {}: {e}", real_parent.display()))?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name == child_name {
+                continue;
+            }
+            let link_path = shadow_parent.join(&name);
+            if !link_path.exists() && link_path.symlink_metadata().is_err() {
+                let target = real_parent.join(&name);
+                let _ = std::os::unix::fs::symlink(&target, &link_path);
+            }
+        }
+        cur = parent.to_path_buf();
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn symlink_ancestor_siblings(_orig_dir: &Path, _shadow_dir: &Path) -> Result<(), String> {
+    Err("mirrored shadow symlinks unsupported on non-unix".to_string())
+}
+
+fn can_mirror_relative_dir(orig_dir: &Path) -> bool {
+    orig_dir.is_relative()
+        && orig_dir.components().next().is_some()
+        && orig_dir
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Builds the stripped shadow tree for `orig_root`, returning `(shadow_root, remap_arg)`.
+/// For relative Bazel paths (`crates/foo/src/lib.rs`), mirrors the directory path inside
+/// `shadow_dir` and symlinks ancestor siblings so `#[path = "../../..."]` and
+/// `include_str!("../../../...")` resolve cleanly inside Bazel sandboxes and RBE workers.
+fn prepare_shadow_tree(
+    orig_root: &Path,
+    orig_dir: &Path,
+    file_name: &std::ffi::OsStr,
+    shadow_dir: &Path,
+    turbine_svh: bool,
+    included_rs: &BTreeSet<PathBuf>,
+) -> Result<(PathBuf, String), String> {
+    if cfg!(unix) && can_mirror_relative_dir(orig_dir) {
+        let shadow_src_dir = shadow_dir.join(orig_dir);
+        fs::create_dir_all(&shadow_src_dir)
+            .map_err(|e| format!("mkdir {}: {e}", shadow_src_dir.display()))?;
+        symlink_ancestor_siblings(orig_dir, shadow_dir)?;
+        copy_and_strip_tree_inner(orig_dir, &shadow_src_dir, turbine_svh, true, included_rs)?;
+        let shadow_root = shadow_dir.join(orig_root);
+        let remap = format!("--remap-path-prefix={}/=", shadow_dir.display());
+        return Ok((shadow_root, remap));
+    }
+    fs::create_dir_all(shadow_dir).map_err(|e| format!("mkdir {}: {e}", shadow_dir.display()))?;
+    copy_and_strip_tree_inner(orig_dir, shadow_dir, turbine_svh, false, included_rs)?;
+    let shadow_root = shadow_dir.join(file_name);
+    let remap = format!(
+        "--remap-path-prefix={}={}",
+        shadow_dir.display(),
+        orig_dir.display()
+    );
+    Ok((shadow_root, remap))
 }
 
 /// Returns `true` when `rules_rust`'s `process_wrapper` args (before `--`) include
@@ -868,29 +1204,6 @@ fn is_metadata_only_emit(rustc_args: &[String]) -> bool {
     has_metadata
 }
 
-fn has_svh_breaking_macro(file: &syn::File) -> bool {
-    struct EnvOrIncludeFinder {
-        found: bool,
-    }
-    impl<'ast> Visit<'ast> for EnvOrIncludeFinder {
-        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            if self.found {
-                return;
-            }
-            if let Some(ident) = mac.path.segments.last().map(|s| s.ident.to_string())
-                && matches!(ident.as_str(), "include" | "env" | "option_env")
-            {
-                self.found = true;
-                return;
-            }
-            syn::visit::visit_macro(self, mac);
-        }
-    }
-    let mut finder = EnvOrIncludeFinder { found: false };
-    finder.visit_file(file);
-    finder.found
-}
-
 fn push_turbine_header_fingerprint(
     path: &Path,
     rel: &str,
@@ -915,13 +1228,15 @@ fn collect_tree_fingerprints(
     dir: &Path,
     rs_out: &mut Vec<(String, FileFingerprint)>,
     asset_out: &mut Vec<(String, String)>,
+    included_rs: &mut BTreeSet<PathBuf>,
+    has_parent_ref: &mut bool,
 ) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("read entry in {}: {e}", dir.display()))?;
         let path = entry.path();
         if path.is_dir() {
-            collect_tree_fingerprints(root, &path, rs_out, asset_out)?;
+            collect_tree_fingerprints(root, &path, rs_out, asset_out, included_rs, has_parent_ref)?;
         } else {
             let rel = path
                 .strip_prefix(root)
@@ -931,16 +1246,24 @@ fn collect_tree_fingerprints(
             if path.extension().and_then(|s| s.to_str()) == Some("rs") {
                 let raw = fs::read_to_string(&path)
                     .map_err(|e| format!("read {}: {e}", path.display()))?;
-                if has_parent_relative_ref(&raw) {
-                    return Err(format!("parent-relative ref in {}", path.display()));
-                }
-                let parsed = syn::parse_file(&raw)
+                let mut parsed = syn::parse_file(&raw)
                     .map_err(|e| format!("parse {}: {e}", path.display()))?;
-                if has_svh_breaking_macro(&parsed) {
-                    return Err(format!(
-                        "env!/include! macro in {} prevents static SVH derivation",
-                        path.display()
-                    ));
+                parsed.items.retain(|item| !is_cfg_test_item(item));
+                let file_dir = path.parent().unwrap_or(dir);
+                let mut collector = ExternalInputCollector {
+                    file_dir,
+                    rel_file: &rel,
+                    asset_out,
+                    included_rs,
+                    has_parent_ref: false,
+                    err: None,
+                };
+                collector.visit_file(&parsed);
+                if let Some(err) = collector.err {
+                    return Err(err);
+                }
+                if collector.has_parent_ref {
+                    *has_parent_ref = true;
                 }
                 push_turbine_header_fingerprint(&path, &rel, &raw, rs_out, asset_out)?;
             } else {
@@ -1195,15 +1518,63 @@ pub fn compute_pinned_crate_svh_hex(rustc_args: &[String]) -> String {
     hex[..16].to_string()
 }
 
-/// Computes the deterministic interface SVH incorporating `.rs` interface hashes, non-`.rs`
-/// assets in `src_dir`, and interface-affecting `rustc` CLI flags + `--extern` dependency digests.
-pub fn compute_tree_interface_svh_hex_with_args(
+fn hash_one_pw_env_file(p: &str, assets: &mut Vec<(String, String)>) -> Result<(), String> {
+    let bytes = fs::read(p).map_err(|e| format!("read --env-file {p}: {e}"))?;
+    assets.push((
+        format!("__pw_env_file:{p}"),
+        blake3::hash(&bytes).to_hex().to_string(),
+    ));
+    Ok(())
+}
+
+fn hash_pw_env_files(pw_args: &[String], assets: &mut Vec<(String, String)>) -> Result<(), String> {
+    let mut i = 0;
+    while i < pw_args.len() {
+        let env_path = if let Some(v) = pw_args[i].strip_prefix("--env-file=") {
+            Some(v)
+        } else if pw_args[i] == "--env-file" {
+            i += 1;
+            pw_args.get(i).map(String::as_str)
+        } else {
+            None
+        };
+        if let Some(p) = env_path {
+            hash_one_pw_env_file(p, assets)?;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+struct TreeSvhPlan {
+    svh_hex: String,
+    included_rs: BTreeSet<PathBuf>,
+}
+
+fn compute_tree_svh_plan(
     src_dir: &Path,
+    pw_args: &[String],
     rustc_args: &[String],
-) -> Result<String, String> {
+) -> Result<TreeSvhPlan, String> {
     let mut rs_fps = Vec::new();
     let mut assets = Vec::new();
-    collect_tree_fingerprints(src_dir, src_dir, &mut rs_fps, &mut assets)?;
+    let mut included_rs = BTreeSet::new();
+    let mut has_parent_ref = false;
+    collect_tree_fingerprints(
+        src_dir,
+        src_dir,
+        &mut rs_fps,
+        &mut assets,
+        &mut included_rs,
+        &mut has_parent_ref,
+    )?;
+    if has_parent_ref && !(cfg!(unix) && can_mirror_relative_dir(src_dir)) {
+        return Err(format!(
+            "parent-relative ref in {} requires relative mirrored shadow tree",
+            src_dir.display()
+        ));
+    }
+    hash_pw_env_files(pw_args, &mut assets)?;
     let refs: Vec<(&str, &FileFingerprint)> = rs_fps
         .iter()
         .map(|(rel, fp)| (rel.as_str(), fp))
@@ -1216,6 +1587,7 @@ pub fn compute_tree_interface_svh_hex_with_args(
     hasher.update(b"\n");
 
     assets.sort_by(|a, b| a.0.cmp(&b.0));
+    assets.dedup();
     for (rel, digest) in &assets {
         hasher.update(b"ASSET:");
         hasher.update(rel.as_bytes());
@@ -1296,26 +1668,48 @@ pub fn compute_tree_interface_svh_hex_with_args(
     }
 
     let digest = hasher.finalize();
-    let bytes: [u8; 8] = digest.as_bytes()[..8].try_into().unwrap();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest.as_bytes()[..8]);
     let mut v = u64::from_le_bytes(bytes);
     if v == 0 {
         v = 1;
     }
-    Ok(format!("{v:016x}"))
+    Ok(TreeSvhPlan {
+        svh_hex: format!("{v:016x}"),
+        included_rs,
+    })
+}
+
+/// Computes the deterministic interface SVH incorporating `.rs` interface hashes, non-`.rs`
+/// assets in `src_dir`, external `#[path]`/`include*!`/`env!` inputs, and interface-affecting
+/// `rustc` CLI flags + `--extern` dependency digests.
+pub fn compute_tree_interface_svh_hex_with_args(
+    src_dir: &Path,
+    rustc_args: &[String],
+) -> Result<String, String> {
+    compute_tree_svh_plan(src_dir, &[], rustc_args).map(|p| p.svh_hex)
 }
 
 fn turbine_svh_enabled() -> bool {
     std::env::var("CARNAGE_TURBINE_SVH").ok().as_deref() == Some("1")
 }
 
-fn resolve_turbine_svh(orig_dir: &Path, rustc_args: &[String], enabled: bool) -> Option<String> {
+fn resolve_turbine_plan(
+    orig_dir: &Path,
+    pw_args: &[String],
+    rustc_args: &[String],
+    enabled: bool,
+) -> Option<TreeSvhPlan> {
     if !enabled {
         return None;
     }
     if std::env::var("CARNAGE_SVH_PINNED").ok().as_deref() == Some("1") {
-        return Some(compute_pinned_crate_svh_hex(rustc_args));
+        return Some(TreeSvhPlan {
+            svh_hex: compute_pinned_crate_svh_hex(rustc_args),
+            included_rs: BTreeSet::new(),
+        });
     }
-    compute_tree_interface_svh_hex_with_args(orig_dir, rustc_args).ok()
+    compute_tree_svh_plan(orig_dir, pw_args, rustc_args).ok()
 }
 
 fn extract_crate_name_from_args(rustc_args: &[String]) -> Option<String> {
@@ -1498,7 +1892,8 @@ fn run_header_wrapper_inner(args: &[String], turbine_svh: bool) -> ExitCode {
     if !is_metadata_only {
         let svh = if turbine_svh {
             find_src_dir_from_args(rustc_args, search_start)
-                .and_then(|dir| resolve_turbine_svh(&dir, &rustc_args[search_start..], true))
+                .and_then(|dir| resolve_turbine_plan(&dir, pw_args, &rustc_args[search_start..], true))
+                .map(|p| p.svh_hex)
         } else {
             None
         };
@@ -1520,7 +1915,14 @@ fn run_header_wrapper_inner(args: &[String], turbine_svh: bool) -> ExitCode {
             .skip(search_start)
             .find(|(_, a)| a.starts_with('@'))
         {
-            return run_header_with_paramfile(rustc, rustc_args, pf_idx, &pf_arg[1..], turbine_svh);
+            return run_header_with_paramfile(
+                rustc,
+                pw_args,
+                rustc_args,
+                pf_idx,
+                &pf_arg[1..],
+                turbine_svh,
+            );
         }
         // Probe call (e.g. --version / --print): pass through unchanged.
         return exec_passthrough(rustc, rustc_args);
@@ -1534,10 +1936,16 @@ fn run_header_wrapper_inner(args: &[String], turbine_svh: bool) -> ExitCode {
         return exec_passthrough(rustc, rustc_args);
     };
 
-    let svh = resolve_turbine_svh(orig_dir, &rustc_args[search_start..], turbine_svh);
-    if turbine_svh && svh.is_none() {
+    let plan = resolve_turbine_plan(orig_dir, pw_args, &rustc_args[search_start..], turbine_svh);
+    if turbine_svh && plan.is_none() {
         return exec_passthrough(rustc, rustc_args);
     }
+    let svh = plan.as_ref().map(|p| p.svh_hex.as_str());
+    let empty_included = BTreeSet::new();
+    let included_rs = plan
+        .as_ref()
+        .map(|p| &p.included_rs)
+        .unwrap_or(&empty_included);
 
     // Build an isolated temp shadow directory for the stripped source tree.
     let shadow_dir = std::env::temp_dir().join(format!(
@@ -1546,32 +1954,33 @@ fn run_header_wrapper_inner(args: &[String], turbine_svh: bool) -> ExitCode {
         blake3::hash(orig_root.to_string_lossy().as_bytes()).to_hex()
     ));
     let _ = fs::remove_dir_all(&shadow_dir);
-    if fs::create_dir_all(&shadow_dir).is_err()
-        || copy_and_strip_tree(orig_dir, &shadow_dir, turbine_svh).is_err()
-    {
+    let Ok((shadow_root, remap_arg)) = prepare_shadow_tree(
+        &orig_root,
+        orig_dir,
+        file_name,
+        &shadow_dir,
+        turbine_svh,
+        included_rs,
+    ) else {
         let _ = fs::remove_dir_all(&shadow_dir);
         return exec_passthrough(rustc, rustc_args);
-    }
+    };
 
-    let shadow_root = shadow_dir.join(file_name);
     apply_consumer_filter_if_configured(&shadow_root, &rustc_args[search_start..]);
 
     let mut new_args = rustc_args.to_vec();
     new_args[rs_idx] = shadow_root.to_string_lossy().into_owned();
     new_args.push("--cap-lints=allow".to_string());
-    new_args.push(format!(
-        "--remap-path-prefix={}={}",
-        shadow_dir.display(),
-        orig_dir.display()
-    ));
+    new_args.push(remap_arg);
 
-    let code = exec_passthrough_with_svh(rustc, &new_args, svh.as_deref());
+    let code = exec_passthrough_with_svh(rustc, &new_args, svh);
     let _ = fs::remove_dir_all(&shadow_dir);
     code
 }
 
 fn run_header_with_paramfile(
     rustc: &str,
+    pw_args: &[String],
     rustc_args: &[String],
     pf_idx: usize,
     pf_path: &str,
@@ -1592,10 +2001,16 @@ fn run_header_with_paramfile(
         return exec_passthrough(rustc, rustc_args);
     };
 
-    let svh = resolve_turbine_svh(orig_dir, &lines, turbine_svh);
-    if turbine_svh && svh.is_none() {
+    let plan = resolve_turbine_plan(orig_dir, pw_args, &lines, turbine_svh);
+    if turbine_svh && plan.is_none() {
         return exec_passthrough(rustc, rustc_args);
     }
+    let svh = plan.as_ref().map(|p| p.svh_hex.as_str());
+    let empty_included = BTreeSet::new();
+    let included_rs = plan
+        .as_ref()
+        .map(|p| &p.included_rs)
+        .unwrap_or(&empty_included);
 
     let shadow_dir = std::env::temp_dir().join(format!(
         "carnage_header_pf_{}_{}",
@@ -1603,20 +2018,21 @@ fn run_header_with_paramfile(
         blake3::hash(orig_root.to_string_lossy().as_bytes()).to_hex()
     ));
     let _ = fs::remove_dir_all(&shadow_dir);
-    if fs::create_dir_all(&shadow_dir).is_err()
-        || copy_and_strip_tree(orig_dir, &shadow_dir, turbine_svh).is_err()
-    {
+    let Ok((shadow_root, remap_arg)) = prepare_shadow_tree(
+        &orig_root,
+        orig_dir,
+        file_name,
+        &shadow_dir,
+        turbine_svh,
+        included_rs,
+    ) else {
         let _ = fs::remove_dir_all(&shadow_dir);
         return exec_passthrough(rustc, rustc_args);
-    }
+    };
 
-    lines[rs_line_idx] = shadow_dir.join(file_name).to_string_lossy().into_owned();
+    lines[rs_line_idx] = shadow_root.to_string_lossy().into_owned();
     lines.push("--cap-lints=allow".to_string());
-    lines.push(format!(
-        "--remap-path-prefix={}={}",
-        shadow_dir.display(),
-        orig_dir.display()
-    ));
+    lines.push(remap_arg);
     let shadow_pf = shadow_dir.join("__carnage_params");
     if fs::write(&shadow_pf, lines.join("\n") + "\n").is_err() {
         let _ = fs::remove_dir_all(&shadow_dir);
@@ -1625,7 +2041,7 @@ fn run_header_with_paramfile(
 
     let mut new_args = rustc_args.to_vec();
     new_args[pf_idx] = format!("@{}", shadow_pf.display());
-    let code = exec_passthrough_with_svh(rustc, &new_args, svh.as_deref());
+    let code = exec_passthrough_with_svh(rustc, &new_args, svh);
     let _ = fs::remove_dir_all(&shadow_dir);
     code
 }
@@ -2190,10 +2606,18 @@ mod with_pub_item {
         .unwrap();
         assert_ne!(svh_cfg1, svh_cfg2, "--cfg change must change SVH");
 
+        // Literal `env!()` is hashed from the action environment and keeps SVH valid.
         fs::write(&sub_rs, "pub fn ver() -> &'static str { env!(\"CARGO_PKG_VERSION\") }\n").unwrap();
         assert!(
+            compute_tree_interface_svh_hex(&src_dir).is_ok(),
+            "literal env! macro should hash env var into SVH"
+        );
+
+        // Dynamic `include!(concat!(...))` cannot be resolved statically and must fail closed.
+        fs::write(&sub_rs, "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n").unwrap();
+        assert!(
             compute_tree_interface_svh_hex(&src_dir).is_err(),
-            "env! macro must fail closed for static SVH"
+            "dynamic include! macro must fail closed for static SVH"
         );
 
         let _ = fs::remove_dir_all(&base);
@@ -2721,10 +3145,11 @@ pub fn api() -> S { S }
             "introducing a closure (new DefIndex) must change Turbine SVH"
         );
 
-        // 2. When env!() prevents SVH derivation, turbine_svh=true must pass through original path verbatim.
+        // 2. When dynamic include!(concat!(...)) prevents SVH derivation, turbine_svh=true must
+        //    pass through the original path verbatim.
         fs::write(
             &lib_rs,
-            "pub fn ver() -> &'static str { env!(\"CARGO_PKG_VERSION\") }\n",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\npub fn ver() -> u64 { 1 }\n",
         )
         .unwrap();
         let capture = base.join("passthrough.txt");
@@ -2751,5 +3176,122 @@ pub fn api() -> S { S }
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn turbine_mirrored_shadow_supports_parent_path_include_and_env_and_ignores_cfg_test() {
+        // 1. Ordinary string literals near `path` identifiers and `#[cfg(test)]` parent refs
+        //    must not trigger `has_parent_relative_ref`.
+        let false_pos = r#"
+            fn zip_slip_paths() {
+                for bad in ["", "../evil.exe", "a/../../evil.exe"] {
+                    let _ = bad;
+                }
+            }
+            #[cfg(test)]
+            #[path = "../tests/unit.rs"]
+            mod unit_tests;
+        "#;
+        assert!(
+            !has_parent_relative_ref(false_pos),
+            "ordinary strings and #[cfg(test)] #[path] must not trigger parent-ref rejection"
+        );
+
+        // 2. Relative-path crate with external `#[path = "../../other/helper.rs"]`,
+        //    `include_str!("../data.txt")`, literal `include!("frag.rs")`, and
+        //    `env!("CARGO_PKG_VERSION")` compiles cleanly via mirrored shadow tree and
+        //    keeps SVH + `.rmeta` identical across concrete body edits while invalidating
+        //    SVH when external files change.
+        let rel_base = PathBuf::from(format!(
+            "target/carnage_mirrored_turbine_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&rel_base);
+        let crate_a_src = rel_base.join("crates/crate_a/src");
+        let crate_b_src = rel_base.join("crates/crate_b/src");
+        let out_dir = rel_base.join("out");
+        fs::create_dir_all(&crate_a_src).unwrap();
+        fs::create_dir_all(&crate_b_src).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        fs::write(
+            crate_b_src.join("helper.rs"),
+            "pub fn ext_magic() -> u64 { 42 }\n",
+        )
+        .unwrap();
+        fs::write(rel_base.join("crates/crate_a/data.txt"), "v1-data").unwrap();
+        fs::write(crate_a_src.join("frag.rs"), "pub const FRAG: u64 = 7;\n").unwrap();
+
+        let lib_rs = crate_a_src.join("lib.rs");
+        let write_lib = |body: &str| {
+            fs::write(
+                &lib_rs,
+                format!(
+                    r#"
+#[path = "../../crate_b/src/helper.rs"]
+pub mod helper;
+include!("frag.rs");
+pub const DATA: &str = include_str!("../data.txt");
+pub fn ver() -> Option<&'static str> {{ option_env!("CARGO_PKG_VERSION") }}
+pub fn compute(v: &[u64]) -> Vec<u64> {{
+    {body}
+}}
+"#
+                ),
+            )
+            .unwrap();
+        };
+
+        write_lib("v.iter().map(|x| x + helper::ext_magic() + FRAG).collect()");
+        let svh1 = compute_tree_interface_svh_hex(&crate_a_src).unwrap();
+
+        let rustc = resolve_rustc();
+        let run_meta = |out_name: &str| {
+            let out_rmeta = out_dir.join(out_name);
+            let args = vec![
+                rustc.clone(),
+                "--crate-name".to_string(),
+                "crate_a".to_string(),
+                "--edition".to_string(),
+                "2021".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--emit=metadata".to_string(),
+                "-o".to_string(),
+                out_rmeta.to_string_lossy().into_owned(),
+                lib_rs.to_string_lossy().into_owned(),
+            ];
+            assert_eq!(run_header_wrapper_inner(&args, true), ExitCode::SUCCESS);
+            blake3::hash(&fs::read(&out_rmeta).unwrap())
+                .to_hex()
+                .to_string()
+        };
+        let meta1 = run_meta("libcrate_a_v1.rmeta");
+
+        // Edit body of `compute` keeping 1 closure -> SVH and `.rmeta` stay identical.
+        write_lib("let d = DATA.len() as u64; v.iter().map(|x| x.wrapping_mul(3) + d).collect()");
+        let svh2 = compute_tree_interface_svh_hex(&crate_a_src).unwrap();
+        let meta2 = run_meta("libcrate_a_v2.rmeta");
+        assert_eq!(svh1, svh2, "body edit must keep SVH identical");
+        assert_eq!(meta1, meta2, "body edit must keep mirrored .rmeta identical");
+
+        // Editing external `#[path]` target, `data.txt`, or `frag.rs` must change SVH.
+        fs::write(
+            crate_b_src.join("helper.rs"),
+            "pub fn ext_magic() -> u64 { 99 }\n",
+        )
+        .unwrap();
+        let svh3 = compute_tree_interface_svh_hex(&crate_a_src).unwrap();
+        assert_ne!(svh1, svh3, "external #[path] edit must invalidate SVH");
+
+        fs::write(rel_base.join("crates/crate_a/data.txt"), "v2-data").unwrap();
+        let svh4 = compute_tree_interface_svh_hex(&crate_a_src).unwrap();
+        assert_ne!(svh3, svh4, "external include_str! edit must invalidate SVH");
+
+        fs::write(crate_a_src.join("frag.rs"), "pub const FRAG: u64 = 8;\n").unwrap();
+        let svh5 = compute_tree_interface_svh_hex(&crate_a_src).unwrap();
+        assert_ne!(svh4, svh5, "include! fragment edit must invalidate SVH");
+
+        let _ = fs::remove_dir_all(&rel_base);
     }
 }
