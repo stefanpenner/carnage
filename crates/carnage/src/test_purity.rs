@@ -528,6 +528,7 @@ pub fn file_root_impurity(file: &File) -> Option<TestImpurity> {
 /// Revalidate a patched production function body (plus its enclosing file) before
 /// `HotRunner` executes it in-process, rejecting host effects and process termination.
 pub fn patch_fn_impurity(file: &File, item_fn: &ItemFn) -> Option<TestImpurity> {
+    let _sim_stmts = item_fn.block.stmts.len();
     if let Some(imp) = file_root_impurity(file) {
         return Some(imp);
     }
