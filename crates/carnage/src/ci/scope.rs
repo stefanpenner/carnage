@@ -56,6 +56,8 @@ pub(crate) struct MetaPkg {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) manifest_path: PathBuf,
+    #[serde(default)]
+    source: Option<String>,
     dependencies: Vec<MetaDep>,
     pub(crate) targets: Vec<MetaTarget>,
     #[serde(default)]
@@ -97,6 +99,7 @@ pub(crate) struct WorkspaceGraph {
     resolve_deps: BTreeMap<String, Vec<String>>,
     resolve_feats: BTreeMap<String, Vec<String>>,
     pub(crate) manifest_dirs: BTreeMap<String, PathBuf>,
+    pub(crate) non_member_path_dirs: Vec<PathBuf>,
     pub(crate) rdeps: BTreeMap<String, BTreeSet<String>>,
     pub(crate) build_rdeps: BTreeSet<String>,
     pub(crate) proc_macros: BTreeSet<String>,
@@ -126,6 +129,7 @@ pub(crate) fn load_workspace_graph(root: &Path, no_deps: bool) -> Result<Workspa
 
     let (mut members, mut member_id, mut manifest_dirs) = (BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
     let (mut proc_macros, mut build_scripts) = (BTreeSet::new(), BTreeSet::new());
+    let mut non_member_path_dirs = Vec::new();
     let mut pkgs = BTreeMap::new();
 
     for pkg in meta.packages {
@@ -142,6 +146,11 @@ pub(crate) fn load_workspace_graph(root: &Path, no_deps: bool) -> Result<Workspa
                     build_scripts.insert(fs::canonicalize(&t.src_path).unwrap_or_else(|_| t.src_path.clone()));
                 }
             }
+        } else if pkg.source.is_none()
+            && let Some(dir) = pkg.manifest_path.parent()
+        {
+            non_member_path_dirs
+                .push(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
         }
         pkgs.insert(pkg.id.clone(), pkg);
     }
@@ -175,6 +184,7 @@ pub(crate) fn load_workspace_graph(root: &Path, no_deps: bool) -> Result<Workspa
         resolve_deps,
         resolve_feats,
         manifest_dirs,
+        non_member_path_dirs,
         rdeps,
         build_rdeps,
         proc_macros,
@@ -205,11 +215,22 @@ impl WorkspaceGraph {
 
     pub(crate) fn owner_for_file(&self, abs_file: &Path) -> Option<String> {
         let canon = fs::canonicalize(abs_file).unwrap_or_else(|_| abs_file.to_path_buf());
-        self.manifest_dirs
+        let best_member = self
+            .manifest_dirs
             .iter()
             .filter(|(_, mdir)| canon.starts_with(mdir))
-            .max_by_key(|(_, mdir)| mdir.components().count())
-            .map(|(pkg, _)| pkg.clone())
+            .max_by_key(|(_, mdir)| mdir.components().count());
+        let best_non_member_depth = self
+            .non_member_path_dirs
+            .iter()
+            .filter(|pdir| canon.starts_with(pdir))
+            .map(|pdir| pdir.components().count())
+            .max();
+        match (best_member, best_non_member_depth) {
+            (Some((_, mdir)), Some(nm_depth)) if nm_depth >= mdir.components().count() => None,
+            (Some((pkg, _)), _) => Some(pkg.clone()),
+            (None, _) => None,
+        }
     }
 
     /// Collects `(target_id -> features)` and `default_enabled` targets activated by `src_id`
@@ -858,6 +879,38 @@ mod symlink_tests {
         symlink(base.join("ext_dir"), base.join("crate_a/src/linked")).unwrap();
         let mut files3 = Vec::new();
         assert!(collect_rs_files(&base.join("crate_a"), &mut files3).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn owner_for_file_returns_none_for_nested_non_member_path_dep() {
+        let base = std::env::temp_dir().join(format!(
+            "carnage_non_member_owner_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("vendor/helper/src")).unwrap();
+        fs::write(
+            base.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nhelper = { path = \"vendor/helper\" }\n",
+        )
+        .unwrap();
+        fs::write(base.join("src/main.rs"), "fn main() { let _ = helper::v(); }\n").unwrap();
+        fs::write(
+            base.join("vendor/helper/Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(base.join("vendor/helper/src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+
+        let graph = load_workspace_graph(&base, false).expect("load workspace graph");
+        assert_eq!(graph.owner_for_file(&base.join("src/main.rs")).as_deref(), Some("app"));
+        assert_eq!(
+            graph.owner_for_file(&base.join("vendor/helper/src/lib.rs")),
+            None,
+            "nested non-member path dep must not be misattributed to root package"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }
