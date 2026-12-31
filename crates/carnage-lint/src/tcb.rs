@@ -93,7 +93,7 @@ fn requires_test(meta: &Meta) -> bool {
     }
     let Meta::List(list) = meta else { return false };
     let Ok(parts) =
-        list.parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+        list.parse_args_with(syn::punctuated::Punctuated::<Meta, syn::token::Comma>::parse_terminated)
     else {
         return false;
     };

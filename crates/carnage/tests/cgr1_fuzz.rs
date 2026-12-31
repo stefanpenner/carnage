@@ -387,15 +387,15 @@ fn fuzz_02_elf64_macho64_ar_and_demangler_never_panic() {
         let _ = parse_object_or_archive(&buf);
     }
 
-    // 2. 2,000 random / malformed legacy `_ZN` and v0 `_R` symbol strings.
-    let alphabet: &[u8] = b"_ZNRE0123456789abcdefCsNvMnCu$LP$.:<>!@#\xC3\xA9";
+    // 2. 2,000 random / malformed legacy `_ZN` and v0 `_R` symbol strings (including `B<n>_` backrefs).
+    let alphabet: &[u8] = b"_ZNRE0123456789abcdefCsNvMnCuXYIBGLK$LP$.:<>!@#\xC3\xA9";
     for case in 0..2000usize {
         let len = rng.gen_range(128);
         let mut s = String::new();
         match case % 4 {
             0 => s.push_str("_ZN"),
             1 => s.push_str("_R"),
-            2 => s.push_str("__RNvCs"),
+            2 => s.push_str("__RNvMs0_"),
             _ => {}
         }
         for _ in 0..len {

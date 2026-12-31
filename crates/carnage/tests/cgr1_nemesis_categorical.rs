@@ -1379,3 +1379,201 @@ fn nemesis_06_feature_unification_workspace_narrows_with_unified_compile() {
         "compile_workspace_for_features must activate `extra` and catch t_extra_only failure: ok={all_ok} summary={summary:?}"
     );
 }
+
+#[test]
+fn nemesis_07_lifetime_inherent_impl_narrowing_and_inlined_decoy_guard() {
+    use carnage::cgr1::{
+        Cgr1Archive, Cgr1DiffEntry, Cgr1Directory, Cgr1EditSummary, Cgr1EvalRequest, Cgr1InputRole,
+        Cgr1Node, Cgr1Shard, Cgr1TargetKind, Cgr1UnitDir, Csr, NODE_FLAG_TEST, blake3_bridge_id,
+        encode_cgr1_archive, evaluate_cgr1,
+    };
+
+    // Part A: Real rustc/cargo E2E proof that `#[allow(...)] impl<'a> Gauge<'a>` narrows
+    // directly to the calling unit test (no false widening on angle-bracketed inherent impls!).
+    let repo = TempRepo::new("lifetime_impl_narrow");
+    repo.write(".gitignore", "target/\n");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/widgets\"]\nresolver = \"2\"\n",
+    );
+    repo.write(
+        "crates/widgets/Cargo.toml",
+        "[package]\nname = \"widgets\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    repo.write(
+        "crates/widgets/src/lib.rs",
+        "pub mod gauge;\n",
+    );
+    repo.write(
+        "crates/widgets/src/gauge.rs",
+        r#"pub struct Gauge<'a> {
+    pub label: &'a str,
+}
+
+#[allow(dead_code)]
+impl<'a> Gauge<'a> {
+    #[inline(never)]
+    pub fn render_gauge(&self) -> usize {
+        self.label.len() + 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Gauge;
+
+    #[test]
+    fn t_gauge() {
+        let g = Gauge { label: "ok" };
+        assert_eq!(g.render_gauge(), 3);
+    }
+
+    #[test]
+    fn t_unrelated() {
+        assert_eq!(2 + 2, 4);
+    }
+}
+"#,
+    );
+    repo.generate_lockfile();
+    let base = repo.commit("base lifetime inherent impl");
+    let arch = repo.path().join("target/widgets.cgr1");
+    build_cgr1_archive(
+        repo.path(),
+        &Cgr1BuildOptions {
+            out_path: Some(arch.clone()),
+            publish_mq: false,
+            carnage_bin: Some(carnage_bin()),
+            ..Cgr1BuildOptions::default()
+        },
+    )
+    .expect("build widgets CGR1");
+
+    repo.write(
+        "crates/widgets/src/gauge.rs",
+        r#"pub struct Gauge<'a> {
+    pub label: &'a str,
+}
+
+#[allow(dead_code)]
+impl<'a> Gauge<'a> {
+    #[inline(never)]
+    pub fn render_gauge(&self) -> usize {
+        self.label.len() + 99
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Gauge;
+
+    #[test]
+    fn t_gauge() {
+        let g = Gauge { label: "ok" };
+        assert_eq!(g.render_gauge(), 3);
+    }
+
+    #[test]
+    fn t_unrelated() {
+        assert_eq!(2 + 2, 4);
+    }
+}
+"#,
+    );
+    let head = repo.commit("edit Gauge::render_gauge body");
+    let q = query_cgr1_for_diff(&arch, repo.path(), &base, &head, "debug", "").unwrap();
+    match &q.decision {
+        Cgr1Decision::Narrow { targets, .. } => {
+            assert_eq!(
+                targets,
+                &vec!["test:widgets:lib::gauge::tests::t_gauge".to_string()],
+                "impl<'a> Gauge<'a>::render_gauge MUST narrow strictly to t_gauge"
+            );
+        }
+        other => panic!("expected Narrow for impl<'a> Gauge<'a>::render_gauge, got {other:?}"),
+    }
+
+    // Part B: Soundness lock — when inherent `mycrate::Boxed::ping` is inlined away from the
+    // object shard, decoy nodes `<mycrate::Boxed as mycrate::Decoy>::ping` AND
+    // `<outer::mycrate::Boxed>::ping` MUST NOT satisfy the per-owner inlining guard!
+    let dir = Cgr1Directory {
+        units: vec![Cgr1UnitDir {
+            unit_key: "mycrate:lib".into(),
+            crate_name: "mycrate".into(),
+            target_kind: Cgr1TargetKind::Lib,
+            target_name: "mycrate".into(),
+            flags: 0,
+            inputs: vec![("src/lib.rs".into(), Cgr1InputRole::Source)],
+            shard_offset: 0,
+            shard_len: 0,
+            shard_crc: 0,
+            shard_blake3: [0; 32],
+        }],
+        unit_rdeps: Csr::from_adj(&[vec![]]),
+        all_inputs: vec!["src/lib.rs".into()],
+        input_to_units: Csr::from_adj(&[vec![0]]),
+        bin_to_consumers: Vec::new(),
+        feature_unification_unsafe: false,
+    };
+    let shard = Cgr1Shard {
+        unit_key: "mycrate:lib".into(),
+        unit_complete: true,
+        nodes: vec![
+            Cgr1Node {
+                sym_key: String::new(),
+                demangled_path: "<mycrate::Boxed as mycrate::Decoy>::ping".into(),
+                bridge_id: blake3_bridge_id("decoy_trait"),
+                flags: 0,
+                test_name: String::new(),
+            },
+            Cgr1Node {
+                sym_key: String::new(),
+                demangled_path: "<outer::mycrate::Boxed>::ping".into(),
+                bridge_id: blake3_bridge_id("decoy_outer"),
+                flags: 0,
+                test_name: String::new(),
+            },
+            Cgr1Node {
+                sym_key: String::new(),
+                demangled_path: "mycrate::t_decoy".into(),
+                bridge_id: [0; 16],
+                flags: NODE_FLAG_TEST,
+                test_name: "t_decoy".into(),
+            },
+            Cgr1Node {
+                sym_key: String::new(),
+                demangled_path: "mycrate::t_real_inlined_caller".into(),
+                bridge_id: [0; 16],
+                flags: NODE_FLAG_TEST,
+                test_name: "t_real_inlined_caller".into(),
+            },
+        ],
+        rev_edges: Csr::from_adj(&[vec![2], vec![2], vec![], vec![]]),
+        listed_tests: vec!["t_decoy".into(), "t_real_inlined_caller".into()],
+    };
+    let raw = encode_cgr1_archive("base_tree", [7u8; 32], dir, &[shard]).unwrap();
+    let mut mem_arch = Cgr1Archive::from_bytes(raw).unwrap();
+    let req = Cgr1EvalRequest {
+        expected_baseline_sha: "base_tree".into(),
+        expected_build_digest: [7u8; 32],
+        drift_changes: vec![],
+        pr_changes: vec![Cgr1DiffEntry {
+            status: "M".into(),
+            path: "src/lib.rs".into(),
+        }],
+        edit_summary: Cgr1EditSummary {
+            body_only_verified: true,
+            test_only_verified: false,
+            edited_symbols: vec!["mycrate::Boxed::ping".into()],
+            edited_tests: vec![],
+            has_opaque_macro_edit: false,
+        },
+    };
+    let res = evaluate_cgr1(&mut mem_arch, &req);
+    assert!(
+        compare_shadow_prediction(&res.decision, &["test:mycrate:lib::t_real_inlined_caller".into()])
+            .ok,
+        "inlined inherent method beside trait/outer decoys MUST widen to cover t_real_inlined_caller: {:?}",
+        res.decision
+    );
+}

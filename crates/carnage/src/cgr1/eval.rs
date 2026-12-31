@@ -180,10 +180,29 @@ fn symbol_matches_edit(node_demangled: &str, node_raw: &str, edited: &str) -> bo
     if node_demangled == edited || node_raw == edited {
         return true;
     }
-    // If `edited` is already qualified (`crate::mod::fn` or `mod::fn`), require an exact
-    // boundary-delimited match so `a::helper` never matches `b::helper`.
-    if !node_demangled.is_empty()
-        && let Some(prefix) = node_demangled.strip_suffix(edited)
+    if node_demangled.is_empty() {
+        return false;
+    }
+    if edited.contains("::") {
+        // Qualified edits (`crate::mod::fn` or `crate::mod::Type::method`) MUST match either
+        // verbatim above or as an exact angle-bracketed inherent impl (`<crate::mod::Type>::method`).
+        // Never allow arbitrary outer prefixes (`outer::crate::f`), trait impls (`<Type as Tr>::m`),
+        // or generic instantiations (`<Type<i32>>::m`) to satisfy an edited symbol!
+        if let Some((edited_owner, edited_method)) = edited.rsplit_once("::")
+            && let Some(inner) = node_demangled.strip_prefix('<')
+            && let Some((node_owner, node_method)) = inner.rsplit_once(">::")
+            && !node_owner.contains(" as ")
+            && !node_owner.contains('<')
+            && !node_owner.contains('>')
+            && node_owner == edited_owner
+            && node_method == edited_method
+        {
+            return true;
+        }
+        return false;
+    }
+    // Unqualified bare edit name (no `::`): require a `::`-delimited suffix boundary.
+    if let Some(prefix) = node_demangled.strip_suffix(edited)
         && prefix.ends_with("::")
     {
         return true;
@@ -648,4 +667,48 @@ fn label_covered_by(predicted: &BTreeSet<String>, actual: &str) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbol_matches_edit_handles_inherent_impls_and_rejects_decoys() {
+        // Exact free fn match
+        assert!(symbol_matches_edit("mycrate::leaf", "", "mycrate::leaf"));
+        // Exact angle-bracket inherent impl match (ratatui `Gauge<'a>::render_gauge`)
+        assert!(symbol_matches_edit(
+            "<ratatui_widgets::gauge::Gauge>::render_gauge",
+            "",
+            "ratatui_widgets::gauge::Gauge::render_gauge"
+        ));
+        // Trait impl decoy MUST NOT match inherent impl edit!
+        assert!(!symbol_matches_edit(
+            "<ratatui_widgets::gauge::Gauge as core::fmt::Debug>::render_gauge",
+            "",
+            "ratatui_widgets::gauge::Gauge::render_gauge"
+        ));
+        // Generic instantiation decoy MUST NOT match concrete inherent impl edit!
+        assert!(!symbol_matches_edit(
+            "<ratatui_widgets::gauge::Gauge<i32>>::render_gauge",
+            "",
+            "ratatui_widgets::gauge::Gauge::render_gauge"
+        ));
+        // Outer-module prefix decoy MUST NOT match qualified edit (prevents inlining guard bypass)!
+        assert!(!symbol_matches_edit(
+            "outer::mycrate::leaf",
+            "",
+            "mycrate::leaf"
+        ));
+        assert!(!symbol_matches_edit(
+            "<outer::mycrate::Foo>::m",
+            "",
+            "mycrate::Foo::m"
+        ));
+        // Bare unqualified edit matches boundary-delimited suffix
+        assert!(symbol_matches_edit("mycrate::leaf", "", "leaf"));
+        assert!(symbol_matches_edit("<mycrate::Foo>::leaf", "", "leaf"));
+        assert!(!symbol_matches_edit("mycrate::my_leaf", "", "leaf"));
+    }
 }
