@@ -135,6 +135,26 @@ fn unit_exact_test_label(u: &crate::cgr1::wire::Cgr1UnitDir, test_name: &str) ->
     }
 }
 
+/// Transitive compile/link reverse-dependency closure (strictly `unit_rdeps`, excluding `uid`
+/// itself and never traversing subprocess `Bin -> consumers` edges).
+fn link_rdep_closure(archive: &Cgr1Archive, seed_uid: u32) -> BTreeSet<u32> {
+    let mut visited = BTreeSet::new();
+    let mut q: VecDeque<u32> = VecDeque::new();
+    for &rdep in archive.dir.unit_rdeps.neighbors(seed_uid as usize) {
+        if rdep != seed_uid && visited.insert(rdep) {
+            q.push_back(rdep);
+        }
+    }
+    while let Some(u) = q.pop_front() {
+        for &rdep in archive.dir.unit_rdeps.neighbors(u as usize) {
+            if rdep != seed_uid && visited.insert(rdep) {
+                q.push_back(rdep);
+            }
+        }
+    }
+    visited
+}
+
 fn reverse_unit_closure(archive: &Cgr1Archive, seeds: &BTreeSet<u32>) -> BTreeSet<u32> {
     let mut visited = seeds.clone();
     let mut q: VecDeque<u32> = seeds.iter().copied().collect();
@@ -371,6 +391,10 @@ fn run_lazy_shard_bfs(
         );
     }
 
+    let link_rdeps_by_uid: BTreeMap<u32, BTreeSet<u32>> = closure_vec
+        .iter()
+        .map(|&u| (u, link_rdep_closure(archive, u)))
+        .collect();
     let mut visited: BTreeSet<(u32, u32)> = seed_nodes.iter().copied().collect();
     let mut q: VecDeque<(u32, u32)> = seed_nodes.into_iter().collect();
     let mut targets: BTreeSet<String> = BTreeSet::new();
@@ -416,9 +440,11 @@ fn run_lazy_shard_bfs(
         }
         if let Some(bid) = node_bridge
             && let Some(peers) = global_sym_to_nodes.get(&bid)
+            && let Some(downstream) = link_rdeps_by_uid.get(&uid)
+            && !downstream.is_empty()
         {
             for &(peer_uid, peer_nid) in peers {
-                if visited.insert((peer_uid, peer_nid)) {
+                if downstream.contains(&peer_uid) && visited.insert((peer_uid, peer_nid)) {
                     q.push_back((peer_uid, peer_nid));
                 }
             }

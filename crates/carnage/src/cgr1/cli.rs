@@ -959,11 +959,15 @@ fn run_cgr1_inspect_cli(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let mut explain_file: Option<String> = None;
+    let mut explain_sym: Option<String> = None;
     let mut list_units = false;
     let mut i = 1usize;
     while i < args.len() {
         if args[i] == "--explain-file" && i + 1 < args.len() {
             explain_file = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--explain-symbol" && i + 1 < args.len() {
+            explain_sym = Some(args[i + 1].clone());
             i += 2;
         } else if args[i] == "--units" {
             list_units = true;
@@ -972,7 +976,7 @@ fn run_cgr1_inspect_cli(args: &[String]) -> ExitCode {
             i += 1;
         }
     }
-    let archive = match open_cgr1_file(Path::new(path_str)) {
+    let mut archive = match open_cgr1_file(Path::new(path_str)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("invalid CGR1: {e}");
@@ -1001,8 +1005,8 @@ fn run_cgr1_inspect_cli(args: &[String]) -> ExitCode {
             );
         }
     }
-    if let Some(f) = explain_file {
-        match archive.dir.find_input_units(&f) {
+    if let Some(f) = &explain_file {
+        match archive.dir.find_input_units(f) {
             Some(uids) => {
                 let names: Vec<&str> = uids
                     .iter()
@@ -1012,6 +1016,26 @@ fn run_cgr1_inspect_cli(args: &[String]) -> ExitCode {
             }
             None => println!("owners({f}): <unindexed -> FailClosed Full>"),
         }
+    }
+    if let (Some(f), Some(sym)) = (explain_file.as_deref(), explain_sym.as_deref()) {
+        let req = Cgr1EvalRequest {
+            expected_baseline_sha: archive.header.baseline_sha.clone(),
+            expected_build_digest: archive.header.build_digest,
+            drift_changes: Vec::new(),
+            pr_changes: vec![Cgr1DiffEntry {
+                status: "M".into(),
+                path: f.to_string(),
+            }],
+            edit_summary: Cgr1EditSummary {
+                body_only_verified: true,
+                test_only_verified: false,
+                edited_symbols: vec![sym.to_string()],
+                edited_tests: Vec::new(),
+                has_opaque_macro_edit: false,
+            },
+        };
+        let res = crate::cgr1::evaluate_cgr1(&mut archive, &req);
+        println!("eval({f}::{sym}): {:#?}", res.decision);
     }
     ExitCode::SUCCESS
 }
