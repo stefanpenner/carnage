@@ -1188,3 +1188,98 @@ fn nemesis_04_pass2_s1_regressions() {
         q_r2.decision
     );
 }
+
+#[test]
+fn nemesis_05_test_harness_main_does_not_teleport_to_bin_consumers() {
+    let repo = TempRepo::new("nemesis05_main_isolation");
+    repo.write(".gitignore", "target/\n");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/app\"]\n",
+    );
+    repo.write(
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    repo.write(
+        "crates/app/src/lib.rs",
+        "#[inline(never)]\npub fn lib_only_leaf(x: u32) -> u32 { x + 1 }\n\
+         #[inline(never)]\npub fn bin_used_leaf(x: u32) -> u32 { x * 2 }\n\
+         #[cfg(test)]\nmod tests {\n\
+         #[test]\nfn t_lib_leaf() { assert_eq!(super::lib_only_leaf(2), 3); }\n\
+         #[test]\nfn t_other_unit() { assert_eq!(1 + 1, 2); }\n\
+         }\n",
+    );
+    repo.write(
+        "crates/app/src/main.rs",
+        "fn main() { println!(\"{}\", app::bin_used_leaf(21)); }\n",
+    );
+    repo.write(
+        "crates/app/tests/cli_it.rs",
+        "#[test]\nfn t_cli_runs_bin() {\n\
+         let out = std::process::Command::new(env!(\"CARGO_BIN_EXE_app\")).output().unwrap();\n\
+         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), \"42\");\n\
+         }\n",
+    );
+    repo.generate_lockfile();
+    let base = repo.commit("init app with lib, bin, and cli integration test");
+    let arch = repo.path().join("target/main_isolation.cgr1");
+    build_cgr1_archive(
+        repo.path(),
+        &Cgr1BuildOptions {
+            out_path: Some(arch.clone()),
+            publish_mq: false,
+            carnage_bin: Some(carnage_bin()),
+            ..Cgr1BuildOptions::default()
+        },
+    )
+    .expect("build main_isolation CGR1");
+
+    // 1. Editing `lib_only_leaf` MUST select ONLY `t_lib_leaf` and MUST NOT teleport via
+    //    test-harness `main` into `app:bin:app` to widen `cli_it` or `t_other_unit`.
+    repo.write(
+        "crates/app/src/lib.rs",
+        "#[inline(never)]\npub fn lib_only_leaf(x: u32) -> u32 { x + 10 }\n\
+         #[inline(never)]\npub fn bin_used_leaf(x: u32) -> u32 { x * 2 }\n\
+         #[cfg(test)]\nmod tests {\n\
+         #[test]\nfn t_lib_leaf() { assert_eq!(super::lib_only_leaf(2), 3); }\n\
+         #[test]\nfn t_other_unit() { assert_eq!(1 + 1, 2); }\n\
+         }\n",
+    );
+    let h_leaf = repo.commit("edit lib_only_leaf");
+    let q_leaf = query_cgr1_for_diff(&arch, repo.path(), &base, &h_leaf, "debug", "").unwrap();
+    match &q_leaf.decision {
+        Cgr1Decision::Narrow { targets, widened_units, .. } => {
+            assert!(
+                widened_units.is_empty(),
+                "test-harness `main` MUST NOT teleport to `bin` and widen units: {widened_units:?}"
+            );
+            assert_eq!(
+                targets,
+                &vec!["test:app:lib::tests::t_lib_leaf".to_string()],
+                "editing lib_only_leaf must select only t_lib_leaf, not cli_it: {targets:?}"
+            );
+        }
+        other => panic!("expected Narrow for lib_only_leaf, got {other:?}"),
+    }
+
+    // 2. Editing `bin_used_leaf` (called by `app:bin:app` through `app:rlib`) MUST STILL
+    //    cross `app:rlib -> app:bin:app` and cover `cli_it`!
+    repo.git(&["reset", "--hard", &base]);
+    repo.write(
+        "crates/app/src/lib.rs",
+        "#[inline(never)]\npub fn lib_only_leaf(x: u32) -> u32 { x + 1 }\n\
+         #[inline(never)]\npub fn bin_used_leaf(x: u32) -> u32 { x * 3 }\n\
+         #[cfg(test)]\nmod tests {\n\
+         #[test]\nfn t_lib_leaf() { assert_eq!(super::lib_only_leaf(2), 3); }\n\
+         #[test]\nfn t_other_unit() { assert_eq!(1 + 1, 2); }\n\
+         }\n",
+    );
+    let h_bin = repo.commit("edit bin_used_leaf");
+    let q_bin = query_cgr1_for_diff(&arch, repo.path(), &base, &h_bin, "debug", "").unwrap();
+    assert!(
+        compare_shadow_prediction(&q_bin.decision, &["test:app:cli_it::t_cli_runs_bin".into()]).ok,
+        "editing bin_used_leaf MUST still cross rlib -> bin -> cli_it: {:?}",
+        q_bin.decision
+    );
+}
