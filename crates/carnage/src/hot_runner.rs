@@ -12,6 +12,13 @@ use bridge::{
     SlotAbi, apply_byte_edits, build_patch_bridge_edits, instrument_crate_tree,
     resolve_patch_fn_chain,
 };
+mod manifest;
+use manifest::{
+    add_patch_member_to_workspace_toml, build_shadow_root_manifest, cargo_config_defines_rustflags,
+    manifest_is_proc_macro_or_non_rust_lib, rewrite_member_dep_paths_toml,
+    sanitize_member_manifest_with_dev_deps, toml_sets_dev_codegen_non_llvm,
+    toml_sets_dev_panic_abort,
+};
 mod worker;
 use worker::HotWorkerClient;
 pub use worker::{BatchOutcome, TestRunResult, maybe_run_hot_worker};
@@ -23,79 +30,13 @@ use crate::workspace::{CapturedRustc, WorkspaceState};
 /// a previously `dlopen`ed patch dylib filename.
 static GLOBAL_PATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Detected `rustc_codegen_cranelift` availability and matching toolchain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CraneliftBackend {
-    /// No usable `rustc_codegen_cranelift` backend found; use default toolchain (LLVM).
-    None,
-    /// Default `rustc` accepts `-Z codegen-backend=cranelift` and has the backend installed.
-    DefaultRustc,
-    /// `rustc +nightly` accepts `-Z codegen-backend=cranelift` and has the backend installed.
-    #[allow(dead_code)]
-    NightlyToolchain,
-}
-
-fn sysroot_has_cranelift(toolchain_arg: Option<&str>) -> bool {
-    let mut cmd = Command::new("rustc");
-    if let Some(tc) = toolchain_arg {
-        cmd.arg(tc);
-    }
-    let Ok(out) = cmd.args(["--print", "sysroot"]).output() else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let rustlib = sysroot.join("lib").join("rustlib");
-    let Ok(entries) = fs::read_dir(&rustlib) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let backends_dir = entry.path().join("codegen-backends");
-        if let Ok(backends) = fs::read_dir(&backends_dir) {
-            for b in backends.flatten() {
-                if b.file_name()
-                    .to_string_lossy()
-                    .contains("rustc_codegen_cranelift")
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn detect_cranelift_backend() -> CraneliftBackend {
-    if std::env::var("CARNAGE_NO_CRANELIFT")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
-        return CraneliftBackend::None;
-    }
-    let default_ok = Command::new("rustc")
-        .args(["-Z", "codegen-backend=cranelift", "--version"])
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if default_ok && sysroot_has_cranelift(None) {
-        return CraneliftBackend::DefaultRustc;
-    }
-    // Never mix a `+nightly` Cranelift dylib into a stable host process: unwinding a panic
-    // across mismatched Rust std/unwind ABIs aborts with "Rust cannot catch foreign exceptions".
-    CraneliftBackend::None
-}
-
-/// Non-LTO dev `RUSTFLAGS` for shadow hot-runner builds (`-C embed-bitcode=no` cuts dev `.rlib`
-/// size by ~41% and skips LLVM bitcode serialization with zero effect on release/LTO builds;
-/// `--cap-lints=allow` lets generated shadow trampolines compile under `#![forbid(unsafe_code)]`,
-/// module `#[forbid]`, `[workspace.lints.*]`, `[lints.*]`, `clippy::*`, and `RUSTFLAGS="-D warnings"`
-/// while still rejecting real compiler errors).
-fn hot_runner_rustflags(use_cranelift: bool) -> &'static str {
-    if use_cranelift {
-        "-Z codegen-backend=cranelift -C embed-bitcode=no --cap-lints=allow"
-    } else {
-        "-C embed-bitcode=no --cap-lints=allow"
-    }
+/// Non-LTO dev `RUSTFLAGS` for shadow hot-runner builds. Always uses LLVM (never
+/// `rustc_codegen_cranelift`, which aborts on `std::panic::catch_unwind`):
+/// - `-C embed-bitcode=no` skips LLVM bitcode serialization on dev `.rlib`s
+/// - `--cap-lints=allow` lets generated trampolines compile under `#![forbid(unsafe_code)]`,
+///   `[workspace.lints.*]`, and `RUSTFLAGS="-D warnings"` while preserving real compiler errors.
+fn hot_runner_rustflags() -> &'static str {
+    "-C embed-bitcode=no --cap-lints=allow"
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,26 +57,17 @@ fn flag_conflicts_with_shadow(flag: &str) -> bool {
         || cg.starts_with("lto=")
         || f.starts_with("codegen-backend=")
         || f.starts_with("-Zcodegen-backend=")
+        || f.starts_with("codegen_backend=")
+        || f.starts_with("-Zcodegen_backend=")
         || f == "--cap-lints"
         || f.starts_with("--cap-lints=")
 }
 
 fn build_shadow_rustflags(
-    use_cranelift: bool,
     existing_rustflags: Option<&str>,
     existing_encoded: Option<&str>,
 ) -> Result<ShadowRustflags, String> {
-    let extra_parts: &[&str] = if use_cranelift {
-        &[
-            "-Z",
-            "codegen-backend=cranelift",
-            "-C",
-            "embed-bitcode=no",
-            "--cap-lints=allow",
-        ]
-    } else {
-        &["-C", "embed-bitcode=no", "--cap-lints=allow"]
-    };
+    let extra_parts: &[&str] = &["-C", "embed-bitcode=no", "--cap-lints=allow"];
     if let Some(enc) = existing_encoded
         && !enc.is_empty()
     {
@@ -159,297 +91,31 @@ fn build_shadow_rustflags(
             }
             return Ok(ShadowRustflags::Rustflags(format!(
                 "{trimmed} {}",
-                hot_runner_rustflags(use_cranelift)
+                hot_runner_rustflags()
             )));
         }
     }
     Ok(ShadowRustflags::Rustflags(
-        hot_runner_rustflags(use_cranelift).to_string(),
+        hot_runner_rustflags().to_string(),
     ))
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '#' => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn parse_toml_basic_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    if bytes.get(start) != Some(&b'"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut i = start + 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            return Some((out, i + 1));
-        }
-        if b == b'\\' {
-            i += 1;
-            let esc = *bytes.get(i)?;
-            match esc {
-                b'"' => {
-                    out.push('"');
-                    i += 1;
-                }
-                b'\\' => {
-                    out.push('\\');
-                    i += 1;
-                }
-                b'n' => {
-                    out.push('\n');
-                    i += 1;
-                }
-                b'r' => {
-                    out.push('\r');
-                    i += 1;
-                }
-                b't' => {
-                    out.push('\t');
-                    i += 1;
-                }
-                b'u' | b'U' => {
-                    let digits = if esc == b'u' { 4 } else { 8 };
-                    let hex_slice = bytes.get(i + 1..i + 1 + digits)?;
-                    let hex_str = std::str::from_utf8(hex_slice).ok()?;
-                    let code = u32::from_str_radix(hex_str, 16).ok()?;
-                    out.push(char::from_u32(code)?);
-                    i += 1 + digits;
-                }
-                other => {
-                    out.push(other as char);
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        let rest = std::str::from_utf8(&bytes[i..]).ok()?;
-        let ch = rest.chars().next()?;
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    None
-}
-
-fn parse_toml_key_segments(raw: &str) -> Option<Vec<String>> {
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    let mut segs = Vec::new();
-    loop {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let seg = if bytes[i] == b'"' {
-            let (s, next) = parse_toml_basic_string(bytes, i)?;
-            i = next;
-            s
-        } else if bytes[i] == b'\'' {
-            let start = i + 1;
-            let rel_end = bytes[start..].iter().position(|&b| b == b'\'')?;
-            let s = std::str::from_utf8(&bytes[start..start + rel_end])
-                .ok()?
-                .to_string();
-            i = start + rel_end + 1;
-            s
-        } else {
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
-            {
-                i += 1;
-            }
-            if i == start {
-                return None;
-            }
-            std::str::from_utf8(&bytes[start..i]).ok()?.to_string()
-        };
-        segs.push(seg);
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] == b'.' {
-            i += 1;
-            continue;
-        }
-        return None;
-    }
-    if segs.is_empty() { None } else { Some(segs) }
-}
-
-fn split_unquoted_eq(line: &str) -> Option<(&str, &str)> {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '=' => return Some((&line[..idx], &line[idx + 1..])),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn path_is_rustflags_key(full_path: &[String]) -> bool {
-    if full_path.len() == 2 && full_path[0] == "build" && full_path[1] == "rustflags" {
-        return true;
-    }
-    if full_path.len() >= 3
-        && full_path[0] == "target"
-        && full_path.last().map(String::as_str) == Some("rustflags")
-    {
-        return true;
-    }
-    if full_path.len() == 2
-        && full_path[0] == "env"
-        && matches!(
-            full_path[1].as_str(),
-            "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
-        )
-    {
-        return true;
-    }
-    false
-}
-
-fn inline_table_defines_rustflags(rhs: &str, prefix: &[String]) -> bool {
-    let trimmed = rhs.trim();
-    let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-        return false;
+fn shadow_rustflags_to_encoded(
+    flags: ShadowRustflags,
+    target_libdir: &Path,
+    extra_args: &[String],
+) -> String {
+    let rpath_arg = format!("-Wl,-rpath,{}", target_libdir.display());
+    let mut parts: Vec<String> = match flags {
+        ShadowRustflags::Rustflags(s) => s.split_whitespace().map(str::to_string).collect(),
+        ShadowRustflags::EncodedRustflags(s) => s.split('\x1f').map(str::to_string).collect(),
     };
-    let mut entries = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0usize;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in inner.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '{' | '[' => depth += 1,
-            '}' | ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                entries.push(&inner[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    entries.push(&inner[start..]);
-
-    for entry in entries {
-        let Some((lhs, val)) = split_unquoted_eq(entry.trim()) else {
-            continue;
-        };
-        let Some(segs) = parse_toml_key_segments(lhs) else {
-            continue;
-        };
-        let mut full = prefix.to_vec();
-        full.extend(segs);
-        if path_is_rustflags_key(&full) || inline_table_defines_rustflags(val, &full) {
-            return true;
-        }
-    }
-    false
-}
-
-fn cargo_config_defines_rustflags(contents: &str) -> bool {
-    let mut current_section: Vec<String> = Vec::new();
-    for raw_line in contents.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let header = line.trim_matches(|c| c == '[' || c == ']').trim();
-            current_section = parse_toml_key_segments(header).unwrap_or_default();
-            continue;
-        }
-        if let Some((lhs, rhs)) = split_unquoted_eq(line)
-            && let Some(key_segs) = parse_toml_key_segments(lhs)
-        {
-            let mut full_path = current_section.clone();
-            full_path.extend(key_segs);
-            if path_is_rustflags_key(&full_path)
-                || inline_table_defines_rustflags(rhs, &full_path)
-            {
-                return true;
-            }
-        }
-    }
-    false
+    parts.push("-C".into());
+    parts.push("prefer-dynamic".into());
+    parts.push("-C".into());
+    parts.push(format!("link-arg={rpath_arg}"));
+    parts.extend(extra_args.iter().cloned());
+    parts.join("\x1f")
 }
 
 fn find_cargo_config_rustflags(workspace_root: &Path) -> Option<PathBuf> {
@@ -502,33 +168,365 @@ fn ensure_no_cargo_config_rustflags(workspace_root: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// Locate the `rustc` target libdir (for the exact toolchain used by the shadow build)
-/// and verify it contains a dynamic `libstd-*.{dylib,so}` so shadow `cdylib`s link the
-/// SAME shared `libstd` runtime and unwind panics across patch boundaries cleanly.
-fn rustc_target_libdir(use_nightly: bool) -> Option<PathBuf> {
-    let mut cmd = Command::new("rustc");
-    if use_nightly {
-        cmd.arg("+nightly");
+/// Immutable workspace toolchain resolved once in `state.root` so `rustc_target_libdir`,
+/// shadow `cargo build`, and direct `rustc` patches can never disagree on compiler or `libstd`.
+#[derive(Debug, Clone)]
+struct ResolvedToolchain {
+    cargo: PathBuf,
+    rustc: PathBuf,
+    #[allow(dead_code)]
+    sysroot: PathBuf,
+    target_libdir: PathBuf,
+    #[allow(dead_code)]
+    rustc_vv: String,
+    identity: [u8; 32],
+    rustup_toolchain: Option<String>,
+}
+
+impl ResolvedToolchain {
+    fn resolve(workspace_root: &Path) -> Result<Self, String> {
+        let mut rustup_toolchain = std::env::var("RUSTUP_TOOLCHAIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let rustup_rustc = Command::new("rustup")
+            .args(["which", "rustc"])
+            .current_dir(workspace_root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+            .filter(|p| p.is_file());
+
+        let rustup_cargo = Command::new("rustup")
+            .args(["which", "cargo"])
+            .current_dir(workspace_root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+            .filter(|p| p.is_file());
+
+        if rustup_toolchain.is_none() && rustup_rustc.is_some() {
+            rustup_toolchain = Command::new("rustup")
+                .args(["show", "active-toolchain"])
+                .current_dir(workspace_root)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .next()
+                        .map(str::to_string)
+                })
+                .filter(|s| !s.is_empty());
+        }
+
+        let explicit_rustc = std::env::var_os("RUSTC")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let rustc = rustup_rustc
+            .or(explicit_rustc)
+            .unwrap_or_else(|| PathBuf::from("rustc"));
+        let cargo = rustup_cargo.unwrap_or_else(|| PathBuf::from("cargo"));
+
+        let mut vv_cmd = Command::new(&rustc);
+        vv_cmd.arg("-vV").current_dir(workspace_root);
+        if let Some(tc) = &rustup_toolchain {
+            vv_cmd.env("RUSTUP_TOOLCHAIN", tc);
+        }
+        let vv_out = vv_cmd
+            .output()
+            .map_err(|e| format!("probe {} -vV: {e}", rustc.display()))?;
+        if !vv_out.status.success() {
+            return Err(format!(
+                "rustc -vV failed for {}: {}",
+                rustc.display(),
+                String::from_utf8_lossy(&vv_out.stderr).trim()
+            ));
+        }
+        let rustc_vv = String::from_utf8_lossy(&vv_out.stdout).into_owned();
+
+        let mut sys_cmd = Command::new(&rustc);
+        sys_cmd
+            .args(["--print", "sysroot"])
+            .current_dir(workspace_root);
+        if let Some(tc) = &rustup_toolchain {
+            sys_cmd.env("RUSTUP_TOOLCHAIN", tc);
+        }
+        let sys_out = sys_cmd
+            .output()
+            .map_err(|e| format!("probe {} --print sysroot: {e}", rustc.display()))?;
+        if !sys_out.status.success() {
+            return Err(format!(
+                "rustc --print sysroot failed for {}",
+                rustc.display()
+            ));
+        }
+        let sysroot = PathBuf::from(String::from_utf8_lossy(&sys_out.stdout).trim());
+
+        let mut lib_cmd = Command::new(&rustc);
+        lib_cmd
+            .args(["--print", "target-libdir"])
+            .current_dir(workspace_root);
+        if let Some(tc) = &rustup_toolchain {
+            lib_cmd.env("RUSTUP_TOOLCHAIN", tc);
+        }
+        let lib_out = lib_cmd
+            .output()
+            .map_err(|e| format!("probe {} --print target-libdir: {e}", rustc.display()))?;
+        if !lib_out.status.success() {
+            return Err(format!(
+                "rustc --print target-libdir failed for {}",
+                rustc.display()
+            ));
+        }
+        let target_libdir = PathBuf::from(String::from_utf8_lossy(&lib_out.stdout).trim());
+        if !target_libdir.is_dir() {
+            return Err(format!(
+                "missing rustc target-libdir {}; failing closed to cargo test",
+                target_libdir.display()
+            ));
+        }
+        let ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let has_shared_std = fs::read_dir(&target_libdir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("libstd-") && name.ends_with(&format!(".{ext}"))
+            });
+        if !has_shared_std {
+            return Err(format!(
+                "cannot locate shared dynamic libstd in {}; failing closed to cargo test",
+                target_libdir.display()
+            ));
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(rustc.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(rustc_vv.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(target_libdir.to_string_lossy().as_bytes());
+        let identity = *hasher.finalize().as_bytes();
+
+        Ok(Self {
+            cargo,
+            rustc,
+            sysroot,
+            target_libdir,
+            rustc_vv,
+            identity,
+            rustup_toolchain,
+        })
     }
-    let out = cmd.args(["--print", "target-libdir"]).output().ok()?;
-    if !out.status.success() {
-        return None;
+}
+
+const SHADOW_GENERATED_DIR: &str = ".carnage-generated";
+
+/// Single owner for shadow workspace toolchain, mirrored layout, flags, build key, and Cargo
+/// command construction.
+#[derive(Debug, Clone)]
+struct ShadowPlan {
+    workspace_root: PathBuf,
+    canon_workspace_root: PathBuf,
+    #[allow(dead_code)]
+    shadow_root: PathBuf,
+    shadow_ws_root: PathBuf,
+    shadow_target: PathBuf,
+    toolchain: ResolvedToolchain,
+    encoded_rustflags: String,
+    build_key: String,
+    capture_dir: PathBuf,
+    patch_inc_dir: PathBuf,
+}
+
+impl ShadowPlan {
+    fn resolve(state: &WorkspaceState, shadow_root: PathBuf) -> Result<Self, String> {
+        ensure_no_cargo_config_rustflags(&state.root)?;
+        if workspace_dev_panic_is_abort(&state.root) {
+            return Err(
+                "workspace uses panic = \"abort\" in dev/test profile; HotRunner fails closed to cargo test"
+                    .into(),
+            );
+        }
+        if workspace_dev_codegen_is_non_llvm(&state.root) {
+            return Err(
+                "workspace sets non-LLVM codegen-backend in dev/test profile; HotRunner fails closed to cargo test"
+                    .into(),
+            );
+        }
+        let toolchain = ResolvedToolchain::resolve(&state.root)?;
+        let shadow_ws_root = shadow_root.join("ws");
+        let canon_workspace_root =
+            fs::canonicalize(&state.root).unwrap_or_else(|_| state.root.clone());
+        let remap_args = shadow_remap_args(&state.root, &canon_workspace_root, &shadow_ws_root);
+        let existing_rf = std::env::var("RUSTFLAGS").ok();
+        let existing_enc = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
+        let base_flags = build_shadow_rustflags(existing_rf.as_deref(), existing_enc.as_deref())?;
+        let encoded_rustflags =
+            shadow_rustflags_to_encoded(base_flags, &toolchain.target_libdir, &remap_args);
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&toolchain.identity);
+        hasher.update(b"\0");
+        hasher.update(encoded_rustflags.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(shadow_ws_root.to_string_lossy().as_bytes());
+        let build_key = hasher.finalize().to_hex()[..16].to_string();
+
+        let shadow_target = shadow_root.join("target");
+        let capture_dir = shadow_root.join(format!("captures_{build_key}"));
+        let patch_inc_dir = shadow_target.join(format!("patch_inc_{build_key}"));
+        Ok(Self {
+            workspace_root: state.root.clone(),
+            canon_workspace_root,
+            shadow_root,
+            shadow_ws_root,
+            shadow_target,
+            toolchain,
+            encoded_rustflags,
+            build_key,
+            capture_dir,
+            patch_inc_dir,
+        })
     }
-    let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    if !dir.is_dir() {
-        return None;
+
+    /// Map a real crate `manifest_dir` to its workspace-relative directory inside `shadow_ws_root`.
+    /// Root packages map to `""`, in-tree members map to their original relative path (e.g. `crates/a`),
+    /// and out-of-tree members map to `.carnage-generated/ext/<crate_name>`.
+    fn crate_rel_dir(&self, manifest_dir: &Path, crate_name: &str) -> PathBuf {
+        let canon_manifest =
+            fs::canonicalize(manifest_dir).unwrap_or_else(|_| manifest_dir.to_path_buf());
+        if let Ok(rel) = canon_manifest
+            .strip_prefix(&self.canon_workspace_root)
+            .or_else(|_| manifest_dir.strip_prefix(&self.workspace_root))
+        {
+            rel.to_path_buf()
+        } else {
+            PathBuf::from(SHADOW_GENERATED_DIR)
+                .join("ext")
+                .join(crate_name)
+        }
     }
-    let ext = if cfg!(target_os = "macos") {
-        "dylib"
-    } else {
-        "so"
-    };
-    let has_shared_std = fs::read_dir(&dir).ok()?.flatten().any(|entry| {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        name.starts_with("libstd-") && name.ends_with(&format!(".{ext}"))
-    });
-    has_shared_std.then_some(dir)
+
+    fn crate_shadow_dir(&self, manifest_dir: &Path, crate_name: &str) -> PathBuf {
+        let rel = self.crate_rel_dir(manifest_dir, crate_name);
+        if rel.as_os_str().is_empty() {
+            self.shadow_ws_root.clone()
+        } else {
+            self.shadow_ws_root.join(rel)
+        }
+    }
+
+    /// Path from `.carnage-generated/<harness_or_patch>/` to a crate at `rel`.
+    fn path_from_generated_crate(rel: &Path) -> String {
+        if rel.as_os_str().is_empty() {
+            "../..".to_string()
+        } else {
+            format!("../../{}", rel.to_string_lossy().replace('\\', "/"))
+        }
+    }
+
+    fn sync_target_stamp(&self) {
+        let stamp_path = self.shadow_target.join(".carnage-build-key");
+        let matches = fs::read_to_string(&stamp_path)
+            .ok()
+            .is_some_and(|s| s.trim() == self.build_key);
+        if !matches && self.shadow_target.exists() {
+            let _ = fs::remove_dir_all(&self.shadow_target);
+            let _ = fs::remove_dir_all(&self.capture_dir);
+        }
+    }
+
+    fn write_target_stamp(&self) {
+        let _ = fs::create_dir_all(&self.shadow_target);
+        let _ = fs::write(self.shadow_target.join(".carnage-build-key"), &self.build_key);
+    }
+
+    fn seed_env(&self) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "RUSTC".to_string(),
+            self.toolchain.rustc.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "CARGO_ENCODED_RUSTFLAGS".to_string(),
+            self.encoded_rustflags.clone(),
+        );
+        if let Some(tc) = &self.toolchain.rustup_toolchain {
+            env.insert("RUSTUP_TOOLCHAIN".to_string(), tc.clone());
+        }
+        env
+    }
+
+    fn cargo_build_cmd(
+        &self,
+        pkg: &str,
+        extra_args: &[&str],
+        capture_dir: Option<&Path>,
+        wrapper_exe: Option<&Path>,
+    ) -> Command {
+        let mut cmd = Command::new(&self.toolchain.cargo);
+        cmd.current_dir(&self.workspace_root)
+            .arg("build")
+            .arg("--manifest-path")
+            .arg(self.shadow_ws_root.join("Cargo.toml"))
+            .args(["-p", pkg])
+            .args(extra_args);
+        for flag in crate::check::cargo_lock_offline_flags(&self.workspace_root) {
+            if flag != "--locked" {
+                cmd.arg(flag);
+            }
+        }
+        // On macOS, default CC to /usr/bin/clang when unset so non-Apple cc wrappers (e.g. zig cc)
+        // do not inject `___ubsan_handle_add_overflow` into C deps during cdylib linking.
+        if cfg!(target_os = "macos")
+            && std::env::var_os("CC").is_none()
+            && Path::new("/usr/bin/clang").exists()
+        {
+            cmd.env("CC", "/usr/bin/clang");
+        }
+        crate::check::apply_cached_macos_sdkroot(&mut cmd);
+        cmd.env("RUSTC", &self.toolchain.rustc)
+            .env("CARGO_TARGET_DIR", &self.shadow_target)
+            .env("CARGO_ENCODED_RUSTFLAGS", &self.encoded_rustflags)
+            .env("RUSTC_WRAPPER", "")
+            .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_PROFILE_DEV_LTO")
+            .env_remove("CARGO_PROFILE_DEV_CODEGEN_BACKEND")
+            .env_remove("CARGO_PROFILE_TEST_CODEGEN_BACKEND");
+        if let Some(tc) = &self.toolchain.rustup_toolchain {
+            cmd.env("RUSTUP_TOOLCHAIN", tc);
+        }
+        if let Some(exe) = wrapper_exe {
+            cmd.env("RUSTC_WORKSPACE_WRAPPER", exe)
+                .env("CARNAGE_SHADOW_CFG_TEST", "1")
+                .env("CARNAGE_SHADOW_EXPECTED_RUSTC", &self.toolchain.rustc);
+            if let Some(cap_dir) = capture_dir {
+                cmd.env("CARNAGE_SHADOW_CAPTURE_DIR", cap_dir);
+            } else {
+                cmd.env_remove("CARNAGE_SHADOW_CAPTURE_DIR");
+            }
+        } else {
+            cmd.env_remove("RUSTC_WORKSPACE_WRAPPER")
+                .env_remove("CARNAGE_SHADOW_CFG_TEST")
+                .env_remove("CARNAGE_SHADOW_EXPECTED_RUSTC")
+                .env_remove("CARNAGE_SHADOW_CAPTURE_DIR");
+        }
+        cmd
+    }
 }
 
 fn push_remap_arg(args: &mut Vec<String>, buf: &mut String, from: &str, to: &str) {
@@ -537,106 +535,30 @@ fn push_remap_arg(args: &mut Vec<String>, buf: &mut String, from: &str, to: &str
     args.push(buf.clone());
 }
 
-fn shadow_remap_args(state: &WorkspaceState, shadow_root: &Path) -> Vec<String> {
-    let mut args = Vec::with_capacity(state.crates.len() * 3);
+fn shadow_remap_args(
+    workspace_root: &Path,
+    canon_workspace_root: &Path,
+    shadow_ws_root: &Path,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(2);
     let mut buf = String::with_capacity(128);
-    let mut from_buf = String::with_capacity(128);
-    let mut to_buf = String::with_capacity(128);
-    let canon_root = fs::canonicalize(&state.root).unwrap_or_else(|_| state.root.clone());
-    let canon_shadow = fs::canonicalize(shadow_root).unwrap_or_else(|_| shadow_root.to_path_buf());
-    for (crate_name, cinfo) in &state.crates {
-        if cinfo.is_bin_only {
-            continue;
-        }
-        let canon_manifest =
-            fs::canonicalize(&cinfo.manifest_dir).unwrap_or_else(|_| cinfo.manifest_dir.clone());
-        let rel_real = canon_manifest
-            .strip_prefix(&canon_root)
-            .or_else(|_| cinfo.manifest_dir.strip_prefix(&state.root))
-            .ok();
-        if let Some(rel) = rel_real {
-            from_buf.clear();
-            to_buf.clear();
-            if rel.as_os_str().is_empty() {
-                let _ = write!(from_buf, "crates/{crate_name}/");
-            } else {
-                let _ = write!(from_buf, "crates/{crate_name}");
-                let _ = write!(to_buf, "{}", rel.display());
-            }
-            push_remap_arg(&mut args, &mut buf, &from_buf, &to_buf);
-        }
-        let abs_shadow = shadow_root.join("crates").join(crate_name);
-        from_buf.clear();
-        to_buf.clear();
-        let _ = write!(from_buf, "{}", abs_shadow.display());
-        let _ = write!(to_buf, "{}", cinfo.manifest_dir.display());
-        push_remap_arg(&mut args, &mut buf, &from_buf, &to_buf);
-
-        let canon_abs_shadow = canon_shadow.join("crates").join(crate_name);
-        if canon_abs_shadow != abs_shadow {
-            from_buf.clear();
-            to_buf.clear();
-            let _ = write!(from_buf, "{}", canon_abs_shadow.display());
-            let _ = write!(to_buf, "{}", canon_manifest.display());
-            push_remap_arg(&mut args, &mut buf, &from_buf, &to_buf);
-        }
+    push_remap_arg(
+        &mut args,
+        &mut buf,
+        &shadow_ws_root.display().to_string(),
+        &workspace_root.display().to_string(),
+    );
+    let canon_shadow_ws =
+        fs::canonicalize(shadow_ws_root).unwrap_or_else(|_| shadow_ws_root.to_path_buf());
+    if canon_shadow_ws != shadow_ws_root {
+        push_remap_arg(
+            &mut args,
+            &mut buf,
+            &canon_shadow_ws.display().to_string(),
+            &canon_workspace_root.display().to_string(),
+        );
     }
     args
-}
-
-fn apply_shadow_rustflags(
-    cmd: &mut Command,
-    workspace_root: &Path,
-    use_cranelift: bool,
-    use_nightly: bool,
-    extra_args: &[String],
-) -> Result<(), String> {
-    ensure_no_cargo_config_rustflags(workspace_root)?;
-    let existing_rf = std::env::var("RUSTFLAGS").ok();
-    let existing_enc = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
-    let target_libdir = rustc_target_libdir(use_nightly).ok_or_else(|| {
-        "cannot locate shared dynamic libstd in rustc target-libdir; failing closed to cargo test"
-            .to_string()
-    })?;
-    let rpath_arg = format!("-Wl,-rpath,{}", target_libdir.display());
-    let needs_encoded = rpath_arg.chars().any(char::is_whitespace)
-        || extra_args.iter().any(|a| a.chars().any(char::is_whitespace));
-    match build_shadow_rustflags(
-        use_cranelift,
-        existing_rf.as_deref(),
-        existing_enc.as_deref(),
-    )? {
-        ShadowRustflags::Rustflags(mut flags) => {
-            if needs_encoded {
-                let mut parts: Vec<String> = flags.split_whitespace().map(str::to_string).collect();
-                parts.push("-C".into());
-                parts.push("prefer-dynamic".into());
-                parts.push("-C".into());
-                parts.push(format!("link-arg={rpath_arg}"));
-                parts.extend(extra_args.iter().cloned());
-                cmd.env_remove("RUSTFLAGS")
-                    .env("CARGO_ENCODED_RUSTFLAGS", parts.join("\x1f"));
-            } else {
-                flags.push_str(&format!(" -C prefer-dynamic -C link-arg={rpath_arg}"));
-                for arg in extra_args {
-                    flags.push(' ');
-                    flags.push_str(arg);
-                }
-                cmd.env_remove("CARGO_ENCODED_RUSTFLAGS")
-                    .env("RUSTFLAGS", flags);
-            }
-        }
-        ShadowRustflags::EncodedRustflags(mut flags) => {
-            flags.push_str(&format!("\x1f-C\x1fprefer-dynamic\x1f-C\x1flink-arg={rpath_arg}"));
-            for arg in extra_args {
-                flags.push('\x1f');
-                flags.push_str(arg);
-            }
-            cmd.env_remove("RUSTFLAGS")
-                .env("CARGO_ENCODED_RUSTFLAGS", flags);
-        }
-    }
-    Ok(())
 }
 
 /// Locate the `carnage` binary to use as `RUSTC_WORKSPACE_WRAPPER` for shadow `--cfg test`
@@ -669,7 +591,7 @@ fn resolve_shadow_wrapper_exe() -> Option<PathBuf> {
 /// executes every test batch inside a fresh CoW `fork()` child under a kill-on-violation OS sandbox.
 pub struct HotRunner {
     worker: std::sync::Mutex<HotWorkerClient>,
-    cranelift_backend: CraneliftBackend,
+    plan: ShadowPlan,
     shadow_captures: BTreeMap<String, CapturedRustc>,
     crate_upstream_impure: BTreeMap<String, BTreeSet<String>>,
     patchable_abis: BTreeMap<String, SlotAbi>,
@@ -679,446 +601,166 @@ pub struct HotRunner {
     pub registered_tests: BTreeSet<String>,
 }
 
-/// Recursively copy non-`.rs` asset files (e.g. `flags.json` for `include_str!`) from `src_dir`
-/// into `dst_src_dir`, preserving subdirectory structure.
-fn copy_src_assets(src_dir: &Path, dst_src_dir: &Path) {
-    let Ok(entries) = fs::read_dir(src_dir) else {
+fn remove_path_any(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
+    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn is_skipped_mirror_entry(name: &str, is_root: bool) -> bool {
+    matches!(
+        name,
+        "target" | ".git" | ".carnage" | ".brs" | SHADOW_GENERATED_DIR
+    ) || (is_root && (name == "local" || name.starts_with("bazel-")))
+}
+
+/// Mirror untouched workspace directories and non-source assets into `shadow_dir` at the exact
+/// original relative paths:
+/// - Directories in `owned_dirs` are created as real directories and traversed recursively so
+///   HotRunner never writes instrumented sources or manifests through a symlink into the real repo.
+/// - Untouched sibling directories (e.g. `assets/`, `templates/`, `third_party/`, `shared/`) are
+///   CoW-cloned in O(1) via APFS `clonefile` on macOS, or symlinked in O(1) on non-CoW filesystems
+///   such as Linux `ext4` (zero byte copies).
+/// - Regular files outside `owned_files` (e.g. `README.md`, `build.rs`, `src/flags.json`) are
+///   synced with byte comparison to preserve incremental mtimes.
+/// - Stale entries that disappeared from `real_dir` are pruned.
+fn mirror_workspace_assets(
+    real_dir: &Path,
+    shadow_dir: &Path,
+    owned_dirs: &BTreeSet<PathBuf>,
+    owned_files: &BTreeSet<PathBuf>,
+    is_root: bool,
+) {
+    let _ = fs::create_dir_all(shadow_dir);
+    let Ok(entries) = fs::read_dir(real_dir) else {
+        return;
+    };
+
+    let mut present_names: BTreeSet<std::ffi::OsString> = BTreeSet::new();
     for entry in entries.flatten() {
-        let path = entry.path();
         let name = entry.file_name();
-        if matches!(
-            name.to_string_lossy().as_ref(),
-            "Cargo.toml" | "Cargo.lock" | "target" | ".git" | ".carnage"
-        ) {
+        let name_str = name.to_string_lossy();
+        if is_skipped_mirror_entry(&name_str, is_root) {
             continue;
         }
-        let dst = dst_src_dir.join(&name);
-        if path.is_dir() {
-            let _ = fs::create_dir_all(&dst);
-            copy_src_assets(&path, &dst);
-        } else if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-            let _ = fs::copy(&path, &dst);
-        }
-    }
-}
+        present_names.insert(name.clone());
 
-/// Strip `[[example]]`, `[[bench]]`, `[[bin]]`, and `[[test]]` sections from a shadow
-/// member's `Cargo.toml`, disable Cargo's auto-discovery of non-lib targets, and merge
-/// non-cyclic `[dev-dependencies]` into `[dependencies]` so `cargo build --lib` with
-/// `--cfg test` resolves test-only crates without introducing dependency cycles.
-#[cfg(test)]
-fn sanitize_member_manifest(raw: &str) -> String {
-    sanitize_member_manifest_with_dev_deps(raw, &BTreeSet::new())
-}
+        let real_path = entry.path();
+        let canon_real = fs::canonicalize(&real_path).unwrap_or_else(|_| real_path.clone());
+        let shadow_path = shadow_dir.join(&name);
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
 
-fn toml_bracket_delta(line: &str) -> isize {
-    let mut delta = 0isize;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in strip_toml_comment(line).chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '{' | '[' => delta += 1,
-            '}' | ']' => delta -= 1,
-            _ => {}
-        }
-    }
-    delta
-}
-
-fn manifest_is_proc_macro_or_non_rust_lib(raw: &str) -> bool {
-    let mut in_lib = false;
-    for raw_line in raw.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_lib = line == "[lib]";
-            continue;
-        }
-        if in_lib && let Some((k, v)) = split_unquoted_eq(line) {
-            let key = k.trim();
-            let val = v.trim();
-            if key == "proc-macro" && val == "true" {
-                return true;
-            }
-            if key == "crate-type"
-                && !val.contains("\"lib\"")
-                && !val.contains("\"rlib\"")
-                && !val.contains("'lib'")
-                && !val.contains("'rlib'")
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<String>) -> String {
-    let mut existing_deps = BTreeSet::new();
-    let mut dev_dep_entries: Vec<(String, String)> = Vec::new();
-    let mut in_deps = false;
-    let mut in_dev_deps = false;
-    let mut has_deps_section = false;
-    let mut pending_dev: Option<(String, String, isize)> = None;
-
-    for line in raw.lines() {
-        let trimmed = strip_toml_comment(line).trim();
-        if let Some((key, mut buf, mut depth)) = pending_dev.take() {
-            buf.push('\n');
-            buf.push_str(line);
-            depth += toml_bracket_delta(line);
-            if depth > 0 {
-                pending_dev = Some((key, buf, depth));
-            } else if !cyclic_deps.contains(&key) {
-                dev_dep_entries.push((key, buf));
-            }
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_deps = trimmed == "[dependencies]";
-            in_dev_deps = trimmed == "[dev-dependencies]";
-            if in_deps {
-                has_deps_section = true;
-            }
-            if let Some(sub) = trimmed
-                .strip_prefix("[dependencies.")
-                .and_then(|s| s.strip_suffix(']'))
-            {
-                existing_deps.insert(sub.trim().to_string());
-            }
-            continue;
-        }
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((k, _)) = split_unquoted_eq(trimmed) {
-            let key = k.trim().trim_matches('"').trim_matches('\'');
-            if in_deps {
-                existing_deps.insert(key.to_string());
-            } else if in_dev_deps {
-                let depth = toml_bracket_delta(line);
-                if depth > 0 {
-                    pending_dev = Some((key.to_string(), line.to_string(), depth));
-                } else if !cyclic_deps.contains(key) {
-                    dev_dep_entries.push((key.to_string(), line.to_string()));
+        if ft.is_dir() {
+            if owned_dirs.contains(&canon_real) {
+                // Ensure `shadow_path` is a real directory (not a stale symlink from an earlier layout).
+                if fs::symlink_metadata(&shadow_path)
+                    .is_ok_and(|m| m.file_type().is_symlink() || !m.file_type().is_dir())
+                {
+                    remove_path_any(&shadow_path);
+                }
+                mirror_workspace_assets(&real_path, &shadow_path, owned_dirs, owned_files, false);
+            } else {
+                // Untouched asset/data directory: refresh O(1) CoW clone (macOS APFS) or symlink (ext4).
+                remove_path_any(&shadow_path);
+                if !crate::seed::try_cow_clone_dir(&real_path, &shadow_path) {
+                    #[cfg(unix)]
+                    {
+                        let _ = std::os::unix::fs::symlink(&real_path, &shadow_path);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = crate::seed::os::clone_tree(&real_path, &shadow_path);
+                    }
                 }
             }
-        }
-    }
-    if let Some((key, buf, _)) = pending_dev.take()
-        && !cyclic_deps.contains(&key)
-    {
-        dev_dep_entries.push((key, buf));
-    }
-
-    let extra_deps: Vec<String> = dev_dep_entries
-        .into_iter()
-        .filter(|(k, _)| !existing_deps.contains(k))
-        .map(|(_, entry)| entry)
-        .collect();
-
-    let mut out = String::with_capacity(raw.len() + 256);
-    let mut skip_section = false;
-    let mut injected_auto = false;
-    let mut injected_dev_deps = false;
-    let mut current_in_deps = false;
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if current_in_deps && !injected_dev_deps && !extra_deps.is_empty() {
-                for dep in &extra_deps {
-                    out.push_str(dep);
-                    out.push('\n');
-                }
-                injected_dev_deps = true;
-            }
-            current_in_deps = trimmed == "[dependencies]";
-            if let Some(sub) = trimmed
-                .strip_prefix("[dev-dependencies.")
-                .and_then(|s| s.strip_suffix(']'))
-            {
-                let dep_name = sub.trim();
-                if existing_deps.contains(dep_name) || cyclic_deps.contains(dep_name) {
-                    skip_section = true;
-                } else {
-                    skip_section = false;
-                    out.push_str(&format!("[dependencies.{dep_name}]\n"));
-                }
+        } else if ft.is_file() || ft.is_symlink() {
+            if owned_files.contains(&canon_real) {
                 continue;
             }
-            let is_target_dev_deps =
-                trimmed.starts_with("[target.") && trimmed.contains(".dev-dependencies");
-            skip_section = matches!(
-                trimmed,
-                "[[example]]"
-                    | "[[bench]]"
-                    | "[[bin]]"
-                    | "[[test]]"
-                    | "[dev-dependencies]"
-                    | "[workspace]"
-            ) || is_target_dev_deps
-                || trimmed.starts_with("[workspace.")
-                || trimmed.starts_with("[patch.")
-                || trimmed.starts_with("[profile.");
-            if !skip_section {
-                out.push_str(line);
-                out.push('\n');
-                if trimmed == "[package]" && !injected_auto {
-                    out.push_str("autobins = false\n");
-                    out.push_str("autoexamples = false\n");
-                    out.push_str("autotests = false\n");
-                    out.push_str("autobenches = false\n");
-                    injected_auto = true;
-                }
+            if is_root && matches!(name_str.as_ref(), "Cargo.toml" | "Cargo.lock") {
+                continue;
             }
-            continue;
-        }
-        if skip_section {
-            continue;
-        }
-        // Avoid duplicate keys if the original manifest already set auto* flags,
-        // and strip `default-run` since `autobins = false` removes bin targets.
-        if trimmed.starts_with("autobins")
-            || trimmed.starts_with("autoexamples")
-            || trimmed.starts_with("autotests")
-            || trimmed.starts_with("autobenches")
-            || trimmed.starts_with("default-run")
-        {
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-
-    if !injected_dev_deps && !extra_deps.is_empty() {
-        if !has_deps_section {
-            out.push_str("\n[dependencies]\n");
-        }
-        for dep in &extra_deps {
-            out.push_str(dep);
-            out.push('\n');
-        }
-    }
-    out
-}
-
-fn is_inheritable_root_section(line: &str) -> bool {
-    let trimmed = strip_toml_comment(line).trim();
-    if trimmed.starts_with("[[") || !trimmed.starts_with('[') || !trimmed.ends_with(']') {
-        return false;
-    }
-    let inner = &trimmed[1..trimmed.len() - 1];
-    let Some(segs) = parse_toml_key_segments(inner) else {
-        return false;
-    };
-    match segs.first().map(String::as_str) {
-        Some("patch") => segs.len() >= 2,
-        Some("workspace") => matches!(
-            segs.get(1).map(String::as_str),
-            Some("package" | "dependencies" | "lints" | "metadata")
-        ),
-        _ => false,
-    }
-}
-
-fn extract_root_workspace_resolver(root: &Path) -> &'static str {
-    let Ok(raw) = fs::read_to_string(root.join("Cargo.toml")) else {
-        return "2";
-    };
-    let mut in_workspace = false;
-    for raw_line in raw.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let inner = line.trim_matches(|c| c == '[' || c == ']').trim();
-            in_workspace = parse_toml_key_segments(inner)
-                .is_some_and(|segs| segs.len() == 1 && segs[0] == "workspace");
-            continue;
-        }
-        if in_workspace
-            && let Some((lhs, rhs)) = split_unquoted_eq(line)
-            && parse_toml_key_segments(lhs)
-                .is_some_and(|segs| segs.len() == 1 && segs[0] == "resolver")
-        {
-            match rhs.trim().trim_matches(|c| c == '"' || c == '\'') {
-                "1" => return "1",
-                "2" => return "2",
-                "3" => return "3",
-                _ => {}
+            if name_str == "Cargo.toml" && owned_dirs.contains(&fs::canonicalize(real_dir).unwrap_or_else(|_| real_dir.to_path_buf())) {
+                continue;
             }
-        }
-    }
-    "2"
-}
-
-/// Rewrite relative `path = "..."` dependency entries in a shadow member manifest so
-/// workspace members resolve to `../<member>` (even when the real member lives at workspace root)
-/// and external relative paths resolve to their canonical absolute paths.
-fn rewrite_member_dep_paths(raw: &str, manifest_dir: &Path, state: &WorkspaceState) -> String {
-    use std::fmt::Write as _;
-    let member_dirs: Vec<(PathBuf, String)> = state
-        .crates
-        .iter()
-        .map(|(name, info)| {
-            let dir = fs::canonicalize(&info.manifest_dir)
-                .unwrap_or_else(|_| info.manifest_dir.clone());
-            (dir, format!("../{name}"))
-        })
-        .collect();
-    let mut out = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        if let Some(pos) = line.find("path = \"") {
-            let start = pos + 8;
-            if let Some(end_rel) = line[start..].find('"') {
-                let rel_path = &line[start..start + end_rel];
-                if !Path::new(rel_path).is_absolute() {
-                    let resolved = fs::canonicalize(manifest_dir.join(rel_path))
-                        .unwrap_or_else(|_| manifest_dir.join(rel_path));
-                    out.push_str(&line[..start]);
-                    if let Some((_, shadow_rel)) =
-                        member_dirs.iter().find(|(dir, _)| *dir == resolved)
-                    {
-                        out.push_str(shadow_rel);
-                    } else {
-                        let _ = write!(out, "{}", resolved.display());
-                    }
-                    out.push_str(&line[start + end_rel..]);
-                    out.push('\n');
-                    continue;
+            if let Ok(bytes) = fs::read(&real_path) {
+                let unchanged = fs::read(&shadow_path).ok().as_deref() == Some(bytes.as_slice());
+                if !unchanged {
+                    remove_path_any(&shadow_path);
+                    let _ = fs::write(&shadow_path, bytes);
                 }
             }
         }
-        out.push_str(line);
-        out.push('\n');
     }
-    out
-}
 
-/// Extract `[workspace.package]`, `[workspace.dependencies]` (including sub-tables
-/// `[workspace.dependencies.<name>]`), `[workspace.lints]` / `[workspace.lints.*]`,
-/// `[workspace.metadata]` / `[workspace.metadata.*]`, and `[patch.*]` sections from the real
-/// root `Cargo.toml`. Relative `path = "..."` entries pointing to shadow workspace members are
-/// rewritten to `crates/<member>`; external relative paths are rewritten to absolute paths.
-fn extract_root_workspace_sections(root: &Path, state: &WorkspaceState) -> String {
-    use std::fmt::Write as _;
-    let Ok(raw) = fs::read_to_string(root.join("Cargo.toml")) else {
-        return String::new();
-    };
-    let member_dirs: Vec<(PathBuf, String)> = state
-        .crates
-        .iter()
-        .filter(|(_, info)| !info.is_bin_only)
-        .map(|(name, info)| {
-            let dir = fs::canonicalize(&info.manifest_dir)
-                .unwrap_or_else(|_| info.manifest_dir.clone());
-            (dir, format!("crates/{name}"))
-        })
-        .collect();
-    let mut out = String::with_capacity(raw.len());
-    let mut keep = false;
-    for line in raw.lines() {
-        let trimmed = strip_toml_comment(line).trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            keep = is_inheritable_root_section(trimmed);
-        }
-        if keep {
-            if let Some(pos) = line.find("path = \"") {
-                let start = pos + 8;
-                if let Some(end_rel) = line[start..].find('"') {
-                    let rel_path = &line[start..start + end_rel];
-                    if !Path::new(rel_path).is_absolute() {
-                        let resolved = fs::canonicalize(root.join(rel_path))
-                            .unwrap_or_else(|_| root.join(rel_path));
-                        out.push_str(&line[..start]);
-                        if let Some((_, shadow_rel)) =
-                            member_dirs.iter().find(|(dir, _)| *dir == resolved)
-                        {
-                            out.push_str(shadow_rel);
-                        } else {
-                            let _ = write!(out, "{}", resolved.display());
-                        }
-                        out.push_str(&line[start + end_rel..]);
-                        out.push('\n');
-                        continue;
-                    }
-                }
-            }
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
-
-fn toml_sets_dev_panic_abort(raw: &str) -> bool {
-    let mut section: Vec<String> = Vec::new();
-    for raw_line in raw.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let header = line.trim_matches(|c| c == '[' || c == ']').trim();
-            section = parse_toml_key_segments(header).unwrap_or_default();
-            continue;
-        }
-        if let Some((lhs, rhs)) = split_unquoted_eq(line)
-            && let Some(key_segs) = parse_toml_key_segments(lhs)
-        {
-            let mut full = section.clone();
-            full.extend(key_segs);
-            let is_dev_panic = full.len() == 3
-                && full[0] == "profile"
-                && (full[1] == "dev" || full[1] == "test")
-                && full[2] == "panic";
-            if is_dev_panic && rhs.trim().trim_matches('"').trim_matches('\'') == "abort" {
-                return true;
-            }
-            let is_dev_table =
-                full.len() == 2 && full[0] == "profile" && (full[1] == "dev" || full[1] == "test");
-            if is_dev_table
-                && let Some(inner) = rhs.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+    // Prune stale mirrored entries that no longer exist in `real_dir`.
+    if let Ok(shadow_entries) = fs::read_dir(shadow_dir) {
+        for entry in shadow_entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == SHADOW_GENERATED_DIR
+                || (is_root && matches!(name_str.as_ref(), "Cargo.toml" | "Cargo.lock"))
             {
-                for entry in inner.split(',') {
-                    if let Some((k, v)) = split_unquoted_eq(entry)
-                        && k.trim().trim_matches('"').trim_matches('\'') == "panic"
-                        && v.trim().trim_matches('"').trim_matches('\'') == "abort"
-                    {
-                        return true;
-                    }
-                }
+                continue;
+            }
+            if !present_names.contains(&name) {
+                remove_path_any(&entry.path());
             }
         }
     }
-    false
+}
+
+#[cfg(test)]
+fn sanitize_member_manifest(raw: &str) -> String {
+    sanitize_member_manifest_with_dev_deps(raw, &BTreeSet::new()).unwrap()
+}
+
+/// Rewrite ONLY external relative `path = "..."` entries that escape `workspace_root` (or when
+/// a member itself was placed out-of-tree under `.carnage-generated/ext/`). In-tree relative paths
+/// stay intact because the shadow workspace preserves the real workspace topology 1:1.
+fn rewrite_external_dep_paths(
+    raw: &str,
+    manifest_dir: &Path,
+    plan: &ShadowPlan,
+    state: &WorkspaceState,
+) -> Result<String, String> {
+    let member_dirs: Vec<(PathBuf, PathBuf)> = state
+        .crates
+        .iter()
+        .map(|(name, info)| {
+            let canon = fs::canonicalize(&info.manifest_dir)
+                .unwrap_or_else(|_| info.manifest_dir.clone());
+            let shadow = plan.crate_shadow_dir(&info.manifest_dir, name);
+            (canon, shadow)
+        })
+        .collect();
+    let in_tree_member = fs::canonicalize(manifest_dir)
+        .unwrap_or_else(|_| manifest_dir.to_path_buf())
+        .starts_with(&plan.canon_workspace_root);
+
+    rewrite_member_dep_paths_toml(raw, &|rel_path| {
+        if Path::new(rel_path).is_absolute() {
+            return None;
+        }
+        let resolved = fs::canonicalize(manifest_dir.join(rel_path))
+            .unwrap_or_else(|_| manifest_dir.join(rel_path));
+        if in_tree_member && resolved.starts_with(&plan.canon_workspace_root) {
+            // Same relative topology inside `shadow_ws_root`: no rewrite needed.
+            return None;
+        }
+        if let Some((_, shadow_target)) = member_dirs.iter().find(|(dir, _)| *dir == resolved) {
+            Some(shadow_target.to_string_lossy().into_owned())
+        } else {
+            Some(resolved.to_string_lossy().into_owned())
+        }
+    })
 }
 
 fn workspace_dev_panic_is_abort(root: &Path) -> bool {
@@ -1149,21 +791,50 @@ fn workspace_dev_panic_is_abort(root: &Path) -> bool {
     false
 }
 
+fn workspace_dev_codegen_is_non_llvm(root: &Path) -> bool {
+    for var in [
+        "CARGO_PROFILE_DEV_CODEGEN_BACKEND",
+        "CARGO_PROFILE_TEST_CODEGEN_BACKEND",
+    ] {
+        if let Ok(v) = std::env::var(var) {
+            let t = v.trim();
+            if !t.is_empty() && !t.eq_ignore_ascii_case("llvm") {
+                return true;
+            }
+        }
+    }
+    let mut candidates = vec![
+        root.join("Cargo.toml"),
+        root.join(".cargo").join("config.toml"),
+        root.join(".cargo").join("config"),
+    ];
+    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+    {
+        candidates.push(cargo_home.join("config.toml"));
+        candidates.push(cargo_home.join("config"));
+    }
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(&path)
+            && toml_sets_dev_codegen_non_llvm(&raw)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl HotRunner {
     /// Build (once per interface hash) and dlopen the shadow hot-runner dylib inside `<cache_dir>/hot_runner/`.
     pub fn build_and_load(state: &WorkspaceState) -> Result<Self, String> {
-        ensure_no_cargo_config_rustflags(&state.root)?;
-        if workspace_dev_panic_is_abort(&state.root) {
-            return Err(
-                "workspace uses panic = \"abort\" in dev/test profile; HotRunner fails closed to cargo test"
-                    .into(),
-            );
-        }
         let shadow_root = crate::workspace::ensure_cache_dir(&state.root)?.join("hot_runner");
-        let crates_dir = shadow_root.join("crates");
-        fs::create_dir_all(&crates_dir).map_err(|e| format!("create hot_runner dir: {e}"))?;
+        let plan = ShadowPlan::resolve(state, shadow_root.clone())?;
+        let shadow_ws = &plan.shadow_ws_root;
+        let generated_dir = shadow_ws.join(SHADOW_GENERATED_DIR);
+        fs::create_dir_all(&generated_dir).map_err(|e| format!("create shadow generated dir: {e}"))?;
 
-        let mut member_paths = Vec::new();
+        let mut member_rel_paths: Vec<String> = Vec::new();
         let mut harness_deps = Vec::new();
         let mut harness_patch_dispatches = Vec::new();
         let mut harness_has_patch_dispatches = Vec::new();
@@ -1174,11 +845,62 @@ impl HotRunner {
         let mut patchable_abis = BTreeMap::new();
         let mut registered_tests = BTreeSet::new();
 
+        // Collect every directory and file owned by HotRunner (manifests + instrumented `.rs` files)
+        // so `mirror_workspace_assets` creates real directories along every ancestor path and never
+        // writes through a symlink into the real workspace.
+        let mut owned_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut owned_files: BTreeSet<PathBuf> = BTreeSet::new();
+        owned_dirs.insert(plan.canon_workspace_root.clone());
+        let mut mark_owned_dir = |dir: &Path| {
+            let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            let mut cur = canon.as_path();
+            while cur.starts_with(&plan.canon_workspace_root) {
+                if !owned_dirs.insert(cur.to_path_buf()) {
+                    break;
+                }
+                let Some(p) = cur.parent() else {
+                    break;
+                };
+                cur = p;
+            }
+        };
+        for cinfo in state.crates.values() {
+            if cinfo.is_bin_only {
+                continue;
+            }
+            mark_owned_dir(&cinfo.manifest_dir);
+            if let Some(p) = cinfo.src_root.parent() {
+                mark_owned_dir(p);
+            }
+            for rs in &cinfo.rs_files {
+                if !cinfo.is_integration_test_file(rs) {
+                    if let Some(p) = rs.parent() {
+                        mark_owned_dir(p);
+                    }
+                    owned_files.insert(fs::canonicalize(rs).unwrap_or_else(|_| rs.clone()));
+                }
+            }
+            let manifest_file = cinfo.manifest_dir.join("Cargo.toml");
+            owned_files
+                .insert(fs::canonicalize(&manifest_file).unwrap_or(manifest_file));
+        }
+
+        // Mirror untouched workspace directories (CoW on APFS, symlink on ext4) and sibling assets
+        // BEFORE writing instrumented sources and sanitized manifests.
+        mirror_workspace_assets(
+            &state.root,
+            shadow_ws,
+            &owned_dirs,
+            &owned_files,
+            true,
+        );
+
         // Compute workspace crate purity graphs in topological order (deps before dependents)
         // so upstream workspace impure symbols propagate soundly across crate boundaries.
         let ordered_crates = topo_order_crates(state);
         let mut crate_purities: BTreeMap<String, CratePurityGraph> = BTreeMap::new();
         let mut crate_upstream_impure: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut root_pkg_sanitized: Option<String> = None;
 
         for crate_name in &ordered_crates {
             let Some(cinfo) = state.crates.get(crate_name) else {
@@ -1187,12 +909,13 @@ impl HotRunner {
             if cinfo.is_bin_only {
                 continue;
             }
-            let rel_crate_dir = format!("crates/{crate_name}");
-            let dst_crate_dir = shadow_root.join(&rel_crate_dir);
+            let rel_crate_dir = plan.crate_rel_dir(&cinfo.manifest_dir, crate_name);
+            let is_root_pkg = rel_crate_dir.as_os_str().is_empty();
+            let dst_crate_dir = plan.crate_shadow_dir(&cinfo.manifest_dir, crate_name);
             let dst_src_dir = dst_crate_dir.join("src");
             fs::create_dir_all(&dst_src_dir).map_err(|e| format!("create shadow src: {e}"))?;
 
-            // Copy & sanitize Cargo.toml (strip non-lib targets, merge non-cyclic dev-dependencies)
+            // Sanitize Cargo.toml (strip non-lib targets, merge non-cyclic dev-dependencies).
             let mut cyclic_deps = BTreeSet::new();
             cyclic_deps.insert(crate_name.clone());
             let mut stack = vec![crate_name.clone()];
@@ -1204,26 +927,33 @@ impl HotRunner {
                 }
             }
             let src_toml = cinfo.manifest_dir.join("Cargo.toml");
-            let dst_toml = dst_crate_dir.join("Cargo.toml");
             let raw_toml = fs::read_to_string(&src_toml)
                 .map_err(|e| format!("read {}: {e}", src_toml.display()))?;
-            let sanitized = sanitize_member_manifest_with_dev_deps(&raw_toml, &cyclic_deps);
-            let rewritten = rewrite_member_dep_paths(&sanitized, &cinfo.manifest_dir, state);
-            fs::write(&dst_toml, rewritten)
-                .map_err(|e| format!("write {}: {e}", dst_toml.display()))?;
-
-            // Copy build script(s) if the crate uses a build script (default or custom `build = "..."`).
-            let src_build_rs = cinfo.manifest_dir.join("build.rs");
-            if src_build_rs.is_file() {
-                let _ = fs::copy(&src_build_rs, dst_crate_dir.join("build.rs"));
+            let sanitized = sanitize_member_manifest_with_dev_deps(&raw_toml, &cyclic_deps)?;
+            let rewritten = rewrite_external_dep_paths(&sanitized, &cinfo.manifest_dir, &plan, state)?;
+            if is_root_pkg {
+                root_pkg_sanitized = Some(rewritten);
+            } else {
+                write_if_changed(&dst_crate_dir.join("Cargo.toml"), &rewritten)?;
             }
-            for bs in &cinfo.build_script_paths {
-                if let Ok(rel) = bs.strip_prefix(&cinfo.manifest_dir) {
-                    let dst_bs = dst_crate_dir.join(rel);
-                    if let Some(parent) = dst_bs.parent() {
-                        let _ = fs::create_dir_all(parent);
+
+            // Copy build script(s) for any out-of-tree crate not covered by workspace mirroring.
+            if !fs::canonicalize(&cinfo.manifest_dir)
+                .unwrap_or_else(|_| cinfo.manifest_dir.clone())
+                .starts_with(&plan.canon_workspace_root)
+            {
+                let src_build_rs = cinfo.manifest_dir.join("build.rs");
+                if src_build_rs.is_file() {
+                    let _ = fs::copy(&src_build_rs, dst_crate_dir.join("build.rs"));
+                }
+                for bs in &cinfo.build_script_paths {
+                    if let Ok(rel) = bs.strip_prefix(&cinfo.manifest_dir) {
+                        let dst_bs = dst_crate_dir.join(rel);
+                        if let Some(parent) = dst_bs.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::copy(bs, dst_bs);
                     }
-                    let _ = fs::copy(bs, dst_bs);
                 }
             }
 
@@ -1237,8 +967,6 @@ impl HotRunner {
             if let Some(parent) = dst_lib_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let src_dir = cinfo.src_root.parent().unwrap_or(&cinfo.manifest_dir);
-            let dst_lib_dir = dst_lib_path.parent().unwrap_or(&dst_src_dir);
 
             let mut upstream_impure = BTreeSet::new();
             for dep in &cinfo.deps {
@@ -1257,11 +985,10 @@ impl HotRunner {
             if is_non_linkable_lib {
                 let lib_src = fs::read_to_string(&cinfo.src_root)
                     .map_err(|e| format!("read {}: {e}", cinfo.src_root.display()))?;
-                fs::write(&dst_lib_path, lib_src)
-                    .map_err(|e| format!("write shadow {}: {e}", dst_lib_path.display()))?;
+                write_if_changed(&dst_lib_path, &lib_src)?;
                 for rs in &cinfo.rs_files {
-                    if rs != &cinfo.src_root {
-                        write_shadow_rs_file(rs, src_dir, dst_lib_dir, None)?;
+                    if rs != &cinfo.src_root && !cinfo.is_integration_test_file(rs) {
+                        write_shadow_rs_file(rs, &cinfo.manifest_dir, &dst_crate_dir, None)?;
                     }
                 }
             } else {
@@ -1280,18 +1007,22 @@ impl HotRunner {
                     .files
                     .get(&canon_root)
                     .ok_or_else(|| format!("missing instrumented root for {crate_name}"))?;
-                fs::write(&dst_lib_path, root_out)
-                    .map_err(|e| format!("write shadow {}: {e}", dst_lib_path.display()))?;
+                write_if_changed(&dst_lib_path, root_out)?;
 
                 for rs in &cinfo.rs_files {
-                    if rs == &cinfo.src_root {
+                    if rs == &cinfo.src_root || cinfo.is_integration_test_file(rs) {
                         continue;
                     }
                     let canon_rs = fs::canonicalize(rs).unwrap_or_else(|_| rs.clone());
                     if let Some(transformed_sub) = instrumented.files.get(&canon_rs) {
-                        write_shadow_rs_file(rs, src_dir, dst_lib_dir, Some(transformed_sub))?;
+                        write_shadow_rs_file(
+                            rs,
+                            &cinfo.manifest_dir,
+                            &dst_crate_dir,
+                            Some(transformed_sub),
+                        )?;
                     } else {
-                        write_shadow_rs_file(rs, src_dir, dst_lib_dir, None)?;
+                        write_shadow_rs_file(rs, &cinfo.manifest_dir, &dst_crate_dir, None)?;
                     }
                 }
 
@@ -1318,31 +1049,29 @@ impl HotRunner {
             }
             crate_purities.insert(crate_name.clone(), purity);
 
-            // Copy non-.rs assets (e.g. JSON/TOML/data files used by `include_str!` / `include_bytes!`).
-            copy_src_assets(src_dir, dst_lib_dir);
-
-            member_paths.push(format!("    \"{rel_crate_dir}\","));
+            if is_root_pkg {
+                member_rel_paths.push(".".to_string());
+            } else {
+                member_rel_paths.push(rel_crate_dir.to_string_lossy().replace('\\', "/"));
+            }
             if !is_non_linkable_lib {
-                harness_deps.push(format!("{crate_name} = {{ path = \"../{crate_name}\" }}"));
+                let dep_path = ShadowPlan::path_from_generated_crate(&rel_crate_dir);
+                harness_deps.push(format!("{crate_name} = {{ path = \"{dep_path}\" }}"));
             }
         }
 
-        // Remove stale legacy `__brs_*` shadow crates if present from older runs.
-        let _ = fs::remove_dir_all(crates_dir.join("__brs_harness"));
-        let _ = fs::remove_dir_all(crates_dir.join("__brs_patch"));
-
-        // Write __carnage_harness cdylib crate
-        let harness_dir = crates_dir.join("__carnage_harness");
+        // Write __carnage_harness cdylib crate under `.carnage-generated/__carnage_harness`.
+        let harness_rel = format!("{SHADOW_GENERATED_DIR}/__carnage_harness");
+        let harness_dir = shadow_ws.join(&harness_rel);
         let harness_src = harness_dir.join("src");
         fs::create_dir_all(&harness_src).map_err(|e| format!("create harness src: {e}"))?;
-        member_paths.push("    \"crates/__carnage_harness\",".to_string());
+        member_rel_paths.push(harness_rel);
 
         let harness_toml = format!(
             "[package]\nname = \"__carnage_harness\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[lints]\n\n[dependencies]\n{}\n",
             harness_deps.join("\n")
         );
-        fs::write(harness_dir.join("Cargo.toml"), harness_toml)
-            .map_err(|e| format!("write harness Cargo.toml: {e}"))?;
+        write_if_changed(&harness_dir.join("Cargo.toml"), &harness_toml)?;
 
         let harness_lib = format!(
             r#"use std::cell::Cell;
@@ -1421,6 +1150,22 @@ fn expected_panic_for(name: &str) -> Option<Option<&'static str>> {{
 }}
 
 #[no_mangle]
+pub extern "C" fn carnage_unwind_canary() -> i32 {{
+    let _suppress = SuppressPanicHookGuard::enter();
+    match std::panic::catch_unwind(|| {{
+        panic!("__carnage_unwind_canary__");
+    }}) {{
+        Ok(()) => 1,
+        Err(payload) => {{
+            let ok = payload
+                .downcast_ref::<&str>()
+                .is_some_and(|s| *s == "__carnage_unwind_canary__");
+            if ok {{ 0 }} else {{ 2 }}
+        }}
+    }}
+}}
+
+#[no_mangle]
 pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 {{
     let name = unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len)) }};
     let expected_panic = expected_panic_for(name);
@@ -1452,110 +1197,65 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             expect_panic_dispatches = harness_expect_panic_dispatches.join("\n"),
             test_dispatches = harness_test_dispatches.join("\n"),
         );
-        fs::write(harness_src.join("lib.rs"), harness_lib)
-            .map_err(|e| format!("write harness lib.rs: {e}"))?;
+        write_if_changed(&harness_src.join("lib.rs"), &harness_lib)?;
 
-        let resolver = extract_root_workspace_resolver(&state.root);
-        let extra_ws_sections = extract_root_workspace_sections(&state.root, state);
-        let ws_toml = format!(
-            "[workspace]\nresolver = \"{resolver}\"\nmembers = [\n{}\n]\n\n[profile.dev]\nopt-level = 1\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n\n{}",
-            member_paths.join("\n"),
-            extra_ws_sections
-        );
-        fs::write(shadow_root.join("Cargo.toml"), ws_toml)
-            .map_err(|e| format!("write shadow Cargo.toml: {e}"))?;
+        let real_root_raw = fs::read_to_string(state.root.join("Cargo.toml")).unwrap_or_default();
+        let ws_toml = build_shadow_root_manifest(
+            &real_root_raw,
+            root_pkg_sanitized.as_deref(),
+            &member_rel_paths,
+            &|rel_path| {
+                if Path::new(rel_path).is_absolute() {
+                    return None;
+                }
+                let resolved = fs::canonicalize(state.root.join(rel_path))
+                    .unwrap_or_else(|_| state.root.join(rel_path));
+                if resolved.starts_with(&plan.canon_workspace_root) {
+                    None
+                } else {
+                    Some(resolved.to_string_lossy().into_owned())
+                }
+            },
+        )?;
+        write_if_changed(&shadow_ws.join("Cargo.toml"), &ws_toml)?;
 
         // Preserve Cargo.lock if present so dependency versions match the real workspace.
         let root_lock = state.root.join("Cargo.lock");
         if root_lock.exists() {
-            let _ = fs::copy(&root_lock, shadow_root.join("Cargo.lock"));
+            let _ = fs::copy(&root_lock, shadow_ws.join("Cargo.lock"));
         }
 
-        // Symlink non-member top-level workspace directories (e.g. `third_party/`) so
-        // `include_dir!("$CARGO_MANIFEST_DIR/../../third_party/...")` and similar macros resolve.
-        symlink_root_assets(&state.root, &shadow_root);
-
-        // Detect `rustc_codegen_cranelift` before building so harness and patch dylibs always
-        // use the exact same `rustc` toolchain (ABI-compatible). If `+nightly` fails to build
-        // the harness, fall back cleanly to default stable `cargo` with `CraneliftBackend::None`.
-        let mut cranelift_backend = detect_cranelift_backend();
         let wrapper_exe = resolve_shadow_wrapper_exe();
-        let remap_args = shadow_remap_args(state, &shadow_root);
-        let backend_tag = |b: CraneliftBackend| match b {
-            CraneliftBackend::None => "llvm",
-            CraneliftBackend::DefaultRustc => "cranelift_default",
-            CraneliftBackend::NightlyToolchain => "cranelift_nightly",
-        };
-        let run_harness_build = |backend: CraneliftBackend| {
-            let shadow_capture_dir = shadow_root.join(format!("captures_{}", backend_tag(backend)));
-            let mut build_cmd = Command::new("cargo");
-            if backend == CraneliftBackend::NightlyToolchain {
-                build_cmd.arg("+nightly");
+        plan.sync_target_stamp();
+        let run_harness_build = || {
+            if !plan.shadow_target.exists() {
+                let _ = fs::remove_dir_all(&plan.capture_dir);
+                let seed_env = plan.seed_env();
+                let _ = crate::seed::try_seed_if_empty_with_env(
+                    &plan.workspace_root,
+                    &plan.shadow_target,
+                    "debug",
+                    Some(&seed_env),
+                );
             }
-            build_cmd.args(["build", "-p", "__carnage_harness"]);
-            for flag in crate::check::cargo_lock_offline_flags(&state.root) {
-                if flag != "--locked" {
-                    build_cmd.arg(flag);
-                }
-            }
-            // On macOS, default CC to /usr/bin/clang when unset so non-Apple cc wrappers (e.g. zig cc)
-            // do not inject `___ubsan_handle_add_overflow` into C deps during cdylib linking.
-            if cfg!(target_os = "macos")
-                && std::env::var_os("CC").is_none()
-                && Path::new("/usr/bin/clang").exists()
-            {
-                build_cmd.env("CC", "/usr/bin/clang");
-            }
-            crate::check::apply_cached_macos_sdkroot(&mut build_cmd);
-            build_cmd.env_remove("CARGO_PROFILE_DEV_LTO");
-            apply_shadow_rustflags(
-                &mut build_cmd,
-                &state.root,
-                backend != CraneliftBackend::None,
-                backend == CraneliftBackend::NightlyToolchain,
-                &remap_args,
-            )?;
-            let shadow_target = shadow_root.join("target");
-            if !shadow_target.exists() {
-                let _ = fs::remove_dir_all(&shadow_capture_dir);
-            }
-            let _ = crate::seed::try_seed_if_empty(&state.root, &shadow_target, "debug");
+            let mut build_cmd = plan.cargo_build_cmd(
+                "__carnage_harness",
+                &[],
+                Some(&plan.capture_dir),
+                wrapper_exe.as_deref(),
+            );
             build_cmd
-                .env("CARGO_TARGET_DIR", &shadow_target)
-                .env("RUSTC_WRAPPER", "")
-                .env("CARGO_BUILD_RUSTC_WRAPPER", "");
-            if let Some(exe) = &wrapper_exe {
-                build_cmd
-                    .env("RUSTC_WORKSPACE_WRAPPER", exe)
-                    .env("CARNAGE_SHADOW_CFG_TEST", "1")
-                    .env("CARNAGE_SHADOW_CAPTURE_DIR", &shadow_capture_dir);
-            } else {
-                build_cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
-            }
-            build_cmd
-                .current_dir(&shadow_root)
                 .output()
                 .map_err(|e| format!("build hot_runner: {e}"))
         };
-        let mut out = run_harness_build(cranelift_backend)?;
-        if !out.status.success() && cranelift_backend != CraneliftBackend::None {
-            // Cranelift/nightly failed to build the shadow harness: fall back soundly to stable LLVM.
-            let _ = fs::remove_dir_all(shadow_root.join("target"));
-            let _ = fs::remove_dir_all(
-                shadow_root.join(format!("captures_{}", backend_tag(cranelift_backend))),
-            );
-            cranelift_backend = CraneliftBackend::None;
-            out = run_harness_build(CraneliftBackend::None)?;
-        }
+        let mut out = run_harness_build()?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             if stderr.contains("no such file or directory") && stderr.contains(".rlib") {
                 // Recover from a stale/interrupted shadow target/debug/deps directory.
-                let _ = fs::remove_dir_all(shadow_root.join("target"));
-                let _ = fs::remove_dir_all(
-                    shadow_root.join(format!("captures_{}", backend_tag(cranelift_backend))),
-                );
-                out = run_harness_build(cranelift_backend)?;
+                let _ = fs::remove_dir_all(&plan.shadow_target);
+                let _ = fs::remove_dir_all(&plan.capture_dir);
+                out = run_harness_build()?;
             }
         }
         if !out.status.success() {
@@ -1564,14 +1264,15 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
+        plan.write_target_stamp();
 
         let ext = if cfg!(target_os = "macos") {
             "dylib"
         } else {
             "so"
         };
-        let dylib_path = shadow_root
-            .join("target")
+        let dylib_path = plan
+            .shadow_target
             .join("debug")
             .join(format!("lib__carnage_harness.{ext}"));
         if !dylib_path.exists() {
@@ -1588,9 +1289,7 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             registered_tests.iter().cloned().collect(),
         )?;
 
-        let shadow_capture_dir =
-            shadow_root.join(format!("captures_{}", backend_tag(cranelift_backend)));
-        let shadow_captures = load_shadow_captures(&shadow_capture_dir);
+        let shadow_captures = load_shadow_captures(&plan.capture_dir);
 
         // Retain ONLY symbols that `rustc` actually compiled into the dylib under active `#[cfg]`s.
         patchable_fns = verified_patches.into_iter().collect();
@@ -1599,7 +1298,7 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
 
         Ok(Self {
             worker: std::sync::Mutex::new(worker),
-            cranelift_backend,
+            plan,
             shadow_captures,
             crate_upstream_impure,
             patchable_abis,
@@ -1641,7 +1340,6 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             .crates
             .get(crate_name)
             .ok_or_else(|| format!("unknown crate {crate_name}"))?;
-        let src_dir = cinfo.src_root.parent().unwrap_or(&cinfo.manifest_dir);
         let parsed_files = load_and_parse_crate_files(cinfo)?;
         let empty_upstream = BTreeSet::new();
         let upstream_impure = self
@@ -1671,8 +1369,8 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         let shadows_scalar = crate::test_purity::file_shadows_scalar_primitives(target_parsed)
             || crate::test_purity::block_shadows_scalar_primitives(&resolved.item_fn.block);
 
-        let shadow_root = crate::workspace::ensure_cache_dir(&state.root)?.join("hot_runner");
-        let dst_crate_dir = shadow_root.join("crates").join(crate_name);
+        let rel_crate_dir = self.plan.crate_rel_dir(&cinfo.manifest_dir, crate_name);
+        let dst_crate_dir = self.plan.crate_shadow_dir(&cinfo.manifest_dir, crate_name);
         let dst_src_dir = dst_crate_dir.join("src");
         fs::create_dir_all(&dst_src_dir).map_err(|e| format!("create patch src: {e}"))?;
 
@@ -1748,7 +1446,6 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
         if let Some(parent) = dst_lib_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let dst_lib_dir = dst_lib_path.parent().unwrap_or(&dst_src_dir);
 
         // Sync `.rs` files into the shadow crate only when contents change so `rustc`
         // preserves incremental green CGUs for every unchanged submodule. Shadow builds
@@ -1764,42 +1461,51 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
             if *canon_path == canon_root {
                 write_if_changed(&dst_lib_path, &patched)?;
             } else {
-                write_shadow_rs_file(canon_path, src_dir, dst_lib_dir, Some(&patched))?;
+                write_shadow_rs_file(canon_path, &cinfo.manifest_dir, &dst_crate_dir, Some(&patched))?;
             }
         }
 
         let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
         let pid = std::process::id();
-        let unique_path = shadow_root
-            .join("target")
+        let unique_path = self
+            .plan
+            .shadow_target
             .join("debug")
             .join(format!("lib__carnage_patch_{pid}_{seq}.{ext}"));
 
         // Fast path: invoke the captured `rustc` directly as `--crate-type cdylib` with
-        // `-C opt-level=0 -C debuginfo=0 -C codegen-units=256` and a backend-keyed persistent
+        // `-C opt-level=0 -C debuginfo=0 -C codegen-units=256` and a plan-keyed persistent
         // incremental cache directory, bypassing Cargo startup and the `__carnage_patch` wrapper.
-        let backend_key = match self.cranelift_backend {
-            CraneliftBackend::None => "llvm",
-            CraneliftBackend::DefaultRustc => "cranelift_default",
-            CraneliftBackend::NightlyToolchain => "cranelift_nightly",
-        };
         let direct_ok = self
             .shadow_captures
             .get(&cinfo.lib_name)
             .is_some_and(|cap| {
-                compile_direct_rustc_patch(cap, &shadow_root, backend_key, crate_name, &unique_path)
+                let actual_p = Path::new(&cap.rustc);
+                let expected_p = &self.plan.toolchain.rustc;
+                let matches_tc = actual_p == expected_p
+                    || (fs::canonicalize(actual_p).ok().is_some()
+                        && fs::canonicalize(actual_p).ok() == fs::canonicalize(expected_p).ok());
+                matches_tc
+                    && compile_direct_rustc_patch(
+                        cap,
+                        &self.plan.patch_inc_dir,
+                        crate_name,
+                        &unique_path,
+                    )
                     .is_ok()
             });
 
         if !direct_ok {
             // Fallback when no shadow rustc capture is available (e.g. unit test without
             // sibling `carnage` wrapper binary): build via `__carnage_patch` Cargo wrapper.
-            let patch_crate_dir = shadow_root.join("crates").join("__carnage_patch");
+            let patch_rel = format!("{SHADOW_GENERATED_DIR}/__carnage_patch");
+            let patch_crate_dir = self.plan.shadow_ws_root.join(&patch_rel);
             let patch_src_dir = patch_crate_dir.join("src");
             fs::create_dir_all(&patch_src_dir)
                 .map_err(|e| format!("create __carnage_patch: {e}"))?;
+            let dep_path = ShadowPlan::path_from_generated_crate(&rel_crate_dir);
             let patch_toml = format!(
-                "[package]\nname = \"__carnage_patch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[lints]\n\n[dependencies]\n{crate_name} = {{ path = \"../{crate_name}\" }}\n"
+                "[package]\nname = \"__carnage_patch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[lints]\n\n[dependencies]\n{crate_name} = {{ path = \"{dep_path}\" }}\n"
             );
             write_if_changed(&patch_crate_dir.join("Cargo.toml"), &patch_toml)?;
             write_if_changed(
@@ -1807,60 +1513,21 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                 &format!("pub use {}::{sym_name};\n", cinfo.lib_name),
             )?;
 
-            let ws_toml_path = shadow_root.join("Cargo.toml");
+            let ws_toml_path = self.plan.shadow_ws_root.join("Cargo.toml");
             let ws_toml = fs::read_to_string(&ws_toml_path)
                 .map_err(|e| format!("read shadow Cargo.toml: {e}"))?;
-            if !ws_toml.contains("\"crates/__carnage_patch\"") {
-                let mut updated = ws_toml.replace(
-                    "\"crates/__carnage_harness\",",
-                    "\"crates/__carnage_harness\",\n    \"crates/__carnage_patch\",",
-                );
-                if !updated.contains("[profile.dev.package.__carnage_patch]") {
-                    updated.push_str("\n[profile.dev.package.__carnage_patch]\nopt-level = 0\n");
-                }
-                fs::write(&ws_toml_path, updated)
-                    .map_err(|e| format!("update shadow Cargo.toml: {e}"))?;
-            }
+            let updated = add_patch_member_to_workspace_toml(&ws_toml, &patch_rel)?;
+            write_if_changed(&ws_toml_path, &updated)?;
 
             let wrapper_exe = resolve_shadow_wrapper_exe();
-            let remap_args = shadow_remap_args(state, &shadow_root);
             let patch_opt0_cfg = format!("profile.dev.package.\"{crate_name}\".opt-level=0");
-            let mut cmd = Command::new("cargo");
-            if self.cranelift_backend == CraneliftBackend::NightlyToolchain {
-                cmd.arg("+nightly");
-            }
-            cmd.args(["build", "-p", "__carnage_patch", "--config", &patch_opt0_cfg]);
-            for flag in crate::check::cargo_lock_offline_flags(&state.root) {
-                if flag != "--locked" {
-                    cmd.arg(flag);
-                }
-            }
-            if cfg!(target_os = "macos")
-                && std::env::var_os("CC").is_none()
-                && Path::new("/usr/bin/clang").exists()
-            {
-                cmd.env("CC", "/usr/bin/clang");
-            }
-            crate::check::apply_cached_macos_sdkroot(&mut cmd);
-            cmd.env_remove("CARGO_PROFILE_DEV_LTO");
-            apply_shadow_rustflags(
-                &mut cmd,
-                &state.root,
-                self.cranelift_backend != CraneliftBackend::None,
-                self.cranelift_backend == CraneliftBackend::NightlyToolchain,
-                &remap_args,
-            )?;
-            cmd.env("CARGO_TARGET_DIR", shadow_root.join("target"))
-                .env("RUSTC_WRAPPER", "")
-                .env("CARGO_BUILD_RUSTC_WRAPPER", "");
-            if let Some(exe) = &wrapper_exe {
-                cmd.env("RUSTC_WORKSPACE_WRAPPER", exe)
-                    .env("CARNAGE_SHADOW_CFG_TEST", "1");
-            } else {
-                cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
-            }
+            let mut cmd = self.plan.cargo_build_cmd(
+                "__carnage_patch",
+                &["--config", &patch_opt0_cfg],
+                None,
+                wrapper_exe.as_deref(),
+            );
             let out = cmd
-                .current_dir(&shadow_root)
                 .output()
                 .map_err(|e| format!("build __carnage_patch: {e}"))?;
             if !out.status.success() {
@@ -1869,8 +1536,9 @@ pub extern "C" fn carnage_run_test(name_ptr: *const u8, name_len: usize) -> i32 
                     String::from_utf8_lossy(&out.stderr)
                 ));
             }
-            let built_path = shadow_root
-                .join("target")
+            let built_path = self
+                .plan
+                .shadow_target
                 .join("debug")
                 .join(format!("lib__carnage_patch.{ext}"));
             fs::copy(&built_path, &unique_path)
@@ -2262,15 +1930,11 @@ fn load_shadow_captures(capture_dir: &Path) -> BTreeMap<String, CapturedRustc> {
 
 fn compile_direct_rustc_patch(
     cap: &CapturedRustc,
-    shadow_root: &Path,
-    backend_key: &str,
+    patch_inc_root: &Path,
     crate_name: &str,
     out_dylib: &Path,
 ) -> Result<(), String> {
-    let inc_dir = shadow_root
-        .join("target")
-        .join(format!("patch_inc_{backend_key}"))
-        .join(crate_name);
+    let inc_dir = patch_inc_root.join(crate_name);
     fs::create_dir_all(&inc_dir).map_err(|e| format!("create patch_inc dir: {e}"))?;
     if let Some(parent) = out_dylib.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create patch out dir: {e}"))?;
@@ -2390,17 +2054,18 @@ fn write_shadow_rs_file(
     override_contents: Option<&str>,
 ) -> Result<(), String> {
     let canon_src_dir = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
-    let rel_opt = rs
+    let canon_rs = fs::canonicalize(rs).unwrap_or_else(|_| rs.to_path_buf());
+    let rel = rs
         .strip_prefix(src_dir)
-        .or_else(|_| rs.strip_prefix(&canon_src_dir))
-        .ok();
-    let dst_file = if let Some(rel) = rel_opt {
-        dst_lib_dir.join(rel)
-    } else if let Some(fname) = rs.file_name() {
-        dst_lib_dir.join(fname)
-    } else {
-        return Ok(());
-    };
+        .or_else(|_| canon_rs.strip_prefix(&canon_src_dir))
+        .map_err(|_| {
+            format!(
+                "source file {} escapes crate source root {}; failing closed",
+                rs.display(),
+                src_dir.display()
+            )
+        })?;
+    let dst_file = dst_lib_dir.join(rel);
     if let Some(parent) = dst_file.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create shadow dir: {e}"))?;
     }
@@ -2467,38 +2132,6 @@ fn transform_crate_lib(
         .get(&virtual_root)
         .cloned()
         .ok_or_else(|| format!("missing transformed output for {crate_name}"))
-}
-
-/// Symlink non-member top-level workspace directories (e.g. `third_party/`) into the shadow
-/// workspace root so `include_dir!("$CARGO_MANIFEST_DIR/../../...")` resolves cleanly.
-fn symlink_root_assets(ws_root: &Path, shadow_root: &Path) {
-    let Ok(entries) = fs::read_dir(ws_root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if matches!(
-            name_str.as_ref(),
-            "target" | ".git" | ".carnage" | "local" | "Cargo.toml" | "Cargo.lock"
-        ) {
-            continue;
-        }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() {
-            continue;
-        }
-        let dst = shadow_root.join(&name);
-        if dst.symlink_metadata().is_ok() {
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            let _ = std::os::unix::fs::symlink(entry.path(), &dst);
-        }
-    }
 }
 
 #[cfg(test)]

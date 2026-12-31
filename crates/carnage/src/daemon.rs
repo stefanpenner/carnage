@@ -444,6 +444,11 @@ fn read_stamp(p: &Path) -> Option<FileStamp> {
     })
 }
 
+fn normalize_libtest_test_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_suffix(" - should panic").unwrap_or(trimmed)
+}
+
 /// Parse standard Rust `libtest` stdout lines (`test <name> ... ok` / `FAILED`),
 /// tolerating ANSI color escape codes emitted under `--color always`.
 pub fn parse_libtest_output(stdout: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
@@ -459,7 +464,7 @@ pub fn parse_libtest_output(stdout: &str) -> (Vec<String>, Vec<String>, Vec<Stri
         let trimmed = clean.trim();
         if let Some(rest) = trimmed.strip_prefix("test ")
             && let Some((name, status)) = rest.rsplit_once(" ... ") {
-                let name = name.trim().to_string();
+                let name = normalize_libtest_test_name(name).to_string();
                 match status.trim() {
                     "ok" => {
                         run.push(name.clone());
@@ -2968,7 +2973,7 @@ impl ResidentWorker {
                 && let Some((name, status)) = rest.rsplit_once(" ... ")
                 && let Some(sec) = sections.last_mut()
             {
-                let trimmed_name = name.trim();
+                let trimmed_name = normalize_libtest_test_name(name);
                 match status.trim() {
                     "ok" => push_prefixed(&mut sec.run, "", trimmed_name),
                     "FAILED" => {

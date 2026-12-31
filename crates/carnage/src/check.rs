@@ -27,6 +27,50 @@ pub struct CheckReport {
     pub stderr: String,
 }
 
+fn shadow_rustc_arg_violation(args: &[String]) -> Option<String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-C" || a == "--codegen" {
+            if let Some(next) = args.get(i + 1) {
+                let n = next.trim();
+                if n == "panic=abort" {
+                    return Some("shadow rustc received -C panic=abort".into());
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(cg) = a.strip_prefix("-C").or_else(|| a.strip_prefix("--codegen="))
+            && cg.trim() == "panic=abort"
+        {
+            return Some(format!("shadow rustc received {a}"));
+        }
+        if a == "-Z" {
+            if let Some(next) = args.get(i + 1)
+                && let Some(val) = next
+                    .strip_prefix("codegen-backend=")
+                    .or_else(|| next.strip_prefix("codegen_backend="))
+                && val != "llvm"
+            {
+                return Some(format!("shadow rustc received non-LLVM backend -Z {next}"));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(z) = a.strip_prefix("-Z")
+            && let Some(val) = z
+                .strip_prefix("codegen-backend=")
+                .or_else(|| z.strip_prefix("codegen_backend="))
+            && val != "llvm"
+        {
+            return Some(format!("shadow rustc received non-LLVM backend {a}"));
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Transparent `RUSTC_WORKSPACE_WRAPPER` entrypoint used when `CARNAGE_CAPTURE_DIR` or
 /// `CARNAGE_SHADOW_CFG_TEST` is set.
 pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
@@ -42,6 +86,31 @@ pub fn maybe_run_rustc_wrapper() -> Option<ExitCode> {
             .any(|a| a == "-vV" || a.starts_with("--print"));
         let is_build_script =
             extract_flag_value(rustc_args, "--crate-name").as_deref() == Some("build_script_build");
+        if !is_probe
+            && let Some(expected_rustc) = env::var_os("CARNAGE_SHADOW_EXPECTED_RUSTC")
+            && !expected_rustc.is_empty()
+        {
+            let actual_p = Path::new(real_rustc);
+            let expected_p = Path::new(&expected_rustc);
+            let paths_match = actual_p == expected_p
+                || (fs::canonicalize(actual_p).ok().is_some()
+                    && fs::canonicalize(actual_p).ok() == fs::canonicalize(expected_p).ok());
+            if !paths_match {
+                eprintln!(
+                    "carnage shadow wrapper rejected mismatched rustc: expected {}, got {}",
+                    expected_p.display(),
+                    actual_p.display()
+                );
+                return Some(ExitCode::from(2));
+            }
+        }
+        if !is_probe
+            && !is_build_script
+            && let Some(reason) = shadow_rustc_arg_violation(rustc_args)
+        {
+            eprintln!("carnage shadow wrapper rejected incompatible flag: {reason}");
+            return Some(ExitCode::from(2));
+        }
         let mut cmd = Command::new(real_rustc);
         cmd.args(rustc_args);
         if !is_probe && !is_build_script {

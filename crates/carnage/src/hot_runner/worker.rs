@@ -32,6 +32,7 @@ const MIN_PIPE_FD: libc::c_int = 64;
 type PatchSlotFn = unsafe extern "C" fn(*const u8, usize, usize) -> i32;
 type RunTestFn = unsafe extern "C" fn(*const u8, usize) -> i32;
 type HasSymbolFn = unsafe extern "C" fn(*const u8, usize) -> i32;
+type UnwindCanaryFn = unsafe extern "C" fn() -> i32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestRunResult {
@@ -325,6 +326,7 @@ struct WorkerState {
     run_test: RunTestFn,
     has_patch: HasSymbolFn,
     has_test: HasSymbolFn,
+    unwind_canary: UnwindCanaryFn,
     clif: Option<CraneliftCache>,
 }
 
@@ -340,10 +342,12 @@ impl WorkerState {
         let test_raw = unsafe { libc::dlsym(handle, c"carnage_run_test".as_ptr()) };
         let has_patch_raw = unsafe { libc::dlsym(handle, c"carnage_has_patch".as_ptr()) };
         let has_test_raw = unsafe { libc::dlsym(handle, c"carnage_has_test".as_ptr()) };
+        let canary_raw = unsafe { libc::dlsym(handle, c"carnage_unwind_canary".as_ptr()) };
         if patch_raw.is_null()
             || test_raw.is_null()
             || has_patch_raw.is_null()
             || has_test_raw.is_null()
+            || canary_raw.is_null()
         {
             unsafe { libc::dlclose(handle) };
             return Err("dlsym failed for carnage harness entrypoints".into());
@@ -359,8 +363,25 @@ impl WorkerState {
             has_test: unsafe {
                 std::mem::transmute::<*mut libc::c_void, HasSymbolFn>(has_test_raw)
             },
+            unwind_canary: unsafe {
+                std::mem::transmute::<*mut libc::c_void, UnwindCanaryFn>(canary_raw)
+            },
             clif: None,
         })
+    }
+
+    /// Prove inside an isolated CoW child that `std::panic::catch_unwind` catches and downcasts
+    /// panics cleanly across the harness boundary (fails closed if a non-unwinding backend aborts).
+    fn verify_unwind_canary(&self) -> Result<(), String> {
+        match self.run_one_cow_batch(None) {
+            SingleRunResult::Completed(res) if res == [PASS_BYTE] => Ok(()),
+            SingleRunResult::Completed(res) => {
+                Err(format!("unwind canary returned unexpected result {res:?}"))
+            }
+            SingleRunResult::Violated { reason, .. } => {
+                Err(format!("unwind canary failed ({reason})"))
+            }
+        }
     }
 
     fn patch_scalar(
@@ -420,7 +441,7 @@ impl WorkerState {
         }
     }
 
-    fn run_one_cow_batch(&self, tests: &[String]) -> SingleRunResult {
+    fn run_one_cow_batch(&self, tests: Option<&[String]>) -> SingleRunResult {
         let mut fds = [-1i32; 2];
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return SingleRunResult::Violated {
@@ -480,13 +501,21 @@ impl WorkerState {
             if !write_byte_retry_eintr(pipe_fd, READY_BYTE) {
                 unsafe { libc::_exit(97) };
             }
-            for t in tests {
-                let code = unsafe { (self.run_test)(t.as_ptr(), t.len()) };
-                let b = match code {
-                    0 => PASS_BYTE,
-                    1 => FAIL_BYTE,
-                    _ => UNKNOWN_BYTE,
-                };
+            if let Some(tests) = tests {
+                for t in tests {
+                    let code = unsafe { (self.run_test)(t.as_ptr(), t.len()) };
+                    let b = match code {
+                        0 => PASS_BYTE,
+                        1 => FAIL_BYTE,
+                        _ => UNKNOWN_BYTE,
+                    };
+                    if !write_byte_retry_eintr(pipe_fd, b) {
+                        unsafe { libc::_exit(97) };
+                    }
+                }
+            } else {
+                let rc = unsafe { (self.unwind_canary)() };
+                let b = if rc == 0 { PASS_BYTE } else { FAIL_BYTE };
                 if !write_byte_retry_eintr(pipe_fd, b) {
                     unsafe { libc::_exit(97) };
                 }
@@ -502,7 +531,8 @@ impl WorkerState {
 
         // === Single-Threaded Worker Parent ===
         unsafe { libc::close(write_fd) };
-        let expected_len = tests.len() + 2; // READY_BYTE + N results + DONE_BYTE
+        let item_count = tests.map_or(1, <[String]>::len);
+        let expected_len = item_count + 2; // READY_BYTE + N results + DONE_BYTE
         let max_len = expected_len + 1;
         let mut buf = Vec::with_capacity(expected_len);
         let mut overflowed = false;
@@ -567,11 +597,11 @@ impl WorkerState {
             && buf.len() == expected_len
             && buf[0] == READY_BYTE
             && buf[expected_len - 1] == DONE_BYTE
-            && buf[1..=tests.len()]
+            && buf[1..=item_count]
                 .iter()
                 .all(|b| matches!(*b, PASS_BYTE | FAIL_BYTE | UNKNOWN_BYTE))
         {
-            return SingleRunResult::Completed(buf[1..=tests.len()].to_vec());
+            return SingleRunResult::Completed(buf[1..=item_count].to_vec());
         }
 
         let cause = describe_wait_cause(status);
@@ -603,7 +633,7 @@ impl WorkerState {
             .iter()
             .take_while(|b| **b != DONE_BYTE)
             .count();
-        let offending_test = tests.get(completed_count).cloned();
+        let offending_test = tests.and_then(|ts| ts.get(completed_count).cloned());
         let reason = match &offending_test {
             Some(name) => format!("test '{name}' {cause}"),
             None => format!("CoW sandboxed batch {cause}"),
@@ -617,7 +647,7 @@ impl WorkerState {
     }
 
     fn run_batch_cow_sandboxed(&self, tests: &[String]) -> WorkerResponse {
-        match self.run_one_cow_batch(tests) {
+        match self.run_one_cow_batch(Some(tests)) {
             SingleRunResult::Completed(results) => WorkerResponse::BatchCompleted { results },
             SingleRunResult::Violated {
                 completed_count,
@@ -632,7 +662,7 @@ impl WorkerState {
                     && completed_count > 0
                     && let Some(cand) = offending_test.as_ref()
                 {
-                    return match self.run_one_cow_batch(std::slice::from_ref(cand)) {
+                    return match self.run_one_cow_batch(Some(std::slice::from_ref(cand))) {
                         SingleRunResult::Violated {
                             reason: solo_reason,
                             ..
@@ -671,7 +701,10 @@ impl Drop for WorkerState {
 }
 
 fn run_worker_loop(dylib_path: &Path) -> ExitCode {
-    let mut state = match WorkerState::load(dylib_path) {
+    let mut state = match WorkerState::load(dylib_path).and_then(|s| {
+        s.verify_unwind_canary()?;
+        Ok(s)
+    }) {
         Ok(s) => {
             if write_worker_response(&WorkerResponse::Ack).is_err() {
                 return ExitCode::from(1);

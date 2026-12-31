@@ -68,22 +68,34 @@ block = { path = "third_party/block" }
 }
 
 #[test]
-fn copy_src_assets_preserves_nested_json_files() {
+fn mirror_workspace_assets_preserves_nested_json_and_prunes_stale_entries() {
     let base = std::env::temp_dir().join(format!("carnage_assets_{}", std::process::id()));
-    let src = base.join("src");
-    let dst = base.join("dst");
+    let ws = base.join("ws");
+    let shadow = base.join("shadow");
     let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(src.join("nested")).unwrap();
-    fs::create_dir_all(&dst).unwrap();
-    fs::write(src.join("flags.json"), "{}").unwrap();
-    fs::write(src.join("nested/data.txt"), "hello").unwrap();
-    fs::write(src.join("lib.rs"), "pub fn f() {}").unwrap();
+    fs::create_dir_all(ws.join("src/nested")).unwrap();
+    fs::write(ws.join("src/flags.json"), "{}").unwrap();
+    fs::write(ws.join("src/nested/data.txt"), "hello").unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn f() {}").unwrap();
+    fs::write(ws.join("README.md"), "# readme\n").unwrap();
 
-    copy_src_assets(&src, &dst);
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+    let canon_src = fs::canonicalize(ws.join("src")).unwrap();
+    let canon_lib = fs::canonicalize(ws.join("src/lib.rs")).unwrap();
+    let owned_dirs = BTreeSet::from([canon_ws, canon_src]);
+    let owned_files = BTreeSet::from([canon_lib]);
 
-    assert!(dst.join("flags.json").exists());
-    assert!(dst.join("nested/data.txt").exists());
-    assert!(!dst.join("lib.rs").exists());
+    mirror_workspace_assets(&ws, &shadow, &owned_dirs, &owned_files, true);
+
+    assert!(shadow.join("src/flags.json").exists());
+    assert!(shadow.join("src/nested/data.txt").exists());
+    assert!(shadow.join("README.md").exists());
+    assert!(!shadow.join("src/lib.rs").exists());
+
+    // Delete `README.md` and confirm stale mirrored entry is pruned on next mirror pass.
+    fs::remove_file(ws.join("README.md")).unwrap();
+    mirror_workspace_assets(&ws, &shadow, &owned_dirs, &owned_files, true);
+    assert!(!shadow.join("README.md").exists());
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -181,9 +193,9 @@ fn reads_cfg_test_field() {
 }
 
 #[test]
-fn symlink_root_assets_links_third_party_and_skips_excluded() {
+fn mirror_workspace_assets_clones_or_links_third_party_and_skips_excluded() {
     let base = std::env::temp_dir().join(format!(
-        "carnage_symlink_assets_{}",
+        "carnage_mirror_assets_{}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&base);
@@ -198,10 +210,12 @@ fn symlink_root_assets_links_third_party_and_skips_excluded() {
     fs::write(ws.join("Cargo.toml"), "[workspace]\n").unwrap();
     fs::write(ws.join("Cargo.lock"), "").unwrap();
 
-    fs::create_dir_all(shadow.join("crates")).unwrap();
-    fs::write(shadow.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+    let canon_crates = fs::canonicalize(ws.join("crates")).unwrap();
+    let owned_dirs = BTreeSet::from([canon_ws, canon_crates]);
+    let owned_files = BTreeSet::new();
 
-    symlink_root_assets(&ws, &shadow);
+    mirror_workspace_assets(&ws, &shadow, &owned_dirs, &owned_files, true);
 
     assert!(shadow.join("third_party/builtins_bzl/a.bzl").exists());
     assert!(!shadow.join("target").exists());
@@ -230,7 +244,7 @@ cyclic_parent = { path = "../cyclic_parent" }
     cyclic.insert("analysis".to_string());
     cyclic.insert("cyclic_parent".to_string());
 
-    let out = sanitize_member_manifest_with_dev_deps(raw, &cyclic);
+    let out = sanitize_member_manifest_with_dev_deps(raw, &cyclic).unwrap();
     assert!(out.contains("modules = { path = \"../modules\" }"));
     assert!(!out.contains("[dev-dependencies]"));
     assert!(!out.contains("cyclic_parent"));
@@ -440,13 +454,14 @@ fn check_count() {
     assert!(hr.run_test("patch_demo::tests::check_count").unwrap());
 
     // Verify shadow workspace Cargo.toml applies `-O1` harness + `-O2` deps profile split.
-    let shadow_toml_path = crate::workspace::ensure_cache_dir(&state.root)
-        .unwrap()
-        .join("hot_runner")
-        .join("Cargo.toml");
+    let shadow_toml_path = hr.plan.shadow_ws_root.join("Cargo.toml");
     let shadow_toml = fs::read_to_string(&shadow_toml_path).unwrap();
-    assert!(shadow_toml.contains("[profile.dev]\nopt-level = 1"));
-    assert!(shadow_toml.contains("[profile.dev.package.\"*\"]\nopt-level = 2"));
+    let shadow_doc: toml_edit::DocumentMut = shadow_toml.parse().unwrap();
+    assert_eq!(shadow_doc["profile"]["dev"]["opt-level"].as_integer(), Some(1));
+    assert_eq!(
+        shadow_doc["profile"]["dev"]["package"]["*"]["opt-level"].as_integer(),
+        Some(2)
+    );
     assert!(!shadow_toml.contains("__brs_"));
 
     // Edit root `&str -> usize` body and compile Path B dylib via `compile_rustc_patch_dylib`.
@@ -457,21 +472,13 @@ fn check_count() {
         .compile_rustc_patch_dylib(&state, "patch_demo", "patch_demo::count_chars")
         .unwrap();
     assert!(dylib_path.is_file());
-    let shadow_root = crate::workspace::ensure_cache_dir(&state.root)
-        .unwrap()
-        .join("hot_runner");
-    let used_direct_rustc = [
-        "patch_inc_llvm",
-        "patch_inc_cranelift_default",
-        "patch_inc_cranelift_nightly",
-    ]
-    .iter()
-    .any(|dir| shadow_root.join("target").join(dir).join("patch_demo").is_dir());
+    let used_direct_rustc = hr.plan.patch_inc_dir.join("patch_demo").is_dir();
     if !used_direct_rustc {
         let shadow_toml_after_patch = fs::read_to_string(&shadow_toml_path).unwrap();
-        assert!(
-            shadow_toml_after_patch
-                .contains("[profile.dev.package.__carnage_patch]\nopt-level = 0")
+        let patch_doc: toml_edit::DocumentMut = shadow_toml_after_patch.parse().unwrap();
+        assert_eq!(
+            patch_doc["profile"]["dev"]["package"]["__carnage_patch"]["opt-level"].as_integer(),
+            Some(0)
         );
     }
 
@@ -513,12 +520,8 @@ fn check_count() {
 #[test]
 fn hot_runner_rustflags_disables_bitcode_and_caps_lints_on_dev_builds() {
     assert_eq!(
-        hot_runner_rustflags(false),
+        hot_runner_rustflags(),
         "-C embed-bitcode=no --cap-lints=allow"
-    );
-    assert_eq!(
-        hot_runner_rustflags(true),
-        "-Z codegen-backend=cranelift -C embed-bitcode=no --cap-lints=allow"
     );
 }
 
@@ -600,50 +603,55 @@ unsafe fn unsafe_test() {
 #[test]
 fn build_shadow_rustflags_preserves_user_flags_and_fails_closed_on_conflicts() {
     assert_eq!(
-        build_shadow_rustflags(false, None, None).unwrap(),
+        build_shadow_rustflags(None, None).unwrap(),
         ShadowRustflags::Rustflags("-C embed-bitcode=no --cap-lints=allow".into())
     );
     assert_eq!(
-        build_shadow_rustflags(false, Some("--cfg audit"), None).unwrap(),
+        build_shadow_rustflags(Some("--cfg audit"), None).unwrap(),
         ShadowRustflags::Rustflags("--cfg audit -C embed-bitcode=no --cap-lints=allow".into())
     );
     assert_eq!(
-        build_shadow_rustflags(false, Some("-D warnings -F unsafe_code"), None).unwrap(),
+        build_shadow_rustflags(Some("-D warnings -F unsafe_code"), None).unwrap(),
         ShadowRustflags::Rustflags(
             "-D warnings -F unsafe_code -C embed-bitcode=no --cap-lints=allow".into()
         )
     );
     assert_eq!(
-        build_shadow_rustflags(true, Some("--cfg audit"), None).unwrap(),
-        ShadowRustflags::Rustflags(
-            "--cfg audit -Z codegen-backend=cranelift -C embed-bitcode=no --cap-lints=allow"
-                .into()
-        )
-    );
-    assert_eq!(
-        build_shadow_rustflags(false, Some("--ignored"), Some("--cfg\x1faudit")).unwrap(),
+        build_shadow_rustflags(Some("--ignored"), Some("--cfg\x1faudit")).unwrap(),
         ShadowRustflags::EncodedRustflags(
             "--cfg\x1faudit\x1f-C\x1fembed-bitcode=no\x1f--cap-lints=allow".into()
         )
     );
     assert!(
-        build_shadow_rustflags(false, None, Some("--cfg\x1faudit\x1f-Cembed-bitcode=yes"))
+        build_shadow_rustflags(None, Some("--cfg\x1faudit\x1f-Cembed-bitcode=yes"))
             .is_err()
     );
     assert!(
-        build_shadow_rustflags(false, None, Some("-Z\x1fcodegen-backend=llvm")).is_err()
+        build_shadow_rustflags(None, Some("-Z\x1fcodegen-backend=llvm")).is_err()
     );
-    assert!(build_shadow_rustflags(false, Some("-C lto=fat"), None).is_err());
-    assert!(build_shadow_rustflags(false, Some("-C panic=abort"), None).is_err());
-    assert!(build_shadow_rustflags(false, Some("-Cpanic=abort"), None).is_err());
     assert!(
-        build_shadow_rustflags(false, None, Some("-C\x1fpanic=abort")).is_err()
+        build_shadow_rustflags(Some("-Zcodegen_backend=cranelift"), None).is_err()
     );
-    assert!(build_shadow_rustflags(false, Some("--cap-lints=deny"), None).is_err());
+    assert!(
+        build_shadow_rustflags(None, Some("-Z\x1fcodegen_backend=cranelift")).is_err()
+    );
+    assert!(build_shadow_rustflags(Some("-C lto=fat"), None).is_err());
+    assert!(build_shadow_rustflags(Some("-C panic=abort"), None).is_err());
+    assert!(build_shadow_rustflags(Some("-Cpanic=abort"), None).is_err());
+    assert!(
+        build_shadow_rustflags(None, Some("-C\x1fpanic=abort")).is_err()
+    );
+    assert!(build_shadow_rustflags(Some("--cap-lints=deny"), None).is_err());
     assert!(toml_sets_dev_panic_abort("[profile.dev]\npanic = \"abort\"\n"));
     assert!(toml_sets_dev_panic_abort("profile.dev.panic = \"abort\"\n"));
     assert!(toml_sets_dev_panic_abort("profile.test.panic = 'abort'\n"));
     assert!(!toml_sets_dev_panic_abort("[profile.release]\npanic = \"abort\"\n"));
+    assert!(toml_sets_dev_codegen_non_llvm(
+        "[profile.dev]\ncodegen-backend = \"cranelift\"\n"
+    ));
+    assert!(!toml_sets_dev_codegen_non_llvm(
+        "[profile.dev]\ncodegen-backend = \"llvm\"\n"
+    ));
 }
 
 #[test]
@@ -1559,4 +1567,400 @@ pub mod inline_pathed {
     assert!(!crate::check::is_captured_shadow_rustc_env_key("CARGO_REGISTRY_TOKEN"));
     assert!(!crate::check::is_captured_shadow_rustc_env_key("CARGO_REGISTRIES_PRIVATE_TOKEN"));
     assert!(!crate::check::is_captured_shadow_rustc_env_key("CARGO_HTTP_PROXY"));
+}
+
+fn toolchain_is_usable(tc: &str) -> bool {
+    let rustc_ok = Command::new("rustc")
+        .arg(format!("+{tc}"))
+        .arg("-vV")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let cargo_ok = Command::new("cargo")
+        .arg(format!("+{tc}"))
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    rustc_ok && cargo_ok
+}
+
+fn find_alternate_installed_toolchain(prefer_nightly: bool) -> Option<String> {
+    let out = Command::new("rustup")
+        .args(["toolchain", "list"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut non_default = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.contains("(default)") || trimmed.contains("(active") {
+            continue;
+        }
+        if let Some(name) = trimmed.split_whitespace().next()
+            && toolchain_is_usable(name)
+        {
+            non_default.push(name.to_string());
+        }
+    }
+    if prefer_nightly {
+        non_default.into_iter().find(|n| n.starts_with("nightly"))
+    } else {
+        non_default
+            .iter()
+            .find(|n| !n.starts_with("nightly"))
+            .cloned()
+            .or_else(|| non_default.into_iter().next())
+    }
+}
+
+#[test]
+fn issue84_pinned_non_default_toolchain_loads_and_hot_patches() {
+    let Some(alt_tc) = find_alternate_installed_toolchain(false) else {
+        return;
+    };
+    let Some(carnage_exe) = resolve_shadow_wrapper_exe() else {
+        return;
+    };
+    #[allow(clippy::disallowed_types)]
+    let uniq = format!(
+        "carnage_issue84_tc_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let parent = std::env::temp_dir().join(&uniq);
+    let ws = parent.join("ws");
+    let cache_dir = parent.join("cache");
+    let target_dir = parent.join("target");
+    let crate_src = ws.join("crates/a/src");
+    fs::create_dir_all(&crate_src).unwrap();
+    // Pin in an ANCESTOR directory to verify both root and ancestor rust-toolchain.toml resolution.
+    fs::write(
+        parent.join("rust-toolchain.toml"),
+        format!("[toolchain]\nchannel = \"{alt_tc}\"\n"),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("crates/a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        crate_src.join("lib.rs"),
+        "pub fn add(x: i64, y: i64) -> i64 { x.wrapping_add(y) }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::add(1, 2), 3); }\n}\n",
+    )
+    .unwrap();
+
+    let run_carnage = |args: &[&str]| {
+        Command::new(&carnage_exe)
+            .args(args)
+            .current_dir(&ws)
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env_remove("RUSTC")
+            .env_remove("CARGO")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env("CARNAGE_CACHE_DIR", &cache_dir)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .env("CARNAGE_HOT_RUNNER_WAIT_SECS", "120")
+            .output()
+            .expect("spawn carnage")
+    };
+
+    let warm = run_carnage(&["test", "--json", "-w", ws.to_str().unwrap()]);
+    assert!(
+        warm.status.success(),
+        "baseline test failed under pinned toolchain {alt_tc}:\n{}\n{}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    let st_out = run_carnage(&["status", "--json", "-w", ws.to_str().unwrap()]);
+    assert!(st_out.status.success());
+    let st: serde_json::Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(
+        st["hot_runner_ready"].as_bool(),
+        Some(true),
+        "HotRunner must load under pinned toolchain {alt_tc}: {st}"
+    );
+    assert!(st["hot_runner_error"].is_null(), "status={st}");
+
+    // Edit body and confirm daemon-hot-patch succeeds under the pinned toolchain.
+    fs::write(
+        crate_src.join("lib.rs"),
+        "pub fn add(x: i64, y: i64) -> i64 { x.wrapping_add(y).wrapping_add(0) }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::add(1, 2), 3); }\n}\n",
+    )
+    .unwrap();
+    let hot = run_carnage(&["test", "--json", "-w", ws.to_str().unwrap()]);
+    assert!(hot.status.success());
+    let rep: serde_json::Value = serde_json::from_slice(&hot.stdout).unwrap();
+    assert_eq!(
+        rep["mode"].as_str(),
+        Some("daemon-hot-patch"),
+        "expected daemon-hot-patch under pinned toolchain {alt_tc}: {rep}"
+    );
+    assert!(rep["fallback_reason"].is_null(), "rep={rep}");
+
+    let _ = run_carnage(&["stop", "-w", ws.to_str().unwrap()]);
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn issue27_nightly_toolchain_failing_hot_patch_reports_failure_without_aborting() {
+    let Some(nightly_tc) = find_alternate_installed_toolchain(true) else {
+        return;
+    };
+    let Some(carnage_exe) = resolve_shadow_wrapper_exe() else {
+        return;
+    };
+    #[allow(clippy::disallowed_types)]
+    let uniq = format!(
+        "carnage_issue27_nightly_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(&uniq);
+    let ws = root.join("ws");
+    let cache_dir = root.join("cache");
+    let target_dir = root.join("target");
+    let crate_src = ws.join("crates/a/src");
+    fs::create_dir_all(&crate_src).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("crates/a/Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        crate_src.join("lib.rs"),
+        "pub fn add(x: i64, y: i64) -> i64 { x.wrapping_add(y) }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::add(1, 2), 3); }\n}\n",
+    )
+    .unwrap();
+
+    let run_carnage = |args: &[&str]| {
+        Command::new(&carnage_exe)
+            .args(args)
+            .current_dir(&ws)
+            .env("RUSTUP_TOOLCHAIN", &nightly_tc)
+            .env_remove("RUSTC")
+            .env_remove("CARGO")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env("CARNAGE_CACHE_DIR", &cache_dir)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .env("CARNAGE_HOT_RUNNER_WAIT_SECS", "120")
+            .output()
+            .expect("spawn carnage")
+    };
+
+    let warm = run_carnage(&["test", "--json", "-w", ws.to_str().unwrap()]);
+    assert!(
+        warm.status.success(),
+        "baseline test failed under {nightly_tc}:\n{}\n{}",
+        String::from_utf8_lossy(&warm.stdout),
+        String::from_utf8_lossy(&warm.stderr)
+    );
+
+    // Edit `add` to break the assertion under nightly (even when rustc-codegen-cranelift is installed).
+    fs::write(
+        crate_src.join("lib.rs"),
+        "pub fn add(x: i64, y: i64) -> i64 { x.wrapping_sub(y) }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::add(1, 2), 3); }\n}\n",
+    )
+    .unwrap();
+    let fail = run_carnage(&["test", "--json", "-w", ws.to_str().unwrap()]);
+    assert_eq!(fail.status.code(), Some(101), "expected exit 101, not signal abort");
+    let fail_rep: serde_json::Value = serde_json::from_slice(&fail.stdout).unwrap();
+    assert_eq!(fail_rep["mode"].as_str(), Some("daemon-hot-patch"), "{fail_rep}");
+    assert_eq!(fail_rep["ok"].as_bool(), Some(false), "{fail_rep}");
+    assert!(fail_rep["fallback_reason"].is_null(), "{fail_rep}");
+
+    // Restore passing body and verify worker stayed alive on daemon-hot-patch.
+    fs::write(
+        crate_src.join("lib.rs"),
+        "pub fn add(x: i64, y: i64) -> i64 { x.wrapping_add(y) }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::add(1, 2), 3); }\n}\n",
+    )
+    .unwrap();
+    let ok = run_carnage(&["test", "--json", "-w", ws.to_str().unwrap()]);
+    assert!(ok.status.success());
+    let ok_rep: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(ok_rep["mode"].as_str(), Some("daemon-hot-patch"), "{ok_rep}");
+    assert_eq!(ok_rep["ok"].as_bool(), Some(true), "{ok_rep}");
+    assert!(ok_rep["fallback_reason"].is_null(), "{ok_rep}");
+
+    let _ = run_carnage(&["stop", "-w", ws.to_str().unwrap()]);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn issue85_structured_toml_merges_dotted_subtable_and_renamed_dev_deps_and_fails_closed_on_conflicts()
+{
+    // 1. Exact #85 repro: `a.workspace = true` + `[dev-dependencies] a = { workspace = true, features = ["test-support"] }`.
+    let dotted = r#"[package]
+name = "b"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+a.workspace = true
+
+[dev-dependencies]
+a = { workspace = true, features = ["test-support"] }
+"#;
+    let out = sanitize_member_manifest(dotted);
+    let parsed: toml_edit::DocumentMut = out.parse().expect("valid TOML output");
+    let a = parsed["dependencies"]["a"].as_table_like().unwrap();
+    assert_eq!(a.get("workspace").and_then(toml_edit::Item::as_bool), Some(true));
+    let feats: Vec<&str> = a
+        .get("features")
+        .and_then(toml_edit::Item::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(toml_edit::Value::as_str)
+        .collect();
+    assert_eq!(feats, vec!["test-support"]);
+    assert!(parsed.get("dev-dependencies").is_none());
+
+    // 2. `[dependencies.a]` subtable + `[dev-dependencies.a]` subtable merges features deterministically.
+    let subtables = r#"[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies.a]
+workspace = true
+features = ["base"]
+default-features = false
+
+[dev-dependencies.a]
+workspace = true
+features = ["base", "test-support"]
+default-features = true
+"#;
+    let out_sub = sanitize_member_manifest(subtables);
+    let parsed_sub: toml_edit::DocumentMut = out_sub.parse().expect("valid TOML output");
+    let a_sub = parsed_sub["dependencies"]["a"].as_table_like().unwrap();
+    let feats_sub: Vec<&str> = a_sub
+        .get("features")
+        .and_then(toml_edit::Item::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(toml_edit::Value::as_str)
+        .collect();
+    assert_eq!(feats_sub, vec!["base", "test-support"]);
+    assert_eq!(
+        a_sub
+            .get("default-features")
+            .and_then(toml_edit::Item::as_bool),
+        Some(true)
+    );
+
+    // 3. Renamed `package = "..."` alias preserves alias key and merges features.
+    let renamed = r#"[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies]
+alias_a = { package = "a", path = "../a" }
+
+[dev-dependencies]
+alias_a = { package = "a", path = "../a", features = ["test-support"] }
+"#;
+    let out_ren = sanitize_member_manifest(renamed);
+    let parsed_ren: toml_edit::DocumentMut = out_ren.parse().expect("valid TOML output");
+    let a_ren = parsed_ren["dependencies"]["alias_a"].as_table_like().unwrap();
+    assert_eq!(a_ren.get("package").and_then(toml_edit::Item::as_str), Some("a"));
+    let feats_ren: Vec<&str> = a_ren
+        .get("features")
+        .and_then(toml_edit::Item::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(toml_edit::Value::as_str)
+        .collect();
+    assert_eq!(feats_ren, vec!["test-support"]);
+
+    // 4. Optional normal dependency promoted by dev-dependency fails closed.
+    let opt_conflict = r#"[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies]
+a = { path = "../a", optional = true }
+
+[dev-dependencies]
+a = { path = "../a", features = ["test-support"] }
+"#;
+    let err = sanitize_member_manifest_with_dev_deps(opt_conflict, &BTreeSet::new())
+        .expect_err("optional normal dep promoted by dev-dep must fail closed");
+    assert!(err.contains("optional"), "{err}");
+
+    // 5. Conflicting `package` names on the same alias fail closed.
+    let pkg_conflict = r#"[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies]
+a = { package = "real_a", path = "../a" }
+
+[dev-dependencies]
+a = { package = "other_a", path = "../other" }
+"#;
+    let err2 = sanitize_member_manifest_with_dev_deps(pkg_conflict, &BTreeSet::new())
+        .expect_err("conflicting package names must fail closed");
+    assert!(err2.contains("conflicting `package`"), "{err2}");
+}
+
+#[test]
+fn issue67_bin_only_root_package_builds_member_lib_with_preserved_layout() {
+    #[allow(clippy::disallowed_types)]
+    let uniq = format!(
+        "carnage_issue67_bin_root_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let ws = std::env::temp_dir().join(&uniq);
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join("crates/core_lib/src")).unwrap();
+    fs::create_dir_all(ws.join("crates/shared")).unwrap();
+    fs::write(ws.join("crates/shared/num.txt"), "42\n").unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"root_cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nresolver = \"2\"\nmembers = [\"crates/core_lib\"]\n",
+    )
+    .unwrap();
+    fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        ws.join("crates/core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("crates/core_lib/src/lib.rs"),
+        "const NUM: &str = include_str!(\"../../shared/num.txt\");\npub fn answer() -> &'static str { NUM.trim() }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_answer() { assert_eq!(super::answer(), \"42\"); }\n}\n",
+    )
+    .unwrap();
+
+    let state = WorkspaceState::discover(&ws).unwrap();
+    let hr = HotRunner::build_and_load(&state)
+        .expect("HotRunner must strip bin-only root [package] and build lib member cleanly");
+    assert!(hr.run_test("core_lib::tests::checks_answer").unwrap());
+
+    let _ = fs::remove_dir_all(crate::workspace::cache_dir(&ws));
+    let _ = fs::remove_dir_all(&ws);
 }
