@@ -2226,7 +2226,7 @@ pub fn run_ratchet_with_host(
     check_only: bool,
     host: &(dyn LintHost + Sync),
 ) -> Result<RatchetResult, String> {
-    run_ratchet_with_unlock_and_host(workspace, update, check_only, false, host)
+    run_ratchet_with_unlock_and_host(workspace, update, check_only, false, &BTreeSet::new(), host)
 }
 
 pub fn ratchet_read_only(check_only: bool) -> bool {
@@ -2240,11 +2240,15 @@ pub fn run_ratchet_with_unlock_and_host(
     update: bool,
     check_only: bool,
     unlock: bool,
+    categories: &BTreeSet<String>,
     host: &(dyn LintHost + Sync),
 ) -> Result<RatchetResult, String> {
     let read_only = ratchet_read_only(check_only);
     if update && read_only {
         return Err("cannot update ratchet in read-only mode".into());
+    }
+    if !categories.is_empty() && (update || !read_only) {
+        return Err("cannot combine --categories with baseline writes; pass --check".into());
     }
     let path = workspace.join(".carnage/ratchet.txt");
     let raw = match fs::read_to_string(&path) {
@@ -2266,8 +2270,14 @@ pub fn run_ratchet_with_unlock_and_host(
             path.display()
         ));
     }
-    let current = run_analyze_with_host(workspace, host)?.ratchet_keys();
+    let current = crate::ratchet::filter_ratchet_keys(
+        &run_analyze_with_host(workspace, host)?.ratchet_keys(),
+        categories,
+    );
     let mut locks = raw.as_deref().map(parse_ratchet_locks).unwrap_or_default();
+    if !categories.is_empty() {
+        locks.retain(|cat| categories.contains(cat));
+    }
     let result = if update || raw.is_none() {
         let mut result = evaluate_ratchet_with_locks(&current, &locks, &current);
         if !result.ok {
@@ -2282,7 +2292,10 @@ pub fn run_ratchet_with_unlock_and_host(
         }
         result
     } else {
-        let allowed = parse_ratchet_txt(raw.as_deref().unwrap_or_default());
+        let allowed = crate::ratchet::filter_ratchet_keys(
+            &parse_ratchet_txt(raw.as_deref().unwrap_or_default()),
+            categories,
+        );
         evaluate_ratchet_with_locks(&allowed, &locks, &current)
     };
     if !read_only && (update || raw.is_none() || result.tightened) {

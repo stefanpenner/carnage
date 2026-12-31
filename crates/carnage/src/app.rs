@@ -165,6 +165,7 @@ pub fn run() -> ExitCode {
         apply_hot,
         prune,
         unlock,
+        ratchet_categories,
         from_profile,
         profile_secs,
         verbose,
@@ -216,11 +217,12 @@ pub fn run() -> ExitCode {
                 eprintln!("carnage ratchet --init error: {e}");
                 return ExitCode::from(1);
             }
-            match analyze::run_ratchet_with_unlock(
+            match analyze::run_ratchet_with_categories(
                 &ws_dir,
                 do_init || do_update || force,
                 check_only,
                 unlock,
+                &ratchet_categories,
             ) {
                 Ok(res) => {
                     if json_out {
