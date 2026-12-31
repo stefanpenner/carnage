@@ -19,6 +19,7 @@ rust_binary(
     edition = "2024",
     deps = [
         "@carnage_crates//:blake3",
+        "@carnage_crates//:proc-macro2",
         "@carnage_crates//:quote",
         "@carnage_crates//:serde",
         "@carnage_crates//:syn",
