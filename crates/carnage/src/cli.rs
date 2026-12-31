@@ -149,7 +149,7 @@ Commands:
   ci             Fail-closed diff-scoped CI runner (`plan` | `run`)
   analyze        Report workspace findings (--card, --json) or list core crates (--core-crates)
   profile        Sample a workload, rank >=5% hot crates, optionally --apply [--prune]
-  ratchet        Rank hotspots, lock/tighten .carnage/ratchet.txt (--init, --update [--unlock], --check)";
+  ratchet        Rank hotspots, lock/tighten .carnage/ratchet.txt (--init, --update [--unlock], --check [--categories <csv>])";
 
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -428,6 +428,7 @@ pub struct CliOptions {
     pub apply_hot: bool,
     pub prune: bool,
     pub unlock: bool,
+    pub ratchet_categories: std::collections::BTreeSet<String>,
     pub from_profile: Option<PathBuf>,
     pub profile_secs: u64,
     pub verbose: bool,
@@ -498,6 +499,7 @@ pub fn parse_cli_args(
         apply_hot: false,
         prune: false,
         unlock: false,
+        ratchet_categories: std::collections::BTreeSet::new(),
         from_profile: None,
         profile_secs: 5,
         verbose: default_verbose,
@@ -615,6 +617,37 @@ pub fn parse_cli_args(
             }
             "--unlock" if cmd == "ratchet" => {
                 opts.unlock = true;
+                i += 1;
+            }
+            "--categories" if cmd == "ratchet" => {
+                if let Some(csv) = args.get(i + 1) {
+                    let parsed: Vec<String> = csv
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if parsed.is_empty() {
+                        return Err("empty category list for --categories".into());
+                    }
+                    opts.ratchet_categories.extend(parsed);
+                    i += 2;
+                } else {
+                    return Err("missing category list for --categories".into());
+                }
+            }
+            arg if cmd == "ratchet" && arg.starts_with("--categories=") => {
+                let csv = &arg["--categories=".len()..];
+                let parsed: Vec<String> = csv
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if parsed.is_empty() {
+                    return Err("empty category list for --categories".into());
+                }
+                opts.ratchet_categories.extend(parsed);
                 i += 1;
             }
             "--prune" if cmd == "profile" => {
@@ -1409,5 +1442,48 @@ mod tests {
         assert_eq!(json["hot_runner_ready"], false);
         assert_eq!(json["hot_runner_error"], "cdylib build failed");
         assert_eq!(json["daemon_log"], "/tmp/carnage-cache/abc/daemon.log");
+    }
+
+    #[test]
+    fn parse_cli_ratchet_categories_flag_supports_both_forms_and_rejects_empty() {
+        let args = vec![
+            "carnage".into(),
+            "ratchet".into(),
+            "--check".into(),
+            "--categories".into(),
+            "pub_fanout, monolith".into(),
+        ];
+        let ParsedCli::Command(opts) = parse_cli_args(&args, PathBuf::from("."), false).unwrap()
+        else {
+            panic!("expected command");
+        };
+        assert_eq!(
+            opts.ratchet_categories,
+            std::collections::BTreeSet::from(["pub_fanout".to_string(), "monolith".to_string()])
+        );
+
+        let eq_args = vec![
+            "carnage".into(),
+            "ratchet".into(),
+            "--check".into(),
+            "--categories=velocity,panic".into(),
+        ];
+        let ParsedCli::Command(eq_opts) =
+            parse_cli_args(&eq_args, PathBuf::from("."), false).unwrap()
+        else {
+            panic!("expected command");
+        };
+        assert_eq!(
+            eq_opts.ratchet_categories,
+            std::collections::BTreeSet::from(["velocity".to_string(), "panic".to_string()])
+        );
+
+        let bad_args = vec![
+            "carnage".into(),
+            "ratchet".into(),
+            "--check".into(),
+            "--categories= , ".into(),
+        ];
+        assert!(parse_cli_args(&bad_args, PathBuf::from("."), false).is_err());
     }
 }

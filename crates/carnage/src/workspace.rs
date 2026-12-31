@@ -438,9 +438,25 @@ pub fn workspace_hash(ws_root: &Path) -> String {
     hash.as_str()[..16].to_string()
 }
 
+fn cache_base_dir_for_workspace(ws_root: &Path) -> PathBuf {
+    if std::env::var_os("CARNAGE_CACHE_DIR").is_some_and(|v| !v.is_empty()) {
+        return cache_base_dir();
+    }
+    let tmp = std::env::temp_dir();
+    let canon_tmp = fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+    let canon_ws = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+    if canon_ws.starts_with(&canon_tmp) || ws_root.starts_with(&tmp) {
+        return tmp.join("carnage-ephemeral-cache");
+    }
+    cache_base_dir()
+}
+
 /// Out-of-repo per-workspace cache directory (`<cache_base_dir>/<ws-hash>`).
+/// Ephemeral workspaces created under the OS temp directory automatically store their
+/// caches under `<temp_dir>/carnage-ephemeral-cache/` unless `CARNAGE_CACHE_DIR` is set,
+/// preventing test runs from leaking directories into `~/.cache/carnage/`.
 pub fn cache_dir(ws_root: &Path) -> PathBuf {
-    cache_base_dir().join(workspace_hash(ws_root))
+    cache_base_dir_for_workspace(ws_root).join(workspace_hash(ws_root))
 }
 
 /// Canonical path to the daemon stderr log file for a workspace (`<cache_dir>/daemon.log`).
@@ -467,7 +483,7 @@ fn ensure_cache_dir_in_base(base: &Path, ws_root: &Path) -> Result<PathBuf, Stri
 /// Ensure both the base cache directory (with `CACHEDIR.TAG` and
 /// `.metadata_never_index` markers) and the per-workspace subdir exist.
 pub fn ensure_cache_dir(ws_root: &Path) -> Result<PathBuf, String> {
-    ensure_cache_dir_in_base(&cache_base_dir(), ws_root)
+    ensure_cache_dir_in_base(&cache_base_dir_for_workspace(ws_root), ws_root)
 }
 
 fn rustc_flag_takes_value(flag: &str) -> bool {

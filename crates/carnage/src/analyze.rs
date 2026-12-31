@@ -149,7 +149,31 @@ pub fn run_ratchet_with_unlock(
     check_only: bool,
     unlock: bool,
 ) -> Result<RatchetResult, String> {
-    run_ratchet_with_unlock_and_host(workspace, update, check_only, unlock, &CarnageLintHost)
+    run_ratchet_with_unlock_and_host(
+        workspace,
+        update,
+        check_only,
+        unlock,
+        &std::collections::BTreeSet::new(),
+        &CarnageLintHost,
+    )
+}
+
+pub fn run_ratchet_with_categories(
+    workspace: &Path,
+    update: bool,
+    check_only: bool,
+    unlock: bool,
+    categories: &std::collections::BTreeSet<String>,
+) -> Result<RatchetResult, String> {
+    run_ratchet_with_unlock_and_host(
+        workspace,
+        update,
+        check_only,
+        unlock,
+        categories,
+        &CarnageLintHost,
+    )
 }
 
 #[cfg(test)]

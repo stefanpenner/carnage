@@ -12,6 +12,102 @@ use crate::gate::{
     crate_interface_svh_hex, fingerprint_source,
 };
 
+struct DefIndexFree(bool);
+
+impl<'ast> Visit<'ast> for DefIndexFree {
+    fn visit_item(&mut self, _: &'ast Item) {
+        self.0 = false;
+    }
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        if !self.0 {
+            return;
+        }
+        match stmt {
+            syn::Stmt::Item(_) | syn::Stmt::Macro(_) => self.0 = false,
+            _ => syn::visit::visit_stmt(self, stmt),
+        }
+    }
+    fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+        if !self.0 {
+            return;
+        }
+        match expr {
+            syn::Expr::Async(_)
+            | syn::Expr::Closure(_)
+            | syn::Expr::Const(_)
+            | syn::Expr::Macro(_)
+            | syn::Expr::Repeat(_)
+            | syn::Expr::TryBlock(_)
+            | syn::Expr::Verbatim(_)
+            | syn::Expr::Yield(_) => {
+                self.0 = false;
+            }
+            _ => syn::visit::visit_expr(self, expr),
+        }
+    }
+    fn visit_type(&mut self, ty: &'ast syn::Type) {
+        if !self.0 {
+            return;
+        }
+        match ty {
+            syn::Type::Array(_)
+            | syn::Type::ImplTrait(_)
+            | syn::Type::Macro(_)
+            | syn::Type::Verbatim(_) => {
+                self.0 = false;
+            }
+            _ => syn::visit::visit_type(self, ty),
+        }
+    }
+    fn visit_pat(&mut self, pat: &'ast syn::Pat) {
+        if !self.0 {
+            return;
+        }
+        match pat {
+            syn::Pat::Const(_) | syn::Pat::Macro(_) | syn::Pat::Verbatim(_) => {
+                self.0 = false;
+            }
+            _ => syn::visit::visit_pat(self, pat),
+        }
+    }
+    fn visit_generic_argument(&mut self, arg: &'ast syn::GenericArgument) {
+        if !self.0 {
+            return;
+        }
+        if matches!(arg, syn::GenericArgument::Const(_)) {
+            self.0 = false;
+            return;
+        }
+        syn::visit::visit_generic_argument(self, arg);
+    }
+    fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+        if !self.0 {
+            return;
+        }
+        let p = attr.path();
+        if !(p.is_ident("allow")
+            || p.is_ident("warn")
+            || p.is_ident("deny")
+            || p.is_ident("expect")
+            || p.is_ident("doc")
+            || p.is_ident("cold"))
+        {
+            self.0 = false;
+        }
+    }
+}
+
+/// Returns `true` iff `block` contains no AST constructs that allocate a `rustc` `LocalDefId` /
+/// `DefIndex` inside the body (closures, async/const/try blocks, inner items, array repeat/type
+/// anon consts, const generic arguments, or macros). Stripping a `DefIndex`-free body to
+/// `{ loop {} }` preserves every subsequent item's `DefIndex` across stripped `.rmeta` and
+/// unstripped `.rlib` compilations under Bazel Turbine SVH.
+pub fn block_is_def_index_free(block: &syn::Block) -> bool {
+    let mut check = DefIndexFree(true);
+    check.visit_block(block);
+    check.0
+}
+
 /// Strip eligible concrete function bodies in a Rust source file to `{ loop {} }` and
 /// normalize token formatting so any edit inside a concrete function body (including
 /// adding/removing lines or comments) produces byte-for-byte identical stripped source.
@@ -19,14 +115,32 @@ use crate::gate::{
 /// Fails closed: if `syn::parse_file` fails (syntax error), returns `None` so the caller
 /// passes the original file verbatim to `rustc`.
 pub fn strip_concrete_bodies(src: &str) -> Option<String> {
+    strip_concrete_bodies_with_mode(src, false)
+}
+
+/// Turbine SVH variant of [`strip_concrete_bodies`] for linkable `.rmeta` + `.rlib` early cutoff:
+/// - Strips only `DefIndex`-free concrete bodies (`block_is_def_index_free`) so every item's
+///   `DefIndex` stays identical between stripped `.rmeta` and unstripped `.rlib`.
+/// - Keeps all private items/uses/consts intact so child modules and `DefIndex` numbering match.
+pub fn strip_concrete_bodies_turbine(src: &str) -> Option<String> {
+    strip_concrete_bodies_with_mode(src, true)
+}
+
+fn strip_concrete_bodies_with_mode(src: &str, turbine_svh: bool) -> Option<String> {
     let mut file = syn::parse_file(src).ok()?;
     let stub_block: syn::Block = syn::parse_str("{ loop {} }").ok()?;
 
     file.items.retain(|item| !is_cfg_test_item(item));
     if !has_tait(&file.items) {
         for item in &mut file.items {
-            strip_item_bodies(item, &stub_block);
+            strip_item_bodies(item, &stub_block, turbine_svh);
         }
+    }
+
+    // In Turbine SVH mode, never drop private items: dropping an item shifts subsequent
+    // DefIndex values vs the unstripped `.rlib` and can break child module private imports.
+    if turbine_svh {
+        return Some(file.to_token_stream().to_string());
     }
 
     // Collect identifiers referenced in any remaining (unstripped) item bodies/signatures
@@ -295,10 +409,12 @@ fn is_cfg_test_item(item: &Item) -> bool {
     })
 }
 
-fn strip_item_bodies(item: &mut Item, stub_block: &syn::Block) {
+fn strip_item_bodies(item: &mut Item, stub_block: &syn::Block, turbine_svh: bool) {
     match item {
         Item::Fn(item_fn) => {
-            if check_fn_isolation_eligibility(item_fn).is_ok() {
+            if check_fn_isolation_eligibility(item_fn).is_ok()
+                && (!turbine_svh || block_is_def_index_free(&item_fn.block))
+            {
                 *item_fn.block = stub_block.clone();
             }
         }
@@ -315,6 +431,7 @@ fn strip_item_bodies(item: &mut Item, stub_block: &syn::Block) {
                     if let ImplItem::Fn(m) = impl_item
                         && check_sig_and_body_eligibility(&m.vis, &m.attrs, &m.sig, &m.block)
                             .is_ok()
+                        && (!turbine_svh || block_is_def_index_free(&m.block))
                     {
                         m.block = stub_block.clone();
                     }
@@ -327,7 +444,7 @@ fn strip_item_bodies(item: &mut Item, stub_block: &syn::Block) {
                 && !has_tait(sub_items)
             {
                 for sub in sub_items {
-                    strip_item_bodies(sub, stub_block);
+                    strip_item_bodies(sub, stub_block, turbine_svh);
                 }
             }
         }
@@ -357,21 +474,21 @@ fn has_parent_relative_ref(src: &str) -> bool {
     false
 }
 
-fn copy_and_strip_tree(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+fn copy_and_strip_tree(src_dir: &Path, dst_dir: &Path, turbine_svh: bool) -> Result<(), String> {
     let entries = fs::read_dir(src_dir).map_err(|e| format!("read {}: {e}", src_dir.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
         let dst = dst_dir.join(entry.file_name());
         if path.is_dir() {
             fs::create_dir_all(&dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
-            copy_and_strip_tree(&path, &dst)?;
+            copy_and_strip_tree(&path, &dst, turbine_svh)?;
         } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
             let raw = fs::read_to_string(&path)
                 .map_err(|e| format!("read {}: {e}", path.display()))?;
             if has_parent_relative_ref(&raw) {
                 return Err(format!("parent-relative path in {}", path.display()));
             }
-            let out = strip_concrete_bodies(&raw).unwrap_or(raw);
+            let out = strip_concrete_bodies_with_mode(&raw, turbine_svh).unwrap_or(raw);
             fs::write(&dst, out).map_err(|e| format!("write {}: {e}", dst.display()))?;
         } else {
             let _ = fs::copy(&path, &dst);
@@ -452,6 +569,21 @@ fn has_svh_breaking_macro(file: &syn::File) -> bool {
     finder.found
 }
 
+fn push_turbine_header_asset(
+    path: &Path,
+    rel: &str,
+    raw: &str,
+    asset_out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let turbine_hdr = strip_concrete_bodies_turbine(raw)
+        .ok_or_else(|| format!("strip turbine header {}", path.display()))?;
+    asset_out.push((
+        format!("__turbine_hdr:{rel}"),
+        blake3::hash(turbine_hdr.as_bytes()).to_hex().to_string(),
+    ));
+    Ok(())
+}
+
 fn collect_tree_fingerprints(
     root: &Path,
     dir: &Path,
@@ -486,6 +618,7 @@ fn collect_tree_fingerprints(
                 }
                 let fp = fingerprint_source(&raw)
                     .map_err(|e| format!("fingerprint {}: {e}", path.display()))?;
+                push_turbine_header_asset(&path, &rel, &raw, asset_out)?;
                 rs_out.push((rel, fp));
             } else {
                 let bytes = fs::read(&path)
@@ -1079,6 +1212,9 @@ fn run_header_wrapper_inner(args: &[String], turbine_svh: bool) -> ExitCode {
     };
 
     let svh = resolve_turbine_svh(orig_dir, &rustc_args[search_start..], turbine_svh);
+    if turbine_svh && svh.is_none() {
+        return exec_passthrough(rustc, rustc_args);
+    }
 
     // Build an isolated temp shadow directory for the stripped source tree.
     let shadow_dir = std::env::temp_dir().join(format!(
@@ -1088,7 +1224,7 @@ fn run_header_wrapper_inner(args: &[String], turbine_svh: bool) -> ExitCode {
     ));
     let _ = fs::remove_dir_all(&shadow_dir);
     if fs::create_dir_all(&shadow_dir).is_err()
-        || copy_and_strip_tree(orig_dir, &shadow_dir).is_err()
+        || copy_and_strip_tree(orig_dir, &shadow_dir, turbine_svh).is_err()
     {
         let _ = fs::remove_dir_all(&shadow_dir);
         return exec_passthrough(rustc, rustc_args);
@@ -1134,6 +1270,9 @@ fn run_header_with_paramfile(
     };
 
     let svh = resolve_turbine_svh(orig_dir, &lines, turbine_svh);
+    if turbine_svh && svh.is_none() {
+        return exec_passthrough(rustc, rustc_args);
+    }
 
     let shadow_dir = std::env::temp_dir().join(format!(
         "carnage_header_pf_{}_{}",
@@ -1142,7 +1281,7 @@ fn run_header_with_paramfile(
     ));
     let _ = fs::remove_dir_all(&shadow_dir);
     if fs::create_dir_all(&shadow_dir).is_err()
-        || copy_and_strip_tree(orig_dir, &shadow_dir).is_err()
+        || copy_and_strip_tree(orig_dir, &shadow_dir, turbine_svh).is_err()
     {
         let _ = fs::remove_dir_all(&shadow_dir);
         return exec_passthrough(rustc, rustc_args);
@@ -2026,5 +2165,163 @@ pub fn api() -> S { S }
             stripped.contains("use std :: fmt :: Write ;"),
             "trait use required by unstripped generic body must be kept:\n{stripped}"
         );
+    }
+
+    #[test]
+    fn turbine_mode_strips_multi_statement_def_index_free_bodies_and_preserves_def_allocating_bodies()
+    {
+        let v1 = r#"
+            use std::collections::BTreeMap;
+            const PRIV_MAGIC: u64 = 7;
+            fn helper(x: u64) -> u64 {
+                let mut acc = x + PRIV_MAGIC;
+                if acc > 10 {
+                    acc = acc.wrapping_mul(3);
+                } else {
+                    acc = acc.wrapping_add(1);
+                }
+                for i in 0..4u64 {
+                    acc = acc.wrapping_add(i);
+                }
+                match acc & 3 {
+                    0 => acc,
+                    _ => acc ^ 1,
+                }
+            }
+            pub fn with_closure(v: &[u64]) -> Vec<u64> {
+                v.iter().map(|x| x + 1).collect()
+            }
+            pub fn with_repeat() -> u8 {
+                let buf = [0u8; 16];
+                buf[0]
+            }
+            pub fn with_macro(x: u64) -> Vec<u64> {
+                vec![x, x + 1]
+            }
+            pub fn with_inner_const(x: u64) -> u64 {
+                const K: u64 = 9;
+                x + K
+            }
+            pub fn after_all(x: u64) -> u64 {
+                let y = helper(x);
+                y.wrapping_add(2)
+            }
+        "#;
+        let v2_multi_stmt_edit = r#"
+            use std::collections::BTreeMap;
+            const PRIV_MAGIC: u64 = 7;
+            fn helper(x: u64) -> u64 {
+                let mut total = x.wrapping_add(99);
+                while total > 50 {
+                    total -= 10;
+                }
+                total
+            }
+            pub fn with_closure(v: &[u64]) -> Vec<u64> {
+                v.iter().map(|x| x + 1).collect()
+            }
+            pub fn with_repeat() -> u8 {
+                let buf = [0u8; 16];
+                buf[0]
+            }
+            pub fn with_macro(x: u64) -> Vec<u64> {
+                vec![x, x + 1]
+            }
+            pub fn with_inner_const(x: u64) -> u64 {
+                const K: u64 = 9;
+                x + K
+            }
+            pub fn after_all(x: u64) -> u64 {
+                let a = helper(x);
+                let b = a.wrapping_mul(5);
+                b
+            }
+        "#;
+
+        let s1 = strip_concrete_bodies_turbine(v1).unwrap();
+        let s2 = strip_concrete_bodies_turbine(v2_multi_stmt_edit).unwrap();
+        assert_eq!(
+            s1, s2,
+            "multi-statement DefIndex-free edits must produce identical Turbine headers"
+        );
+        // Private items must be preserved in Turbine mode (no DefIndex shift, child module imports intact).
+        assert!(s1.contains("use std :: collections :: BTreeMap ;"));
+        assert!(s1.contains("const PRIV_MAGIC : u64 = 7 ;"));
+        assert!(s1.contains("fn helper (x : u64) -> u64 { loop { } }"));
+        assert!(s1.contains("pub fn after_all (x : u64) -> u64 { loop { } }"));
+        // DefId-allocating bodies must stay verbatim so DefIndex numbering matches unstripped `.rlib`.
+        assert!(s1.contains("| x | x + 1"), "closure body must not be stripped");
+        assert!(s1.contains("[0u8 ; 16]"), "array repeat body must not be stripped");
+        assert!(s1.contains("vec !"), "macro body must not be stripped");
+        assert!(s1.contains("const K : u64 = 9"), "inner item body must not be stripped");
+    }
+
+    #[test]
+    fn turbine_svh_falls_back_to_passthrough_when_svh_unavailable_and_changes_on_new_closure() {
+        let base = std::env::temp_dir().join(format!(
+            "carnage_turbine_defindex_svh_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let lib_rs = src_dir.join("lib.rs");
+
+        // 1. Multi-statement DefIndex-free edit keeps SVH identical; adding a closure changes SVH.
+        fs::write(
+            &lib_rs,
+            "pub fn f(x: u64) -> u64 { let a = x + 1; if a > 2 { a } else { 0 } }\npub fn g() -> u64 { 1 }\n",
+        )
+        .unwrap();
+        let svh1 = compute_tree_interface_svh_hex(&src_dir).unwrap();
+        fs::write(
+            &lib_rs,
+            "pub fn f(x: u64) -> u64 { let b = x * 3; b + 9 }\npub fn g() -> u64 { 1 }\n",
+        )
+        .unwrap();
+        let svh2 = compute_tree_interface_svh_hex(&src_dir).unwrap();
+        assert_eq!(svh1, svh2, "multi-statement DefIndex-free body edit must keep SVH");
+
+        fs::write(
+            &lib_rs,
+            "pub fn f(x: u64) -> u64 { let c = |y: u64| y + 1; c(x) }\npub fn g() -> u64 { 1 }\n",
+        )
+        .unwrap();
+        let svh3 = compute_tree_interface_svh_hex(&src_dir).unwrap();
+        assert_ne!(
+            svh1, svh3,
+            "introducing a closure (new DefIndex) must change Turbine SVH"
+        );
+
+        // 2. When env!() prevents SVH derivation, turbine_svh=true must pass through original path verbatim.
+        fs::write(
+            &lib_rs,
+            "pub fn ver() -> &'static str { env!(\"CARGO_PKG_VERSION\") }\n",
+        )
+        .unwrap();
+        let capture = base.join("passthrough.txt");
+        let args = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "printf '%s|%s' \"$CARNAGE_SVH_HEX\" \"$3\" > {}",
+                capture.display()
+            ),
+            "--".to_string(),
+            "rustc".to_string(),
+            "--emit=metadata".to_string(),
+            lib_rs.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run_header_wrapper_inner(&args, true), ExitCode::SUCCESS);
+        let out = fs::read_to_string(&capture).unwrap();
+        let (svh_out, rs_out) = out.split_once('|').unwrap();
+        assert!(svh_out.is_empty(), "unavailable SVH must not set CARNAGE_SVH_HEX");
+        assert_eq!(
+            rs_out,
+            lib_rs.to_string_lossy(),
+            "unavailable SVH in turbine mode must pass through original source unstripped"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

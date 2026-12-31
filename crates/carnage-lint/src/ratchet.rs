@@ -16,6 +16,23 @@ pub struct RatchetResult {
     pub category_counts: BTreeMap<String, usize>,
 }
 
+pub(crate) fn filter_ratchet_keys(
+    keys: &BTreeSet<String>,
+    categories: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    if categories.is_empty() {
+        return keys.clone();
+    }
+    keys.iter()
+        .filter(|k| {
+            k.split_whitespace()
+                .next()
+                .is_some_and(|cat| categories.contains(cat))
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn count_ratchet_categories(keys: &BTreeSet<String>) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for k in keys {
@@ -116,5 +133,21 @@ mod tests {
         let result = evaluate_ratchet_with_locks(&current, &locks, &current);
         assert!(!result.ok);
         assert_eq!(result.regressions, ["lock unsafe=0 violated (2 present)"]);
+    }
+
+    #[test]
+    fn filter_ratchet_keys_scopes_to_selected_categories() {
+        let keys = BTreeSet::from([
+            "pub_fanout a".to_string(),
+            "monolith src/lib.rs".to_string(),
+            "panic src/lib.rs::f".to_string(),
+        ]);
+        let selected = BTreeSet::from(["pub_fanout".to_string(), "monolith".to_string()]);
+        let filtered = filter_ratchet_keys(&keys, &selected);
+        assert_eq!(
+            filtered,
+            BTreeSet::from(["pub_fanout a".to_string(), "monolith src/lib.rs".to_string()])
+        );
+        assert_eq!(filter_ratchet_keys(&keys, &BTreeSet::new()), keys);
     }
 }

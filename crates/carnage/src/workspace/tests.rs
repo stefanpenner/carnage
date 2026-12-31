@@ -260,8 +260,16 @@ fn ensure_cache_dir_creates_markers_and_matches_socket_hash() {
 
     let real_ws_cache = ensure_cache_dir(&ws).unwrap();
     assert!(real_ws_cache.is_dir());
-    assert!(cache_base_dir().join("CACHEDIR.TAG").is_file());
-    assert!(cache_base_dir().join(".metadata_never_index").is_file());
+    let real_base = real_ws_cache.parent().unwrap();
+    assert!(real_base.join("CACHEDIR.TAG").is_file());
+    assert!(real_base.join(".metadata_never_index").is_file());
+    if std::env::var_os("CARNAGE_CACHE_DIR").is_none() {
+        assert_ne!(
+            real_base,
+            cache_base_dir(),
+            "temp workspace cache must not leak into ~/.cache/carnage"
+        );
+    }
     assert!(!ws.join(".carnage").exists());
 
     let _ = fs::remove_dir_all(&real_ws_cache);

@@ -118,6 +118,105 @@ fn symbol_diff_reexport_and_wildcard_rdeps_never_false_green() {
 }
 
 #[test]
+fn symbol_diff_submodule_imports_impact_consumers_on_nested_sig_change() {
+    let dir = std::env::temp_dir().join(format!(
+        "carnage_issue108_submod_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    for rel in [
+        "dep/src/a",
+        "c_direct/src",
+        "c_alias/src",
+        "c_group/src",
+        "c_nested/src",
+        "c_self/src",
+        "c_unrelated/src",
+    ] {
+        fs::create_dir_all(dir.join(rel)).unwrap();
+    }
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"dep\", \"c_direct\", \"c_alias\", \"c_group\", \"c_nested\", \"c_self\", \"c_unrelated\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("dep/Cargo.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("dep/src/lib.rs"),
+        "pub mod sub;\npub mod a;\npub fn other() -> u64 { 0 }\n",
+    )
+    .unwrap();
+    fs::write(dir.join("dep/src/sub.rs"), "pub fn ping() -> u64 { 1 }\n").unwrap();
+    fs::write(dir.join("dep/src/a/mod.rs"), "pub mod b;\n").unwrap();
+    fs::write(dir.join("dep/src/a/b.rs"), "pub fn deep() -> u64 { 2 }\n").unwrap();
+
+    for (name, body) in [
+        ("c_direct", "use dep::sub;\npub fn call() -> u64 { sub::ping() }\n"),
+        ("c_alias", "use dep::sub as s;\npub fn call() -> u64 { s::ping() }\n"),
+        ("c_group", "use dep::{other, sub};\npub fn call() -> u64 { other() + sub::ping() }\n"),
+        ("c_nested", "use dep::a::b;\npub fn call() -> u64 { b::deep() }\n"),
+        ("c_self", "use dep::sub::{self};\npub fn call() -> u64 { sub::ping() }\n"),
+        ("c_unrelated", "use dep::other;\npub fn call() -> u64 { other() }\n"),
+    ] {
+        fs::write(
+            dir.join(format!("{name}/Cargo.toml")),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = {{ path = \"../dep\" }}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join(format!("{name}/src/lib.rs")), body).unwrap();
+    }
+
+    let state_old = WorkspaceState::discover(&dir).unwrap();
+    let old = SymbolIndex::build(&state_old);
+
+    fs::write(
+        dir.join("dep/src/sub.rs"),
+        "pub fn ping(_extra: u8) -> u64 { 1 }\n",
+    )
+    .unwrap();
+    let state_new = WorkspaceState::discover(&dir).unwrap();
+    let new = SymbolIndex::build(&state_new);
+
+    let impacted = impacted_crates_for_symbol_diff(&old, &new);
+    for expected in ["dep", "c_direct", "c_alias", "c_group", "c_self"] {
+        assert!(
+            impacted.contains(expected),
+            "expected `{expected}` in impacted set for dep::sub::ping change, got {impacted:?}"
+        );
+    }
+    assert!(
+        !impacted.contains("c_unrelated"),
+        "unrelated consumer should remain skipped, got {impacted:?}"
+    );
+    assert!(
+        !impacted.contains("c_nested"),
+        "consumer of dep::a::b should not be impacted by dep::sub::ping, got {impacted:?}"
+    );
+
+    fs::write(
+        dir.join("dep/src/a/b.rs"),
+        "pub fn deep(_extra: u8) -> u64 { 2 }\n",
+    )
+    .unwrap();
+    let state_deep = WorkspaceState::discover(&dir).unwrap();
+    let deep = SymbolIndex::build(&state_deep);
+    let impacted_deep = impacted_crates_for_symbol_diff(&new, &deep);
+    assert!(
+        impacted_deep.contains("c_nested"),
+        "expected `c_nested` for dep::a::b::deep change, got {impacted_deep:?}"
+    );
+    assert!(!impacted_deep.contains("c_unrelated"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn symbol_index_qualifies_submodule_files_and_tracks_renamed_deps() {
     let ws = std::env::temp_dir().join(format!(
         "carnage_sym_mod_rename_{}",
