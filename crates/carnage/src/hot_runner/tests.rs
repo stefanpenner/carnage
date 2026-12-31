@@ -239,6 +239,166 @@ cyclic_parent = { path = "../cyclic_parent" }
 }
 
 #[test]
+fn sanitize_member_manifest_merges_dotted_workspace_dep_with_dev_features() {
+    let raw = r#"[package]
+name = "b"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+a.workspace = true
+b.features = ["existing"]
+
+[dev-dependencies]
+a = { workspace = true, features = ["test-support"] }
+b = { workspace = true, features = ["test-support", "existing"] }
+"#;
+    let out = sanitize_member_manifest(raw);
+    assert!(out.contains("a.workspace = true"), "{out}");
+    assert!(out.contains("a.features = [\"test-support\"]"), "{out}");
+    assert!(
+        out.contains("b.features = [\"existing\", \"test-support\"]"),
+        "{out}"
+    );
+    assert!(!out.contains("a = { workspace = true, features"), "{out}");
+    assert!(!out.contains("[dev-dependencies]"), "{out}");
+    assert_eq!(out.matches("a.workspace =").count(), 1, "{out}");
+    assert_eq!(out.matches("a.features =").count(), 1, "{out}");
+    assert_eq!(out.matches("b.features =").count(), 1, "{out}");
+}
+
+#[test]
+fn sanitize_member_manifest_merges_dev_features_into_inline_dependency() {
+    let raw = r#"[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies]
+a = { workspace = true, features = ["existing"] }
+s = "1"
+m = { workspace = true }
+
+[dev-dependencies]
+a = { workspace = true, features = ["test-support", "existing"] }
+s = { version = "1", features = ["serde"] }
+m = {
+  workspace = true,
+  features = ["multi"],
+}
+"#;
+    let out = sanitize_member_manifest(raw);
+    assert!(
+        out.contains("a = { workspace = true, features = [\"existing\", \"test-support\"] }"),
+        "{out}"
+    );
+    assert!(
+        out.contains("s = { version = \"1\", features = [\"serde\"] }"),
+        "{out}"
+    );
+    assert!(
+        out.contains("m = { workspace = true, features = [\"multi\"] }"),
+        "{out}"
+    );
+    assert_eq!(
+        out.lines()
+            .filter(|line| line.trim_start().starts_with("a ="))
+            .count(),
+        1,
+        "{out}"
+    );
+    assert_eq!(
+        out.lines()
+            .filter(|line| line.trim_start().starts_with("s ="))
+            .count(),
+        1,
+        "{out}"
+    );
+    assert_eq!(
+        out.lines()
+            .filter(|line| line.trim_start().starts_with("m ="))
+            .count(),
+        1,
+        "{out}"
+    );
+    assert!(!out.contains("[dev-dependencies]"), "{out}");
+}
+
+#[test]
+fn sanitize_member_manifest_preserves_quoted_keys_with_dots_and_dotted_features() {
+    let raw = r#"[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies]
+"a.b" = { path = "../ab" }
+"q.r".workspace = true
+plain.workspace = true
+
+[dev-dependencies]
+"a.b" = { path = "../ab", features = ["quoted-feature"] }
+"q.r" = { workspace = true, features = ["quoted-dotted"] }
+plain = { workspace = true, features = ["plain-dotted"] }
+"#;
+    let out = sanitize_member_manifest(raw);
+    assert!(
+        out.contains("\"a.b\" = { path = \"../ab\", features = [\"quoted-feature\"] }"),
+        "{out}"
+    );
+    assert!(out.contains("\"q.r\".workspace = true"), "{out}");
+    assert!(
+        out.contains("\"q.r\".features = [\"quoted-dotted\"]"),
+        "{out}"
+    );
+    assert!(out.contains("plain.workspace = true"), "{out}");
+    assert!(out.contains("plain.features = [\"plain-dotted\"]"), "{out}");
+    assert_eq!(
+        out.lines()
+            .filter(|line| line.trim_start().starts_with("\"a.b\" ="))
+            .count(),
+        1,
+        "{out}"
+    );
+    assert_eq!(
+        out.lines()
+            .filter(|line| line.trim_start().starts_with("\"q.r\".workspace ="))
+            .count(),
+        1,
+        "{out}"
+    );
+    assert_eq!(
+        out.lines()
+            .filter(|line| line.trim_start().starts_with("plain.workspace ="))
+            .count(),
+        1,
+        "{out}"
+    );
+    assert!(!out.contains("[dev-dependencies]"), "{out}");
+}
+
+#[test]
+fn sanitize_member_manifest_merges_dev_features_into_dependency_subtable() {
+    let raw = r#"[package]
+name = "b"
+version = "0.1.0"
+
+[dependencies."a.b"]
+workspace = true
+
+[dev-dependencies."a.b"]
+workspace = true
+features = ["sub-support"]
+
+[dev-dependencies."new.dep"]
+workspace = true
+"#;
+    let out = sanitize_member_manifest(raw);
+    assert!(out.contains("[dependencies.\"a.b\"]"), "{out}");
+    assert!(out.contains("features = [\"sub-support\"]"), "{out}");
+    assert!(out.contains("[dependencies.\"new.dep\"]"), "{out}");
+    assert!(!out.contains("[dev-dependencies"), "{out}");
+}
+
+#[test]
 fn transform_instruments_str_and_result_with_native_rust_fn_abi() {
     let src = "pub fn check_target_name(name: &str) -> Result<(), String> { if name.is_empty() { Err(\"empty\".into()) } else { Ok(()) } }\n";
     let mut patch_arms = Vec::new();

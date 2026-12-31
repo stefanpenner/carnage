@@ -778,99 +778,544 @@ fn manifest_is_proc_macro_or_non_rust_lib(raw: &str) -> bool {
     false
 }
 
-fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<String>) -> String {
-    let mut existing_deps = BTreeSet::new();
-    let mut dev_dep_entries: Vec<(String, String)> = Vec::new();
-    let mut in_deps = false;
-    let mut in_dev_deps = false;
-    let mut has_deps_section = false;
-    let mut pending_dev: Option<(String, String, isize)> = None;
+fn dep_subtable_name(header: &str, prefix: &str) -> Option<String> {
+    let inner = header.strip_prefix('[')?.strip_suffix(']')?;
+    let segs = parse_toml_key_segments(inner)?;
+    if segs.len() == 2 && segs[0] == prefix {
+        Some(segs[1].clone())
+    } else {
+        None
+    }
+}
 
-    for line in raw.lines() {
-        let trimmed = strip_toml_comment(line).trim();
-        if let Some((key, mut buf, mut depth)) = pending_dev.take() {
-            buf.push('\n');
-            buf.push_str(line);
-            depth += toml_bracket_delta(line);
-            if depth > 0 {
-                pending_dev = Some((key, buf, depth));
-            } else if !cyclic_deps.contains(&key) {
-                dev_dep_entries.push((key, buf));
+fn format_toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        key.to_string()
+    } else {
+        format_toml_basic_string(key)
+    }
+}
+
+fn format_toml_string_array(values: &[String]) -> String {
+    let mut out = String::from("[");
+    for (idx, value) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format_toml_basic_string(value));
+    }
+    out.push(']');
+    out
+}
+
+fn parse_toml_string_array(raw: &str) -> Vec<String> {
+    let bytes = raw.as_bytes();
+    let Some(open) = bytes.iter().position(|&b| b == b'[') else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut i = open + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' | b',' => i += 1,
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b']' => break,
+            b'"' => {
+                if let Some((value, next)) = parse_toml_basic_string(bytes, i) {
+                    out.push(value);
+                    i = next;
+                } else {
+                    break;
+                }
+            }
+            b'\'' => {
+                let start = i + 1;
+                if let Some(rel_end) = bytes[start..].iter().position(|&b| b == b'\'') {
+                    if let Ok(value) = std::str::from_utf8(&bytes[start..start + rel_end]) {
+                        out.push(value.to_string());
+                    }
+                    i = start + rel_end + 1;
+                } else {
+                    break;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+fn strip_toml_comments(raw: &str) -> String {
+    raw.lines()
+        .map(strip_toml_comment)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn collect_toml_entry(lines: &[&str], start: usize) -> (String, usize) {
+    let mut text = lines[start].to_string();
+    let mut depth = toml_bracket_delta(lines[start]);
+    let mut next = start + 1;
+    while depth > 0 && next < lines.len() {
+        text.push('\n');
+        text.push_str(lines[next]);
+        depth += toml_bracket_delta(lines[next]);
+        next += 1;
+    }
+    (text, next)
+}
+
+fn split_top_level_fields(raw: &str) -> Vec<&str> {
+    let mut fields = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    for (idx, ch) in raw.char_indices() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
             }
             continue;
         }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => in_comment = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                fields.push(&raw[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    fields.push(&raw[start..]);
+    fields
+}
+
+fn find_matching_brace(text: &str, open: usize) -> Option<usize> {
+    if text.as_bytes().get(open) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    for (idx, ch) in text[open..].char_indices() {
+        let abs = open + idx;
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => in_comment = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(abs);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn inline_table_inner(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let close = find_matching_brace(trimmed, 0)?;
+    Some(&trimmed[1..close])
+}
+
+fn dependency_entry_features(segs: &[String], rhs: &str) -> Vec<String> {
+    if segs.len() >= 2 {
+        if segs[1] == "features" {
+            return parse_toml_string_array(rhs);
+        }
+        return Vec::new();
+    }
+    let Some(inner) = inline_table_inner(rhs) else {
+        return Vec::new();
+    };
+    let mut features = Vec::new();
+    for field in split_top_level_fields(inner) {
+        let Some((lhs, value)) = split_unquoted_eq(field.trim()) else {
+            continue;
+        };
+        let Some(segs) = parse_toml_key_segments(lhs.trim()) else {
+            continue;
+        };
+        if segs.len() == 1 && segs[0] == "features" {
+            features.extend(parse_toml_string_array(value));
+        }
+    }
+    features
+}
+
+fn add_features(map: &mut BTreeMap<String, Vec<String>>, name: &str, features: Vec<String>) {
+    let entry = map.entry(name.to_string()).or_default();
+    for feature in features {
+        if !entry.contains(&feature) {
+            entry.push(feature);
+        }
+    }
+}
+
+fn merge_feature_list(existing: &[String], extra: &[String]) -> Vec<String> {
+    let mut merged = existing.to_vec();
+    for feature in extra {
+        if !merged.contains(feature) {
+            merged.push(feature.clone());
+        }
+    }
+    merged
+}
+
+fn merge_features_into_inline_table(entry: &str, new_features: &[String]) -> Option<String> {
+    let (lhs, rhs) = split_unquoted_eq(entry)?;
+    if !rhs.trim_start().starts_with('{') {
+        return None;
+    }
+    let value_start = lhs.len() + 1;
+    let open = value_start + entry[value_start..].find('{')?;
+    let close = find_matching_brace(entry, open)?;
+    let inner = &entry[open + 1..close];
+    let fields = split_top_level_fields(inner);
+    let mut replacement: Option<(usize, String)> = None;
+    for (idx, field) in fields.iter().enumerate() {
+        let Some((field_lhs, field_rhs)) = split_unquoted_eq(field) else {
+            continue;
+        };
+        let Some(segs) = parse_toml_key_segments(field_lhs.trim()) else {
+            continue;
+        };
+        if segs.len() == 1 && segs[0] == "features" {
+            let merged = merge_feature_list(&parse_toml_string_array(field_rhs), new_features);
+            let val_start = field_lhs.len() + 1;
+            let after_eq = &field[val_start..];
+            let lead_ws = after_eq.len() - after_eq.trim_start().len();
+            let trailing_ws = after_eq.len() - after_eq.trim_end().len();
+            let new_field = format!(
+                "{}{}{}{}",
+                &field[..val_start],
+                &after_eq[..lead_ws],
+                format_toml_string_array(&merged),
+                &after_eq[after_eq.len() - trailing_ws..]
+            );
+            replacement = Some((idx, new_field));
+            break;
+        }
+    }
+    let new_inner = if let Some((idx, new_field)) = replacement {
+        let mut rebuilt = String::with_capacity(inner.len() + new_field.len());
+        for (i, field) in fields.iter().enumerate() {
+            if i > 0 {
+                rebuilt.push(',');
+            }
+            if i == idx {
+                rebuilt.push_str(&new_field);
+            } else {
+                rebuilt.push_str(field);
+            }
+        }
+        rebuilt
+    } else if inner.trim().is_empty() {
+        format!(" features = {} ", format_toml_string_array(new_features))
+    } else {
+        let trailing_start = inner.trim_end().len();
+        let before_ws = &inner[..trailing_start];
+        let trailing_ws = &inner[trailing_start..];
+        let array = format_toml_string_array(new_features);
+        let mut insert = String::new();
+        if before_ws.trim_end().ends_with(',') {
+            insert.push(' ');
+        } else {
+            insert.push_str(", ");
+        }
+        insert.push_str("features = ");
+        insert.push_str(&array);
+        format!("{before_ws}{insert}{trailing_ws}")
+    };
+    Some(format!(
+        "{}{}{}",
+        &entry[..open + 1],
+        new_inner,
+        &entry[close..]
+    ))
+}
+
+fn rewrite_existing_dep_entry(
+    entry: &str,
+    segs: &[String],
+    new_features: &[String],
+) -> Option<String> {
+    let (lhs, rhs) = split_unquoted_eq(entry)?;
+    if segs.len() >= 2 {
+        if segs[1] != "features" {
+            return None;
+        }
+        let merged = merge_feature_list(&parse_toml_string_array(rhs), new_features);
+        return Some(format!(
+            "{} = {}",
+            lhs.trim_end(),
+            format_toml_string_array(&merged)
+        ));
+    }
+    let rhs_trimmed = rhs.trim_start();
+    if rhs_trimmed.starts_with('{') {
+        return merge_features_into_inline_table(entry, new_features);
+    }
+    if rhs_trimmed.starts_with('"') || rhs_trimmed.starts_with('\'') {
+        let version = strip_toml_comment(rhs).trim();
+        let leading_len = lhs.len() - lhs.trim_start().len();
+        let leading = &lhs[..leading_len];
+        let key = lhs.trim();
+        return Some(format!(
+            "{leading}{key} = {{ version = {version}, features = {} }}",
+            format_toml_string_array(new_features)
+        ));
+    }
+    None
+}
+
+fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<String>) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut existing_deps = BTreeSet::new();
+    let mut existing_dotted_deps = BTreeSet::new();
+    let mut existing_dotted_feature_deps = BTreeSet::new();
+    let mut dev_dep_entries: Vec<(String, String)> = Vec::new();
+    let mut dev_features: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut has_deps_section = false;
+
+    let mut in_deps = false;
+    let mut in_dev_deps = false;
+    let mut in_deps_subtable: Option<String> = None;
+    let mut in_dev_deps_subtable: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = strip_toml_comment(line).trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             in_deps = trimmed == "[dependencies]";
             in_dev_deps = trimmed == "[dev-dependencies]";
+            in_deps_subtable = dep_subtable_name(trimmed, "dependencies");
+            in_dev_deps_subtable = dep_subtable_name(trimmed, "dev-dependencies");
             if in_deps {
                 has_deps_section = true;
             }
-            if let Some(sub) = trimmed
-                .strip_prefix("[dependencies.")
-                .and_then(|s| s.strip_suffix(']'))
-            {
-                existing_deps.insert(sub.trim().to_string());
+            if let Some(name) = &in_deps_subtable {
+                existing_deps.insert(name.clone());
             }
+            i += 1;
             continue;
         }
         if trimmed.is_empty() {
+            i += 1;
             continue;
         }
-        if let Some((k, _)) = split_unquoted_eq(trimmed) {
-            let key = k.trim().trim_matches('"').trim_matches('\'');
-            if in_deps {
-                existing_deps.insert(key.to_string());
-            } else if in_dev_deps {
-                let depth = toml_bracket_delta(line);
-                if depth > 0 {
-                    pending_dev = Some((key.to_string(), line.to_string(), depth));
-                } else if !cyclic_deps.contains(key) {
-                    dev_dep_entries.push((key.to_string(), line.to_string()));
+        if let Some(subtable_dep) = in_deps_subtable
+            .as_deref()
+            .or(in_dev_deps_subtable.as_deref())
+        {
+            if split_unquoted_eq(trimmed).is_some() {
+                let (entry_text, next_i) = collect_toml_entry(&lines, i);
+                if in_dev_deps_subtable.is_some() {
+                    let cleaned = strip_toml_comments(&entry_text);
+                    if let Some((lhs, rhs)) = split_unquoted_eq(&cleaned)
+                        && let Some(segs) = parse_toml_key_segments(lhs.trim())
+                        && segs.len() == 1
+                        && segs[0] == "features"
+                    {
+                        let features = parse_toml_string_array(rhs);
+                        if !features.is_empty() {
+                            add_features(&mut dev_features, subtable_dep, features);
+                        }
+                    }
                 }
+                i = next_i;
+                continue;
             }
+            i += 1;
+            continue;
         }
-    }
-    if let Some((key, buf, _)) = pending_dev.take()
-        && !cyclic_deps.contains(&key)
-    {
-        dev_dep_entries.push((key, buf));
+        if in_deps || in_dev_deps {
+            if split_unquoted_eq(trimmed).is_some() {
+                let (entry_text, next_i) = collect_toml_entry(&lines, i);
+                let cleaned = strip_toml_comments(&entry_text);
+                if let Some((lhs, rhs)) = split_unquoted_eq(&cleaned) {
+                    let segs = parse_toml_key_segments(lhs.trim()).unwrap_or_else(|| {
+                        vec![lhs.trim().trim_matches('"').trim_matches('\'').to_string()]
+                    });
+                    if let Some(name) = segs.first().cloned().filter(|name| !name.is_empty()) {
+                        if in_deps {
+                            existing_deps.insert(name.clone());
+                            if segs.len() >= 2 {
+                                existing_dotted_deps.insert(name.clone());
+                                if segs[1] == "features" {
+                                    existing_dotted_feature_deps.insert(name);
+                                }
+                            }
+                        } else {
+                            let features = dependency_entry_features(&segs, rhs);
+                            if !features.is_empty() {
+                                add_features(&mut dev_features, &name, features);
+                            }
+                            if !cyclic_deps.contains(&name) {
+                                dev_dep_entries.push((name, entry_text));
+                            }
+                        }
+                    }
+                }
+                i = next_i;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
     }
 
-    let extra_deps: Vec<String> = dev_dep_entries
+    let mut merge_features: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, features) in dev_features {
+        if existing_deps.contains(&name) && !features.is_empty() {
+            merge_features.insert(name, features);
+        }
+    }
+
+    let mut extra_deps: Vec<String> = dev_dep_entries
         .into_iter()
-        .filter(|(k, _)| !existing_deps.contains(k))
+        .filter(|(name, _)| !existing_deps.contains(name))
         .map(|(_, entry)| entry)
         .collect();
+    let mut injections: Vec<String> = Vec::new();
+    for (name, features) in &merge_features {
+        if existing_dotted_deps.contains(name) && !existing_dotted_feature_deps.contains(name) {
+            injections.push(format!(
+                "{}.features = {}",
+                format_toml_key(name),
+                format_toml_string_array(features)
+            ));
+        }
+    }
+    injections.append(&mut extra_deps);
 
     let mut out = String::with_capacity(raw.len() + 256);
     let mut skip_section = false;
     let mut injected_auto = false;
     let mut injected_dev_deps = false;
     let mut current_in_deps = false;
+    let mut subtable_merge: Option<(Vec<String>, bool)> = None;
 
-    for line in raw.lines() {
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if current_in_deps && !injected_dev_deps && !extra_deps.is_empty() {
-                for dep in &extra_deps {
+            if let Some((features, written)) = subtable_merge.take()
+                && !written
+            {
+                out.push_str(&format!(
+                    "features = {}\n",
+                    format_toml_string_array(&features)
+                ));
+            }
+            if current_in_deps && !injected_dev_deps && !injections.is_empty() {
+                for dep in &injections {
                     out.push_str(dep);
                     out.push('\n');
                 }
                 injected_dev_deps = true;
             }
             current_in_deps = trimmed == "[dependencies]";
-            if let Some(sub) = trimmed
-                .strip_prefix("[dev-dependencies.")
-                .and_then(|s| s.strip_suffix(']'))
-            {
-                let dep_name = sub.trim();
-                if existing_deps.contains(dep_name) || cyclic_deps.contains(dep_name) {
+            if let Some(dep_name) = dep_subtable_name(trimmed, "dev-dependencies") {
+                if existing_deps.contains(&dep_name) || cyclic_deps.contains(&dep_name) {
                     skip_section = true;
                 } else {
                     skip_section = false;
-                    out.push_str(&format!("[dependencies.{dep_name}]\n"));
+                    out.push_str(&format!("[dependencies.{}]\n", format_toml_key(&dep_name)));
                 }
+                i += 1;
                 continue;
+            }
+            if let Some(dep_name) = dep_subtable_name(trimmed, "dependencies")
+                && let Some(features) = merge_features.get(&dep_name)
+            {
+                subtable_merge = Some((features.clone(), false));
             }
             let is_target_dev_deps =
                 trimmed.starts_with("[target.") && trimmed.contains(".dev-dependencies");
@@ -897,30 +1342,108 @@ fn sanitize_member_manifest_with_dev_deps(raw: &str, cyclic_deps: &BTreeSet<Stri
                     injected_auto = true;
                 }
             }
+            i += 1;
             continue;
         }
         if skip_section {
+            i += 1;
+            continue;
+        }
+        if let Some((features, written)) = subtable_merge.as_mut() {
+            let entry_trimmed = strip_toml_comment(line).trim();
+            if !entry_trimmed.is_empty() && split_unquoted_eq(entry_trimmed).is_some() {
+                let (entry_text, next_i) = collect_toml_entry(&lines, i);
+                let cleaned = strip_toml_comments(&entry_text);
+                let mut replaced = false;
+                if let Some((lhs, rhs)) = split_unquoted_eq(&cleaned)
+                    && let Some(segs) = parse_toml_key_segments(lhs.trim())
+                    && segs.len() == 1
+                    && segs[0] == "features"
+                {
+                    let merged =
+                        merge_feature_list(&parse_toml_string_array(rhs), features.as_slice());
+                    let key_part = split_unquoted_eq(&entry_text)
+                        .map(|(orig_lhs, _)| orig_lhs.trim_end())
+                        .unwrap_or(lhs.trim_end());
+                    out.push_str(&format!(
+                        "{key_part} = {}\n",
+                        format_toml_string_array(&merged)
+                    ));
+                    *written = true;
+                    replaced = true;
+                }
+                if !replaced {
+                    out.push_str(&entry_text);
+                    out.push('\n');
+                }
+                i = next_i;
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if current_in_deps {
+            let entry_trimmed = strip_toml_comment(line).trim();
+            if !entry_trimmed.is_empty() && split_unquoted_eq(entry_trimmed).is_some() {
+                let (entry_text, next_i) = collect_toml_entry(&lines, i);
+                let cleaned = strip_toml_comments(&entry_text);
+                if let Some((lhs, _)) = split_unquoted_eq(&cleaned) {
+                    let segs = parse_toml_key_segments(lhs.trim()).unwrap_or_else(|| {
+                        vec![lhs.trim().trim_matches('"').trim_matches('\'').to_string()]
+                    });
+                    if let Some(name) = segs.first()
+                        && let Some(features) = merge_features.get(name)
+                        && let Some(rewritten) =
+                            rewrite_existing_dep_entry(&entry_text, &segs, features)
+                    {
+                        out.push_str(&rewritten);
+                        out.push('\n');
+                        i = next_i;
+                        continue;
+                    }
+                }
+                out.push_str(&entry_text);
+                out.push('\n');
+                i = next_i;
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+            i += 1;
             continue;
         }
         // Avoid duplicate keys if the original manifest already set auto* flags,
         // and strip `default-run` since `autobins = false` removes bin targets.
+        let trimmed = line.trim();
         if trimmed.starts_with("autobins")
             || trimmed.starts_with("autoexamples")
             || trimmed.starts_with("autotests")
             || trimmed.starts_with("autobenches")
             || trimmed.starts_with("default-run")
         {
+            i += 1;
             continue;
         }
         out.push_str(line);
         out.push('\n');
+        i += 1;
     }
 
-    if !injected_dev_deps && !extra_deps.is_empty() {
+    if let Some((features, written)) = subtable_merge.take()
+        && !written
+    {
+        out.push_str(&format!(
+            "features = {}\n",
+            format_toml_string_array(&features)
+        ));
+    }
+    if !injected_dev_deps && !injections.is_empty() {
         if !has_deps_section {
             out.push_str("\n[dependencies]\n");
         }
-        for dep in &extra_deps {
+        for dep in &injections {
             out.push_str(dep);
             out.push('\n');
         }
