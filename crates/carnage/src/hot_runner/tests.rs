@@ -1569,6 +1569,20 @@ pub mod inline_pathed {
     assert!(!crate::check::is_captured_shadow_rustc_env_key("CARGO_HTTP_PROXY"));
 }
 
+fn toolchain_is_usable(tc: &str) -> bool {
+    let rustc_ok = Command::new("rustc")
+        .arg(format!("+{tc}"))
+        .arg("-vV")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let cargo_ok = Command::new("cargo")
+        .arg(format!("+{tc}"))
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    rustc_ok && cargo_ok
+}
+
 fn find_alternate_installed_toolchain(prefer_nightly: bool) -> Option<String> {
     let out = Command::new("rustup")
         .args(["toolchain", "list"])
@@ -1584,7 +1598,9 @@ fn find_alternate_installed_toolchain(prefer_nightly: bool) -> Option<String> {
         if trimmed.is_empty() || trimmed.contains("(default)") || trimmed.contains("(active") {
             continue;
         }
-        if let Some(name) = trimmed.split_whitespace().next() {
+        if let Some(name) = trimmed.split_whitespace().next()
+            && toolchain_is_usable(name)
+        {
             non_default.push(name.to_string());
         }
     }
@@ -1592,14 +1608,10 @@ fn find_alternate_installed_toolchain(prefer_nightly: bool) -> Option<String> {
         non_default.into_iter().find(|n| n.starts_with("nightly"))
     } else {
         non_default
-            .into_iter()
+            .iter()
             .find(|n| !n.starts_with("nightly"))
-            .or_else(|| {
-                text.lines()
-                    .filter(|l| !l.contains("(default)") && !l.contains("(active"))
-                    .filter_map(|l| l.split_whitespace().next().map(str::to_string))
-                    .next()
-            })
+            .cloned()
+            .or_else(|| non_default.into_iter().next())
     }
 }
 
