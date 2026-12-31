@@ -373,102 +373,14 @@ impl WorkerState {
     /// Prove inside an isolated CoW child that `std::panic::catch_unwind` catches and downcasts
     /// panics cleanly across the harness boundary (fails closed if a non-unwinding backend aborts).
     fn verify_unwind_canary(&self) -> Result<(), String> {
-        let mut fds = [-1i32; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err("unwind canary pipe() failed".into());
-        }
-        let (read_fd, write_fd) = (fds[0], fds[1]);
-        let pid = unsafe { libc::fork() };
-        if pid < 0 {
-            unsafe {
-                libc::close(read_fd);
-                libc::close(write_fd);
+        match self.run_one_cow_batch(None) {
+            SingleRunResult::Completed(res) if res == [PASS_BYTE] => Ok(()),
+            SingleRunResult::Completed(res) => {
+                Err(format!("unwind canary returned unexpected result {res:?}"))
             }
-            return Err("unwind canary fork() failed".into());
-        }
-        if pid == 0 {
-            unsafe {
-                libc::close(read_fd);
-                let devnull_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
-                if devnull_fd < 0 {
-                    libc::_exit(98);
-                }
-                if libc::dup2(devnull_fd, 0) < 0
-                    || libc::dup2(devnull_fd, 1) < 0
-                    || libc::dup2(devnull_fd, 2) < 0
-                {
-                    libc::_exit(98);
-                }
-                if devnull_fd > 2 {
-                    libc::close(devnull_fd);
-                }
+            SingleRunResult::Violated { reason, .. } => {
+                Err(format!("unwind canary failed ({reason})"))
             }
-            let pipe_fd = unsafe { libc::fcntl(write_fd, libc::F_DUPFD_CLOEXEC, MIN_PIPE_FD) };
-            unsafe { libc::close(write_fd) };
-            if pipe_fd < 0 {
-                unsafe { libc::_exit(98) };
-            }
-            let keys: Vec<std::ffi::OsString> = std::env::vars_os().map(|(k, _)| k).collect();
-            for k in keys {
-                unsafe { std::env::remove_var(k) };
-            }
-            if apply_os_sandbox(pipe_fd).is_err() {
-                unsafe { libc::_exit(98) };
-            }
-            if !write_byte_retry_eintr(pipe_fd, READY_BYTE) {
-                unsafe { libc::_exit(97) };
-            }
-            let rc = unsafe { (self.unwind_canary)() };
-            let b = if rc == 0 { PASS_BYTE } else { FAIL_BYTE };
-            if !write_byte_retry_eintr(pipe_fd, b) || !write_byte_retry_eintr(pipe_fd, DONE_BYTE) {
-                unsafe { libc::_exit(97) };
-            }
-            unsafe {
-                libc::close(pipe_fd);
-                libc::_exit(0);
-            }
-        }
-        unsafe { libc::close(write_fd) };
-        let mut buf = Vec::with_capacity(4);
-        let mut chunk = [0u8; 16];
-        loop {
-            let n = unsafe {
-                libc::read(
-                    read_fd,
-                    chunk.as_mut_ptr().cast::<libc::c_void>(),
-                    chunk.len(),
-                )
-            };
-            if n > 0 {
-                let take = (4usize.saturating_sub(buf.len())).min(n as usize);
-                buf.extend_from_slice(&chunk[..take]);
-                if buf.len() >= 4 {
-                    break;
-                }
-            } else if n == 0
-                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-            {
-                break;
-            }
-        }
-        unsafe { libc::close(read_fd) };
-        let mut status: libc::c_int = 0;
-        loop {
-            let w = unsafe { libc::waitpid(pid, &mut status, 0) };
-            if w >= 0
-                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-            {
-                break;
-            }
-        }
-        if libc::WIFEXITED(status)
-            && libc::WEXITSTATUS(status) == 0
-            && buf == [READY_BYTE, PASS_BYTE, DONE_BYTE]
-        {
-            Ok(())
-        } else {
-            let cause = describe_wait_cause(status);
-            Err(format!("unwind canary failed ({cause}, bytes={buf:?})"))
         }
     }
 
@@ -529,7 +441,7 @@ impl WorkerState {
         }
     }
 
-    fn run_one_cow_batch(&self, tests: &[String]) -> SingleRunResult {
+    fn run_one_cow_batch(&self, tests: Option<&[String]>) -> SingleRunResult {
         let mut fds = [-1i32; 2];
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return SingleRunResult::Violated {
@@ -589,13 +501,21 @@ impl WorkerState {
             if !write_byte_retry_eintr(pipe_fd, READY_BYTE) {
                 unsafe { libc::_exit(97) };
             }
-            for t in tests {
-                let code = unsafe { (self.run_test)(t.as_ptr(), t.len()) };
-                let b = match code {
-                    0 => PASS_BYTE,
-                    1 => FAIL_BYTE,
-                    _ => UNKNOWN_BYTE,
-                };
+            if let Some(tests) = tests {
+                for t in tests {
+                    let code = unsafe { (self.run_test)(t.as_ptr(), t.len()) };
+                    let b = match code {
+                        0 => PASS_BYTE,
+                        1 => FAIL_BYTE,
+                        _ => UNKNOWN_BYTE,
+                    };
+                    if !write_byte_retry_eintr(pipe_fd, b) {
+                        unsafe { libc::_exit(97) };
+                    }
+                }
+            } else {
+                let rc = unsafe { (self.unwind_canary)() };
+                let b = if rc == 0 { PASS_BYTE } else { FAIL_BYTE };
                 if !write_byte_retry_eintr(pipe_fd, b) {
                     unsafe { libc::_exit(97) };
                 }
@@ -611,7 +531,8 @@ impl WorkerState {
 
         // === Single-Threaded Worker Parent ===
         unsafe { libc::close(write_fd) };
-        let expected_len = tests.len() + 2; // READY_BYTE + N results + DONE_BYTE
+        let item_count = tests.map_or(1, <[String]>::len);
+        let expected_len = item_count + 2; // READY_BYTE + N results + DONE_BYTE
         let max_len = expected_len + 1;
         let mut buf = Vec::with_capacity(expected_len);
         let mut overflowed = false;
@@ -676,11 +597,11 @@ impl WorkerState {
             && buf.len() == expected_len
             && buf[0] == READY_BYTE
             && buf[expected_len - 1] == DONE_BYTE
-            && buf[1..=tests.len()]
+            && buf[1..=item_count]
                 .iter()
                 .all(|b| matches!(*b, PASS_BYTE | FAIL_BYTE | UNKNOWN_BYTE))
         {
-            return SingleRunResult::Completed(buf[1..=tests.len()].to_vec());
+            return SingleRunResult::Completed(buf[1..=item_count].to_vec());
         }
 
         let cause = describe_wait_cause(status);
@@ -712,7 +633,7 @@ impl WorkerState {
             .iter()
             .take_while(|b| **b != DONE_BYTE)
             .count();
-        let offending_test = tests.get(completed_count).cloned();
+        let offending_test = tests.and_then(|ts| ts.get(completed_count).cloned());
         let reason = match &offending_test {
             Some(name) => format!("test '{name}' {cause}"),
             None => format!("CoW sandboxed batch {cause}"),
@@ -726,7 +647,7 @@ impl WorkerState {
     }
 
     fn run_batch_cow_sandboxed(&self, tests: &[String]) -> WorkerResponse {
-        match self.run_one_cow_batch(tests) {
+        match self.run_one_cow_batch(Some(tests)) {
             SingleRunResult::Completed(results) => WorkerResponse::BatchCompleted { results },
             SingleRunResult::Violated {
                 completed_count,
@@ -741,7 +662,7 @@ impl WorkerState {
                     && completed_count > 0
                     && let Some(cand) = offending_test.as_ref()
                 {
-                    return match self.run_one_cow_batch(std::slice::from_ref(cand)) {
+                    return match self.run_one_cow_batch(Some(std::slice::from_ref(cand))) {
                         SingleRunResult::Violated {
                             reason: solo_reason,
                             ..

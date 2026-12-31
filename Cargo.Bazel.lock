@@ -1,5 +1,5 @@
 {
-  "checksum": "d57755c5fc7f75682ac2cfb12a9fa8ed9b179b8a160880d01eb39ee19a25dbf7",
+  "checksum": "73a59949b401dfe6047c87b6e4abeeca8f4c5edfe851fe80227a355bae7be301",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -464,7 +464,7 @@
       ],
       "version": "3.20.4"
     },
-    "carnage 0.2.0": {
+    "carnage 0.4.7": {
       "common_attrs": {
         "deps": [
           {
@@ -514,6 +514,10 @@
           {
             "id": "syn 2.0.119",
             "target": "syn"
+          },
+          {
+            "id": "toml_edit 0.25.22+spec-1.1.0",
+            "target": "toml_edit"
           }
         ],
         "edition": "2024"
@@ -534,7 +538,55 @@
           }
         }
       ],
-      "version": "0.2.0"
+      "version": "0.4.7"
+    },
+    "carnage-lint 0.4.5": {
+      "common_attrs": {
+        "deps": [
+          {
+            "id": "blake3 1.8.9",
+            "target": "blake3"
+          },
+          {
+            "id": "proc-macro2 1.0.112",
+            "target": "proc_macro2"
+          },
+          {
+            "id": "quote 1.0.47",
+            "target": "quote"
+          },
+          {
+            "id": "serde 1.0.230",
+            "target": "serde"
+          },
+          {
+            "id": "serde_json 1.0.157",
+            "target": "serde_json"
+          },
+          {
+            "id": "syn 2.0.119",
+            "target": "syn"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "carnage_lint",
+      "license": "MIT",
+      "license_ids": [
+        "MIT"
+      ],
+      "name": "carnage-lint",
+      "package_url": "https://github.com/stefanpenner/carnage",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "carnage_lint",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.4.5"
     },
     "cc 1.16.0": {
       "common_attrs": {
@@ -3029,6 +3081,169 @@
       ],
       "version": "0.4.4"
     },
+    "toml_datetime 1.1.3+spec-1.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "alloc",
+          "default",
+          "std"
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "toml_datetime",
+      "license": "MIT OR Apache-2.0",
+      "license_file": "LICENSE-APACHE",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "toml_datetime",
+      "package_url": "https://github.com/toml-rs/toml",
+      "repository": {
+        "Http": {
+          "sha256": "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49",
+          "url": "https://static.crates.io/crates/toml_datetime/1.1.3+spec-1.1.0/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "toml_datetime",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "1.1.3+spec-1.1.0"
+    },
+    "toml_edit 0.25.22+spec-1.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "display",
+          "parse"
+        ],
+        "deps": [
+          {
+            "id": "indexmap 2.15.0",
+            "target": "indexmap"
+          },
+          {
+            "id": "toml_datetime 1.1.3+spec-1.1.0",
+            "target": "toml_datetime"
+          },
+          {
+            "id": "toml_parser 1.1.7+spec-1.1.0",
+            "target": "toml_parser"
+          },
+          {
+            "id": "toml_writer 1.2.0+spec-1.1.0",
+            "target": "toml_writer"
+          },
+          {
+            "id": "winnow 1.0.5",
+            "target": "winnow"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "toml_edit",
+      "license": "MIT OR Apache-2.0",
+      "license_file": "LICENSE-APACHE",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "toml_edit",
+      "package_url": "https://github.com/toml-rs/toml",
+      "repository": {
+        "Http": {
+          "sha256": "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79",
+          "url": "https://static.crates.io/crates/toml_edit/0.25.22+spec-1.1.0/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "toml_edit",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.25.22+spec-1.1.0"
+    },
+    "toml_parser 1.1.7+spec-1.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "alloc",
+          "default",
+          "std"
+        ],
+        "deps": [
+          {
+            "id": "winnow 1.0.5",
+            "target": "winnow"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "toml_parser",
+      "license": "MIT OR Apache-2.0",
+      "license_file": "LICENSE-APACHE",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "toml_parser",
+      "package_url": "https://github.com/toml-rs/toml",
+      "repository": {
+        "Http": {
+          "sha256": "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a",
+          "url": "https://static.crates.io/crates/toml_parser/1.1.7+spec-1.1.0/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "toml_parser",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "1.1.7+spec-1.1.0"
+    },
+    "toml_writer 1.2.0+spec-1.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "alloc",
+          "default",
+          "std"
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "toml_writer",
+      "license": "MIT OR Apache-2.0",
+      "license_file": "LICENSE-APACHE",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "toml_writer",
+      "package_url": "https://github.com/toml-rs/toml",
+      "repository": {
+        "Http": {
+          "sha256": "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a",
+          "url": "https://static.crates.io/crates/toml_writer/1.2.0+spec-1.1.0/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "toml_writer",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "1.2.0+spec-1.1.0"
+    },
     "unicode-ident 1.0.27": {
       "common_attrs": {
         "edition": "2021"
@@ -3598,6 +3813,42 @@
       ],
       "version": "0.52.6"
     },
+    "winnow 1.0.5": {
+      "common_attrs": {
+        "crate_features": [
+          "alloc",
+          "ascii",
+          "binary",
+          "default",
+          "parser",
+          "std"
+        ],
+        "edition": "2021"
+      },
+      "library_target_name": "winnow",
+      "license": "MIT",
+      "license_file": "LICENSE-MIT",
+      "license_ids": [
+        "MIT"
+      ],
+      "name": "winnow",
+      "package_url": "https://github.com/winnow-rs/winnow",
+      "repository": {
+        "Http": {
+          "sha256": "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef",
+          "url": "https://static.crates.io/crates/winnow/1.0.5/download"
+        }
+      },
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "winnow",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "1.0.5"
+    },
     "zmij 1.0.23": {
       "build_script_attrs": {},
       "common_attrs": {
@@ -3649,13 +3900,15 @@
     "quote 1.0.47",
     "serde 1.0.230",
     "serde_json 1.0.157",
-    "syn 2.0.119"
+    "syn 2.0.119",
+    "toml_edit 0.25.22+spec-1.1.0"
   ],
   "direct_dev_deps": [
     "divan 0.1.21"
   ],
   "workspace_members": {
     "blood-examples 0.1.0": "examples",
-    "carnage 0.2.0": "crates/carnage"
+    "carnage 0.4.7": "crates/carnage",
+    "carnage-lint 0.4.5": "crates/carnage-lint"
   }
 }

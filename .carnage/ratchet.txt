@@ -70,8 +70,13 @@ dep stable_deref_trait
 dep syn
 dep target-lexicon
 dep terminal_size
+dep toml_datetime
+dep toml_edit
+dep toml_parser
+dep toml_writer
 dep unicode-ident
 dep wasmtime-jit-icache-coherence
+dep winnow
 dep zmij
 escape crates/carnage/src/app.rs::ensure_daemon::allow
 escape crates/carnage/src/daemon.rs::allow
@@ -83,7 +88,6 @@ file_budget crates/carnage/src/header.rs::64KiB
 file_budget crates/carnage/src/hot_runner.rs::64KiB
 live crates/carnage/src/app.rs::ensure_daemon::prod_sleep_in_loop
 live crates/carnage/src/app.rs::run::spawn_in_loop
-live examples/src/bin/claims_bench/cases_fast.rs::run_claim_01::spawn_in_loop
 monolith crates/carnage-lint/src/analyze.rs
 monolith crates/carnage/src/daemon.rs
 monolith crates/carnage/src/header.rs
@@ -92,7 +96,6 @@ panic crates/carnage/src/bin/stress.rs::generate_workspace
 panic crates/carnage/src/bin/stress.rs::main
 panic crates/carnage/src/bin/stress.rs::percentile_ms
 panic crates/carnage/src/cranelift_cache.rs::define_var
-panic crates/carnage/src/daemon.rs::handle_test
 panic crates/carnage/src/daemon.rs::serve
 panic crates/carnage/src/header.rs::compute_tree_interface_svh_hex_with_args
 panic examples/src/bin/oss_bench.rs::bench_oss
@@ -118,15 +121,12 @@ perf crates/carnage/src/bin/stress.rs::generate_workspace::alloc_in_loop
 perf crates/carnage/src/bin/stress.rs::main::alloc_in_loop
 perf crates/carnage/src/callgraph.rs::collect_exported_symbols::alloc_in_loop
 perf crates/carnage/src/callgraph.rs::collect_items::alloc_in_loop
-perf crates/carnage/src/check.rs::run_check_with_color::alloc_in_loop
 perf crates/carnage/src/daemon.rs::handle_check::alloc_in_loop
 perf crates/carnage/src/daemon.rs::handle_test::alloc_in_loop
 perf crates/carnage/src/daemon.rs::scan_changes_for::alloc_in_loop
 perf crates/carnage/src/daemon.rs::serve::alloc_in_loop
 perf crates/carnage/src/gate.rs::hash_items::alloc_in_loop
 perf crates/carnage/src/hot_runner.rs::build_and_load::alloc_in_loop
-perf crates/carnage/src/hot_runner.rs::rewrite_member_dep_paths::alloc_in_loop
-perf crates/carnage/src/hot_runner.rs::sanitize_member_manifest_with_dev_deps::alloc_in_loop
 perf examples/src/bin/bench.rs::bench_incremental_check::alloc_in_loop
 perf examples/src/bin/bench.rs::bench_workspace_test::alloc_in_loop
 perf examples/src/bin/claims_bench/cases_fast.rs::run_claim_01::alloc_in_loop
@@ -142,7 +142,6 @@ proc_macro serde_derive
 proven workspace::missing_property_or_model_test
 pub_fanout carnage
 unbounded_channel examples/src/bin/claims_bench/cases_trust.rs::run_claim_11
-unsafe crates/carnage/src/app.rs::run
 unsafe crates/carnage/src/daemon.rs::current_rss_mb
 unsafe crates/carnage/src/hot_runner/worker.rs::apply_os_sandbox
 unsafe crates/carnage/src/hot_runner/worker.rs::drop

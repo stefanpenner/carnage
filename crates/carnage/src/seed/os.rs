@@ -21,16 +21,7 @@ unsafe extern "C" {
 pub fn try_cow_clone_dir(src: &Path, dst: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else {
-            return false;
-        };
-        let Ok(c_dst) = CString::new(dst.as_os_str().as_bytes()) else {
-            return false;
-        };
-        // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths; flags=0 requests APFS CoW clone.
-        unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) == 0 }
+        clone_tree_impl(src, dst, true).is_ok()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -61,7 +52,7 @@ pub fn clone_tree(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), String
         let _ = fs::remove_dir_all(&tmp_dst);
     }
 
-    match clone_tree_impl(src, &tmp_dst) {
+    match clone_tree_impl(src, &tmp_dst, false) {
         Ok((method, files)) => {
             if dst.exists() {
                 let _ = fs::remove_dir_all(dst);
@@ -80,7 +71,11 @@ pub fn clone_tree(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), String
 }
 
 #[cfg(target_os = "macos")]
-fn clone_tree_impl(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), String> {
+fn clone_tree_impl(
+    src: &Path,
+    dst: &Path,
+    cow_only: bool,
+) -> Result<(CloneMethod, usize), String> {
     use super::{measure_tree, read_seed_meta};
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -93,10 +88,16 @@ fn clone_tree_impl(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), Strin
     // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths; flags=0 requests APFS CoW clone.
     let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
     if rc == 0 {
+        if cow_only {
+            return Ok((CloneMethod::ApfsClonefile, 0));
+        }
         let files = read_seed_meta(src)
             .map(|(_, f)| f)
             .unwrap_or_else(|| measure_tree(dst).1);
         return Ok((CloneMethod::ApfsClonefile, files));
+    }
+    if cow_only {
+        return Err("clonefile unsupported".to_string());
     }
 
     let files = copy_tree_recursive(src, dst)?;
@@ -104,7 +105,11 @@ fn clone_tree_impl(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), Strin
 }
 
 #[cfg(target_os = "linux")]
-fn clone_tree_impl(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), String> {
+fn clone_tree_impl(
+    src: &Path,
+    dst: &Path,
+    _cow_only: bool,
+) -> Result<(CloneMethod, usize), String> {
     use std::os::unix::io::AsRawFd;
 
     const FICLONE: libc::c_ulong = 0x4004_9409;
@@ -185,7 +190,11 @@ fn preserve_mtime(dst: &Path, meta: &fs::Metadata) {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn clone_tree_impl(src: &Path, dst: &Path) -> Result<(CloneMethod, usize), String> {
+fn clone_tree_impl(
+    src: &Path,
+    dst: &Path,
+    _cow_only: bool,
+) -> Result<(CloneMethod, usize), String> {
     let files = copy_tree_recursive(src, dst)?;
     Ok((CloneMethod::KernelCopy, files))
 }
