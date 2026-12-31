@@ -23,6 +23,9 @@ use super::CiStageResult;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TargetPlan {
     pub full: bool,
+    /// When true, `cargo test --no-run`, `clippy`, and `doctests` pass `--workspace` to preserve
+    /// exact workspace-unified features while test execution still runs ONLY selected targets.
+    pub compile_workspace_for_features: bool,
     pub clippy_all: BTreeSet<String>,
     pub clippy_lib: BTreeSet<String>,
     pub clippy_test: BTreeSet<(String, String)>,
@@ -146,6 +149,16 @@ impl TargetPlan {
             || !self.clippy_all.is_empty()
             || !self.clippy_lib.is_empty()
             || !self.clippy_test.is_empty()
+    }
+
+    pub fn test_crates(&self) -> BTreeSet<String> {
+        let mut crates = BTreeSet::new();
+        crates.extend(self.test_all.iter().cloned());
+        crates.extend(self.test_lib_all.iter().cloned());
+        crates.extend(self.test_lib_exact.keys().cloned());
+        crates.extend(self.test_integ_all.iter().map(|(c, _)| c.clone()));
+        crates.extend(self.test_integ_exact.keys().map(|(c, _)| c.clone()));
+        crates
     }
 }
 
@@ -286,7 +299,7 @@ fn build_no_run_invocations(plan: &TargetPlan, is_release: bool) -> Vec<Vec<Stri
         args.extend(extra.iter().cloned());
         args
     };
-    if plan.full {
+    if plan.full || plan.compile_workspace_for_features {
         return vec![base(&["--workspace".into()])];
     }
     let mut crates: BTreeSet<&String> = BTreeSet::new();
@@ -565,7 +578,7 @@ fn build_clippy_invocations(plan: &TargetPlan, is_release: bool) -> Vec<(Vec<Str
         args.extend(["--".into(), "-D".into(), "warnings".into()]);
         args
     };
-    if plan.full {
+    if plan.full || plan.compile_workspace_for_features {
         return vec![(vec!["full".into()], make(&["--workspace".into(), "--all-targets".into()]))];
     }
     let mut invs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
@@ -904,7 +917,7 @@ fn run_doctests(cfg: &OverlapRunConfig<'_>, summary: &mut MqSummaryJson) -> CiSt
     if cfg.is_release {
         args.push("--release".into());
     }
-    if cfg.plan.full {
+    if cfg.plan.full || cfg.plan.compile_workspace_for_features {
         args.push("--workspace".into());
     } else {
         for c in &cfg.plan.doc_crates {

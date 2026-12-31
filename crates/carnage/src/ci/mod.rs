@@ -824,7 +824,7 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
         None
     };
 
-    let (cgr1_pulled_archive, cgr1_splice_ctx) = if cgr1_ghcr_enabled
+    let (cgr1_pulled_archive, mut cgr1_splice_ctx) = if cgr1_ghcr_enabled
         && !ratchet_only
         && !opts.force_full
         && opts.event == "pull_request"
@@ -844,6 +844,10 @@ pub fn run_ci(opts: &CiOptions) -> Result<CiRunReport, String> {
     } else {
         (None, None)
     };
+    cgr1::apply_feature_unification_guard(&root, &mut target_plan);
+    if target_plan.compile_workspace_for_features {
+        cgr1_splice_ctx = None;
+    }
 
     let want_cgr1_capture = !ratchet_only
         && root.join("Cargo.lock").is_file()

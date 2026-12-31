@@ -1283,3 +1283,99 @@ fn nemesis_05_test_harness_main_does_not_teleport_to_bin_consumers() {
         q_bin.decision
     );
 }
+
+#[test]
+fn nemesis_06_feature_unification_workspace_narrows_with_unified_compile() {
+    let repo = TempRepo::new("nemesis06_feature_unif");
+    repo.write(".gitignore", "target/\n");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core_a\", \"crates/app_b\"]\n",
+    );
+    repo.write(
+        "crates/core_a/Cargo.toml",
+        "[package]\nname = \"core_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [features]\ndefault = []\nextra = []\n",
+    );
+    repo.write(
+        "crates/core_a/src/lib.rs",
+        "#[cfg(feature = \"extra\")]\n#[inline(never)]\npub fn extra_fn(x: u32) -> u32 { x + 1 }\n\
+         #[test]\nfn t_unrelated() { assert_eq!(1 + 1, 2); }\n\
+         #[cfg(feature = \"extra\")]\n#[test]\nfn t_extra_only() { assert_eq!(extra_fn(2), 3); }\n",
+    );
+    repo.write(
+        "crates/app_b/Cargo.toml",
+        "[package]\nname = \"app_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\ncore_a = { path = \"../core_a\", features = [\"extra\"] }\n",
+    );
+    repo.write(
+        "crates/app_b/src/lib.rs",
+        "pub fn use_extra() -> u32 { core_a::extra_fn(10) }\n\
+         #[test]\nfn t_b_unrelated() { assert_eq!(2 + 2, 4); }\n",
+    );
+    repo.generate_lockfile();
+    let base = repo.commit("init workspace with sibling feature unification");
+    let arch = repo.path().join("target/feat_unif.cgr1");
+    build_cgr1_archive(
+        repo.path(),
+        &Cgr1BuildOptions {
+            out_path: Some(arch.clone()),
+            publish_mq: false,
+            carnage_bin: Some(carnage_bin()),
+            ..Cgr1BuildOptions::default()
+        },
+    )
+    .expect("build CGR1 with sibling feature unification");
+
+    // 1. Archive must NOT fail closed globally on workspace feature unification.
+    let opened = carnage::cgr1::open_cgr1_file(&arch).unwrap();
+    assert!(
+        !opened.dir.feature_unification_unsafe,
+        "workspace-internal feature unification must not mark CGR1 globally unsafe"
+    );
+
+    // 2. Break `extra_fn` body -> CGR1 MUST narrow to `t_extra_only` (not `t_unrelated`, not Full).
+    repo.write(
+        "crates/core_a/src/lib.rs",
+        "#[cfg(feature = \"extra\")]\n#[inline(never)]\npub fn extra_fn(x: u32) -> u32 { x + 99 }\n\
+         #[test]\nfn t_unrelated() { assert_eq!(1 + 1, 2); }\n\
+         #[cfg(feature = \"extra\")]\n#[test]\nfn t_extra_only() { assert_eq!(extra_fn(2), 3); }\n",
+    );
+    let h_bad = repo.commit("break extra_fn");
+    let q_bad = query_cgr1_for_diff(&arch, repo.path(), &base, &h_bad, "debug", "").unwrap();
+    let targets = match &q_bad.decision {
+        Cgr1Decision::Narrow { targets, .. } => targets.clone(),
+        other => panic!("expected Narrow on feature-unified workspace, got {other:?}"),
+    };
+    assert!(
+        targets.iter().any(|t| t == "test:core_a:lib::t_extra_only"),
+        "must select feature-gated test t_extra_only: {targets:?}"
+    );
+    assert!(
+        !targets.iter().any(|t| t.contains("t_unrelated")),
+        "must skip unrelated test: {targets:?}"
+    );
+
+    // 3. Execute narrowed TargetPlan with `compile_workspace_for_features = true`:
+    //    MUST activate `extra` via `--workspace --no-run` and CATCH the failure in `t_extra_only`!
+    let mut plan = carnage::ci::executor::TargetPlan::parse(&targets);
+    plan.compile_workspace_for_features = true;
+    let cfg = carnage::ci::executor::OverlapRunConfig {
+        root: repo.path(),
+        plan: &plan,
+        is_release: false,
+        rustflags: "",
+        disable_incr: false,
+        skip_clippy: true,
+        run_ratchet_bin: None,
+        silent: true,
+        gha: false,
+        cgr1_capture: None,
+        cgr1_json_out: None,
+    };
+    let (_stages, summary, all_ok) = carnage::ci::executor::execute_overlapped_plan(&cfg);
+    assert!(
+        !all_ok && summary.failed_targets.iter().any(|t| t.contains("t_extra_only")),
+        "compile_workspace_for_features must activate `extra` and catch t_extra_only failure: ok={all_ok} summary={summary:?}"
+    );
+}
