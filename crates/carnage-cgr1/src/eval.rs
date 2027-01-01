@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::cgr1::wire::{
+use crate::wire::{
     Cgr1Archive, Cgr1InputRole, Cgr1Node, Cgr1TargetKind, NODE_FLAG_BOUNDARY,
     NODE_FLAG_COLLAPSED_SECTION, NODE_FLAG_INIT_ROOT, NODE_FLAG_TEST, UNIT_FLAG_BOUNDARY,
     UNIT_FLAG_INCOMPLETE, UNIT_FLAG_SHARED_SECTION, blake3_bridge_id,
@@ -97,7 +97,7 @@ fn is_structural_path(path: &str) -> bool {
         || path == "rust-toolchain"
 }
 
-fn unit_whole_test_label(u: &crate::cgr1::wire::Cgr1UnitDir) -> Option<String> {
+fn unit_whole_test_label(u: &crate::wire::Cgr1UnitDir) -> Option<String> {
     match u.target_kind {
         Cgr1TargetKind::Lib => Some(format!("test:{}:lib", u.crate_name)),
         Cgr1TargetKind::Integration | Cgr1TargetKind::CustomHarness => {
@@ -112,7 +112,7 @@ fn unit_whole_test_label(u: &crate::cgr1::wire::Cgr1UnitDir) -> Option<String> {
     }
 }
 
-fn unit_exact_test_label(u: &crate::cgr1::wire::Cgr1UnitDir, test_name: &str) -> String {
+fn unit_exact_test_label(u: &crate::wire::Cgr1UnitDir, test_name: &str) -> String {
     match u.target_kind {
         Cgr1TargetKind::Lib | Cgr1TargetKind::LibRlib => {
             format!("test:{}:lib::{test_name}", u.crate_name)
@@ -274,7 +274,7 @@ struct BfsSeeds {
     matched_edits: BTreeSet<usize>,
 }
 
-fn unit_crate_prefix(u: &crate::cgr1::wire::Cgr1UnitDir) -> String {
+fn unit_crate_prefix(u: &crate::wire::Cgr1UnitDir) -> String {
     let raw = match u.target_kind {
         Cgr1TargetKind::Lib | Cgr1TargetKind::LibRlib => &u.crate_name,
         Cgr1TargetKind::Integration

@@ -12,22 +12,22 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::build_inputs;
-use crate::cgr1::linker::{
+use crate::linker::{
     CapturesIndex, load_captures_map, write_linker_shim, write_rustc_wrapper_shim,
 };
-use crate::cgr1::obj_reloc::{
+use crate::obj_reloc::{
     ObjParseOutcome, ObjRelocGraph, demangle_rust_path, parse_object_or_archive,
 };
-use crate::cgr1::wire::{
+use crate::wire::{
     Cgr1Directory, Cgr1InputRole, Cgr1Node, Cgr1Shard, Cgr1TargetKind, Cgr1UnitDir, Csr,
     NODE_FLAG_TEST, UNIT_FLAG_BOUNDARY, UNIT_FLAG_HAS_BIN_EXE, UNIT_FLAG_HAS_DATA_INCLUDE,
     UNIT_FLAG_INCOMPLETE, UNIT_FLAG_SHARED_SECTION, encode_cgr1_archive,
 };
-use crate::ci::scope::{WorkspaceGraph, load_workspace_graph};
+use crate::workspace_graph::{WorkspaceGraph, load_workspace_graph};
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub use crate::cgr1::cli::{maybe_run_cgr1_cli, query_cgr1_for_diff};
+pub use crate::cli::{maybe_run_cgr1_cli, query_cgr1_for_diff};
 
 #[derive(Debug, Clone)]
 pub struct Cgr1BuildOptions {
@@ -66,7 +66,7 @@ pub struct Cgr1BuildReport {
     pub elapsed_ms: f64,
 }
 
-pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create_dir {}: {e}", parent.display()))?;
     }
@@ -493,7 +493,7 @@ pub fn splice_cgr1_archive(
         return Err("splice head_tree mismatch with checked-out HEAD".into());
     }
     let build_digest = compute_cgr1_build_digest(&root, &opts.profile, &opts.rustflags);
-    let mut base_arch = crate::cgr1::open_cgr1_file(base_archive_path)?;
+    let mut base_arch = crate::open_cgr1_file(base_archive_path)?;
     if base_arch.header.baseline_sha != base_tree || base_arch.header.build_digest != build_digest {
         return Err("splice base archive identity mismatch".into());
     }
@@ -545,7 +545,7 @@ pub fn splice_cgr1_archive(
                 if n.bridge_id != [0u8; 16] {
                     retained_bridges.insert(n.bridge_id);
                 } else if !n.sym_key.is_empty() {
-                    retained_bridges.insert(crate::cgr1::wire::blake3_bridge_id(&n.sym_key));
+                    retained_bridges.insert(crate::wire::blake3_bridge_id(&n.sym_key));
                 }
             }
             retained_shards.insert(uid, orig);
@@ -601,7 +601,7 @@ pub fn splice_cgr1_archive(
                     if n.bridge_id != [0u8; 16] {
                         Some(n.bridge_id)
                     } else if !n.sym_key.is_empty() {
-                        Some(crate::cgr1::wire::blake3_bridge_id(&n.sym_key))
+                        Some(crate::wire::blake3_bridge_id(&n.sym_key))
                     } else {
                         None
                     }
@@ -611,7 +611,7 @@ pub fn splice_cgr1_archive(
                 let bid = if n.bridge_id != [0u8; 16] {
                     Some(n.bridge_id)
                 } else if !n.sym_key.is_empty() {
-                    Some(crate::cgr1::wire::blake3_bridge_id(&n.sym_key))
+                    Some(crate::wire::blake3_bridge_id(&n.sym_key))
                 } else {
                     None
                 };
@@ -686,7 +686,7 @@ pub fn splice_cgr1_archive(
     let archive_path = opts
         .out_path
         .clone()
-        .unwrap_or_else(|| crate::cgr1::oci::local_tree_cache_path(head_tree, &build_digest));
+        .unwrap_or_else(|| crate::oci::local_tree_cache_path(head_tree, &build_digest));
     write_bytes_atomic(&archive_path, &raw_bytes)?;
     if opts.publish_mq {
         publish_to_mq_cache(&root, head_tree, &raw_bytes)?;
@@ -1143,7 +1143,7 @@ fn assemble_cgr1_with_context(
         }
         // Fallback: include crate src/*.rs files if `.d` had no entries.
         if inputs_role.is_empty()
-            && let Ok(rs_files) = crate::ci::scope::collect_crate_rs_files(&cu.manifest_dir)
+            && let Ok(rs_files) = crate::workspace_graph::collect_crate_rs_files(&cu.manifest_dir)
         {
             for rs in rs_files {
                 if let Some(rel) = normalize_rel(root, &rs) {
@@ -1326,7 +1326,7 @@ fn assemble_cgr1_with_context(
     for u in &units {
         ws_crate_idents.insert(unit_rust_crate_ident(u.target_kind, &u.crate_name, &u.target_name));
     }
-    let shards = crate::cgr1::contract::contract_workspace_shards_with_bridges(
+    let shards = crate::contract::contract_workspace_shards_with_bridges(
         shards,
         &ws_crate_idents,
         extra_pinned_bridges,
@@ -1419,7 +1419,7 @@ pub fn discover_cgr1_archive_for_tree(
     }
     if let Some(tree) = base_tree_sha.filter(|s| s.len() == 40) {
         if let Some(digest) = build_digest {
-            let local_cache = crate::cgr1::oci::local_tree_cache_path(tree, digest);
+            let local_cache = crate::oci::local_tree_cache_path(tree, digest);
             if local_cache.is_file() {
                 return Some(local_cache);
             }
@@ -1441,7 +1441,13 @@ pub fn discover_cgr1_archive_for_tree(
         }
     }
     if !env_key.is_empty() && !deps_hash.is_empty() {
-        let ws_dir = crate::seed::ws::ws_seed_dir_for(env_key, deps_hash);
+        let base = carnage_core::scope::resolve_cache_base_dir(
+            env::var("CARNAGE_CACHE_DIR").ok().as_deref(),
+            env::var("XDG_CACHE_HOME").ok().as_deref(),
+            env::var("HOME").ok().as_deref(),
+            env::temp_dir(),
+        );
+        let ws_dir = base.join("ws-seed").join(format!("{env_key}-{deps_hash}"));
         let cand = ws_dir.join("cgr1.bin");
         if cand.is_file() {
             return Some(cand);
@@ -1461,8 +1467,4 @@ pub fn discover_cgr1_archive_for_tree(
     }
     let default_target = root.join("target/carnage-cgr1.bin");
     default_target.is_file().then_some(default_target)
-}
-
-pub fn discover_cgr1_archive(root: &Path, env_key: &str, deps_hash: &str) -> Option<PathBuf> {
-    discover_cgr1_archive_for_tree(root, None, None, env_key, deps_hash)
 }

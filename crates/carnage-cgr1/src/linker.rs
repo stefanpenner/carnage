@@ -9,8 +9,8 @@ use std::process::{Command, ExitCode};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cgr1::obj_reloc::{ObjParseOutcome, ObjRelocGraph, parse_object_or_archive};
-use crate::cgr1::producer::write_bytes_atomic;
+use crate::obj_reloc::{ObjParseOutcome, ObjRelocGraph, parse_object_or_archive};
+use crate::producer::write_bytes_atomic;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LinkCaptureRecord {

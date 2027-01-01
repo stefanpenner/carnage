@@ -52,14 +52,14 @@ struct MetaNode {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct MetaPkg {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) manifest_path: PathBuf,
+pub struct MetaPkg {
+    pub id: String,
+    pub name: String,
+    pub manifest_path: PathBuf,
     #[serde(default)]
     source: Option<String>,
     dependencies: Vec<MetaDep>,
-    pub(crate) targets: Vec<MetaTarget>,
+    pub targets: Vec<MetaTarget>,
     #[serde(default)]
     features: BTreeMap<String, Vec<String>>,
 }
@@ -77,36 +77,36 @@ struct MetaDep {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct MetaTarget {
+pub struct MetaTarget {
     #[serde(default)]
-    pub(crate) name: String,
-    pub(crate) kind: Vec<String>,
-    pub(crate) src_path: PathBuf,
+    pub name: String,
+    pub kind: Vec<String>,
+    pub src_path: PathBuf,
     #[serde(default = "default_true")]
-    pub(crate) test: bool,
+    pub test: bool,
     #[serde(default)]
-    pub(crate) doctest: bool,
+    pub doctest: bool,
 }
 
 fn default_true() -> bool {
     true
 }
 
-pub(crate) struct WorkspaceGraph {
-    pub(crate) members: BTreeSet<String>,
-    pub(crate) member_id: BTreeMap<String, String>,
-    pub(crate) pkgs: BTreeMap<String, MetaPkg>,
+pub struct WorkspaceGraph {
+    pub members: BTreeSet<String>,
+    pub member_id: BTreeMap<String, String>,
+    pub pkgs: BTreeMap<String, MetaPkg>,
     resolve_deps: BTreeMap<String, Vec<String>>,
     resolve_feats: BTreeMap<String, Vec<String>>,
-    pub(crate) manifest_dirs: BTreeMap<String, PathBuf>,
-    pub(crate) non_member_path_dirs: Vec<PathBuf>,
-    pub(crate) rdeps: BTreeMap<String, BTreeSet<String>>,
-    pub(crate) build_rdeps: BTreeSet<String>,
-    pub(crate) proc_macros: BTreeSet<String>,
-    pub(crate) build_scripts: BTreeSet<PathBuf>,
+    pub manifest_dirs: BTreeMap<String, PathBuf>,
+    pub non_member_path_dirs: Vec<PathBuf>,
+    pub rdeps: BTreeMap<String, BTreeSet<String>>,
+    pub build_rdeps: BTreeSet<String>,
+    pub proc_macros: BTreeSet<String>,
+    pub build_scripts: BTreeSet<PathBuf>,
 }
 
-pub(crate) fn load_workspace_graph(root: &Path, no_deps: bool) -> Result<WorkspaceGraph, String> {
+pub fn load_workspace_graph(root: &Path, no_deps: bool) -> Result<WorkspaceGraph, String> {
     let has_lock = root.join("Cargo.lock").is_file();
     let run_meta = |extra: &[&str]| {
         let mut cmd = Command::new("cargo");
@@ -213,7 +213,7 @@ impl WorkspaceGraph {
         seen
     }
 
-    pub(crate) fn owner_for_file(&self, abs_file: &Path) -> Option<String> {
+    pub fn owner_for_file(&self, abs_file: &Path) -> Option<String> {
         let canon = fs::canonicalize(abs_file).unwrap_or_else(|_| abs_file.to_path_buf());
         let best_member = self
             .manifest_dirs
@@ -274,7 +274,7 @@ impl WorkspaceGraph {
 
     /// Returns `true` if `--workspace` activates features on any crate in `closure`'s active
     /// dependency graph that `-p <closure>` alone would not activate.
-    pub(crate) fn has_skipped_feature_unification(&self, closure: &BTreeSet<String>) -> bool {
+    pub fn has_skipped_feature_unification(&self, closure: &BTreeSet<String>) -> bool {
         let closure_ids = self.transitive_pkg_ids(closure);
         let mut closure_feats = BTreeMap::new();
         let mut closure_defaults: BTreeSet<String> = closure
@@ -452,7 +452,7 @@ fn scan_workspace_assets(
     false
 }
 
-pub(crate) fn any_crate_includes_doc_files(root: &Path, graph: &WorkspaceGraph, doc_files: &[String]) -> bool {
+pub fn any_crate_includes_doc_files(root: &Path, graph: &WorkspaceGraph, doc_files: &[String]) -> bool {
     let canon_docs: BTreeSet<PathBuf> = doc_files.iter().map(|r| resolve_asset_path(root, r)).collect();
     if canon_docs.is_empty() {
         return false;
@@ -472,7 +472,7 @@ pub(crate) fn any_crate_includes_doc_files(root: &Path, graph: &WorkspaceGraph, 
     })
 }
 
-pub(crate) fn any_cross_crate_source_consumer(
+pub fn any_cross_crate_source_consumer(
     root: &Path,
     graph: &WorkspaceGraph,
     changed_rs: &BTreeSet<PathBuf>,
@@ -490,7 +490,7 @@ pub(crate) fn any_cross_crate_source_consumer(
 
 /// Checks whether any other workspace `.rs` file references `target_path` via explicit
 /// `#[path = "..."]` or `include!("...")` (without flagging normal `mod <stem>;` declarations).
-pub(crate) fn any_file_includes_or_paths_rs(
+pub fn any_file_includes_or_paths_rs(
     root: &Path,
     graph: &WorkspaceGraph,
     target_path: &Path,
@@ -510,7 +510,7 @@ pub(crate) fn any_file_includes_or_paths_rs(
 
 /// Fail-closed check: returns `true` if ANY workspace `.rs` file references `target_path`
 /// via `include!`/`#[path]`, or declares `mod <stem>;` in the same directory.
-pub(crate) fn any_file_references_rs(
+pub fn any_file_references_rs(
     root: &Path,
     graph: &WorkspaceGraph,
     target_path: &Path,
@@ -555,7 +555,7 @@ pub(crate) fn any_file_references_rs(
     false
 }
 
-pub(crate) fn collect_crate_rs_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn collect_crate_rs_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     collect_rs_files(dir, &mut out)?;
     out.sort();
@@ -563,15 +563,15 @@ pub(crate) fn collect_crate_rs_files(dir: &Path) -> Result<Vec<PathBuf>, String>
     Ok(out)
 }
 
-pub(crate) fn is_ratchet_path(rel: &str) -> bool {
+pub fn is_ratchet_path(rel: &str) -> bool {
     rel == ".carnage/ratchet.txt"
 }
 
-pub(crate) fn is_non_code_path(rel: &str) -> bool {
+pub fn is_non_code_path(rel: &str) -> bool {
     is_doc_path(rel) || is_ratchet_path(rel)
 }
 
-pub(crate) fn is_doc_path(rel: &str) -> bool {
+pub fn is_doc_path(rel: &str) -> bool {
     rel == "README.md"
         || (rel.starts_with("docs/")
             && Path::new(rel)
@@ -597,7 +597,7 @@ fn git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
-pub(crate) fn read_pr_diff_entries(root: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<(String, String)>, String> {
+pub fn read_pr_diff_entries(root: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<(String, String)>, String> {
     if !git_output(root, &["status", "--porcelain"])?.is_empty() {
         return Err("dirty working tree; failing closed".into());
     }
@@ -661,7 +661,7 @@ pub fn classify_ci_diff_for_plan(
     let root_buf = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root = root_buf.as_path();
 
-    let base = match crate::scope::validate_preflight(event, false, base_sha, force_full) {
+    let base = match carnage_core::scope::validate_preflight(event, false, base_sha, force_full) {
         Ok(b) => b,
         Err(reason) => return full(reason),
     };
@@ -713,7 +713,7 @@ pub fn classify_ci_diff(
     let root_buf = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let root = root_buf.as_path();
 
-    let base = match crate::scope::validate_preflight(event, false, base_sha, force_full) {
+    let base = match carnage_core::scope::validate_preflight(event, false, base_sha, force_full) {
         Ok(b) => b,
         Err(reason) => return full(reason),
     };
@@ -746,9 +746,9 @@ pub fn classify_ci_diff(
 
     // Fast fail-closed before calling full `cargo metadata` when any code entry is already a full-run hazard.
     if !all_non_code {
-        let pre_meta: Vec<crate::scope::DiffEntryMeta> = entries
+        let pre_meta: Vec<carnage_core::scope::DiffEntryMeta> = entries
             .iter()
-            .map(|(status, rel)| crate::scope::DiffEntryMeta {
+            .map(|(status, rel)| carnage_core::scope::DiffEntryMeta {
                 status: status.clone(),
                 path: rel.clone(),
                 is_doc: is_non_code_path(rel),
@@ -760,7 +760,7 @@ pub fn classify_ci_diff(
                 is_build_rdep: false,
             })
             .collect();
-        if let Err(reason) = crate::scope::validate_rust_entries(&pre_meta, false) {
+        if let Err(reason) = carnage_core::scope::validate_rust_entries(&pre_meta, false) {
             return full(reason);
         }
     }
@@ -771,7 +771,7 @@ pub fn classify_ci_diff(
     };
 
     let mut changed_rs = BTreeSet::new();
-    let meta_entries: Vec<crate::scope::DiffEntryMeta> = entries
+    let meta_entries: Vec<carnage_core::scope::DiffEntryMeta> = entries
         .iter()
         .map(|(status, rel)| {
             let is_non_code = is_non_code_path(rel);
@@ -785,7 +785,7 @@ pub fn classify_ci_diff(
             };
             let is_proc_macro = owner.as_ref().is_some_and(|o| graph.proc_macros.contains(o));
             let is_build_rdep = owner.as_ref().is_some_and(|o| graph.build_rdeps.contains(o));
-            crate::scope::DiffEntryMeta {
+            carnage_core::scope::DiffEntryMeta {
                 status: status.clone(),
                 path: rel.clone(),
                 is_doc: is_non_code,
@@ -804,17 +804,17 @@ pub fn classify_ci_diff(
     let validated = if all_non_code {
         None
     } else {
-        crate::scope::validate_rust_entries(&meta_entries, false).ok()
+        carnage_core::scope::validate_rust_entries(&meta_entries, false).ok()
     };
     let cross_crate_source_shared = !all_non_code
         && validated.is_some()
         && any_cross_crate_source_consumer(root, &graph, &changed_rs);
     let has_skipped_feature_unification = validated.as_ref().is_some_and(|v| {
-        let closure = crate::scope::reverse_dep_closure(&v.edited_crates, &graph.rdeps);
+        let closure = carnage_core::scope::reverse_dep_closure(&v.edited_crates, &graph.rdeps);
         graph.has_skipped_feature_unification(&closure)
     });
 
-    match crate::scope::evaluate_workspace_scope(&crate::scope::WorkspaceScopeInput {
+    match carnage_core::scope::evaluate_workspace_scope(&carnage_core::scope::WorkspaceScopeInput {
         members: graph.members.clone(),
         rdeps: graph.rdeps.clone(),
         entries: meta_entries,
@@ -824,14 +824,14 @@ pub fn classify_ci_diff(
         has_skipped_feature_unification,
         modified_sources: Vec::new(),
     }) {
-        crate::scope::ScopeVerdict::DocsOnly { files } => {
+        carnage_core::scope::ScopeVerdict::DocsOnly { files } => {
             if has_ratchet {
                 CiScopeMode::RatchetOnly { files }
             } else {
                 CiScopeMode::DocsOnly { files }
             }
         }
-        crate::scope::ScopeVerdict::ScopedCrates {
+        carnage_core::scope::ScopeVerdict::ScopedCrates {
             packages,
             skipped_packages,
             changed_files,
@@ -841,10 +841,10 @@ pub fn classify_ci_diff(
             skipped_packages,
             changed_files,
         },
-        crate::scope::ScopeVerdict::Full { reason } => CiScopeMode::Full { reason },
-        crate::scope::ScopeVerdict::NoChange
-        | crate::scope::ScopeVerdict::TestOnly { .. }
-        | crate::scope::ScopeVerdict::BodyOnly { .. } => {
+        carnage_core::scope::ScopeVerdict::Full { reason } => CiScopeMode::Full { reason },
+        carnage_core::scope::ScopeVerdict::NoChange
+        | carnage_core::scope::ScopeVerdict::TestOnly { .. }
+        | carnage_core::scope::ScopeVerdict::BodyOnly { .. } => {
             full("unexpected narrow verdict in crate-level CI classifier".into())
         }
     }

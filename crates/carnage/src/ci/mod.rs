@@ -6,7 +6,7 @@
 
 mod cgr1;
 pub mod executor;
-pub mod scope;
+pub use carnage_cgr1::workspace_graph as scope;
 pub use scope::{CiScopeMode, classify_ci_diff, classify_ci_diff_for_plan};
 
 use std::env;

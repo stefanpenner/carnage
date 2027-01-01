@@ -81,6 +81,7 @@ name = "carnage"
 version = "0.4.10"
 dependencies = [
  "blake3",
+ "carnage-cgr1",
  "carnage-core",
  "carnage-lint",
  "cranelift-codegen",
@@ -95,6 +96,18 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "toml_edit",
+]
+
+[[package]]
+name = "carnage-cgr1"
+version = "0.4.10"
+dependencies = [
+ "blake3",
+ "carnage-core",
+ "proc-macro2",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
 ]
 
 [[package]]

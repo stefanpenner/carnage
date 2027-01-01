@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use serde::Deserialize;
 
-use crate::cgr1::producer::write_bytes_atomic;
-use crate::cgr1::wire::Cgr1Archive;
+use crate::producer::write_bytes_atomic;
+use crate::wire::Cgr1Archive;
 
 const EMPTY_CONFIG_BYTES: &[u8] = b"{}";
 const EMPTY_CONFIG_SHA256: &str =
@@ -130,7 +130,7 @@ pub struct GhcrPushStats {
 }
 
 /// Canonical OCI tag for `(build_digest, tree_sha)`.
-pub fn cgr1_oci_tag(build_digest: &[u8; 32], tree_sha: &str) -> String {
+pub(crate) fn cgr1_oci_tag(build_digest: &[u8; 32], tree_sha: &str) -> String {
     let d16 = &blake3::Hash::from(*build_digest).to_hex()[..16];
     format!("cgr1-{d16}-{tree_sha}")
 }
@@ -356,7 +356,7 @@ pub fn ghcr_pull_cgr1(
     let t0 = Instant::now();
     let tag = cgr1_oci_tag(&build_digest, tree_sha);
     if dest_path.is_file()
-        && let Ok(arch) = crate::cgr1::open_cgr1_file(dest_path)
+        && let Ok(arch) = crate::open_cgr1_file(dest_path)
         && arch.header.baseline_sha == tree_sha
         && arch.header.build_digest == build_digest
     {

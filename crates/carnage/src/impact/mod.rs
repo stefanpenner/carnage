@@ -25,9 +25,7 @@ use crate::scope::{
     DiffEntryMeta, GateDecision, classify_source_pair, reverse_dep_closure, validate_preflight,
     validate_rust_entries,
 };
-use format::{
-    ColorMode, GitMqImpactRequest, GitMqImpactResponse, GitMqItemImpact, format_impact_card,
-};
+use format::{ColorMode, GitMqImpactRequest, GitMqImpactResponse, format_impact_card};
 use graph::{BoundaryKind, BoundaryWitness, GraphQueryResult, TargetKind, TokenGraph};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1312,7 +1310,7 @@ pub fn compute_git_mq_batch(root: &Path, req: &GitMqImpactRequest) -> GitMqImpac
             for c in &req.changes {
                 results.insert(
                     c.id.clone(),
-                    GitMqItemImpact::from_report(&full_report(&reason, Vec::new())),
+                    format::git_mq_item_from_report(&full_report(&reason, Vec::new())),
                 );
             }
             return GitMqImpactResponse {
@@ -1353,7 +1351,7 @@ pub fn compute_git_mq_batch(root: &Path, req: &GitMqImpactRequest) -> GitMqImpac
                 shared_tg.as_ref(),
             )
         };
-        results.insert(change.id.clone(), GitMqItemImpact::from_report(&rep));
+        results.insert(change.id.clone(), format::git_mq_item_from_report(&rep));
     }
 
     GitMqImpactResponse {

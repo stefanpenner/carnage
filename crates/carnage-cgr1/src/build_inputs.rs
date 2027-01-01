@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::workspace::FileStamp;
+use carnage_core::scope::FileStamp;
 
 /// Snapshot of non-source build inputs that affect `rustc` / Cargo outputs.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,7 +354,7 @@ pub fn tracked_target_dirs(manifest_dirs: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Returns `true` when an environment variable can change `rustc` flags,
 /// target selection, toolchain, or dev-profile semantics.
-pub fn is_build_env_key(key: &str) -> bool {
+pub(crate) fn is_build_env_key(key: &str) -> bool {
     matches!(
         key,
         "RUSTFLAGS"
