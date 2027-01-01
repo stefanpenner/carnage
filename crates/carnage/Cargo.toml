@@ -27,6 +27,7 @@ test = false
 
 [dependencies]
 blake3 = { version = "1", features = ["pure"] }
+carnage-core = { path = "../carnage-core" }
 carnage-lint = { path = "../carnage-lint" }
 cranelift-codegen = "0.116"
 cranelift-frontend = "0.116"
@@ -60,7 +61,6 @@ allow_io = [
     "compare",
     "daemon",
     "driver_client",
-    "header",
     "hot_runner",
     "hot_runner::worker",
     "impact",
