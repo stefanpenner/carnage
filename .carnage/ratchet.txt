@@ -8,7 +8,6 @@ build_config cargo::dynamic_linking
 build_config cargo::fast_linker
 core crates/carnage/src/cli.rs::parse_cli_args::long_fn
 core crates/carnage/src/cranelift_cache.rs::lower_expr::long_fn
-core crates/carnage/src/gate.rs::hash_items::long_fn
 dep allocator-api2
 dep anstyle
 dep anyhow
@@ -24,7 +23,6 @@ dep clap_builder
 dep clap_lex
 dep condtype
 dep constant_time_eq
-dep cpufeatures
 dep cranelift-bforest
 dep cranelift-bitset
 dep cranelift-codegen
@@ -79,25 +77,18 @@ dep wasmtime-jit-icache-coherence
 dep winnow
 dep zmij
 escape crates/carnage/src/app.rs::ensure_daemon::allow
-escape crates/carnage/src/daemon.rs::allow
 escape crates/carnage/src/daemon.rs::current_binary_id::allow
+escape crates/carnage/src/daemon/scope.rs::allow
 escape crates/carnage/src/driver_client.rs::spawn_checked::allow
 file_budget crates/carnage-lint/src/analyze.rs::64KiB
-file_budget crates/carnage/src/daemon.rs::128KiB
-file_budget crates/carnage/src/header.rs::64KiB
-file_budget crates/carnage/src/hot_runner.rs::64KiB
 live crates/carnage/src/app.rs::ensure_daemon::prod_sleep_in_loop
 live crates/carnage/src/app.rs::run::spawn_in_loop
 monolith crates/carnage-lint/src/analyze.rs
-monolith crates/carnage/src/daemon.rs
-monolith crates/carnage/src/header.rs
-monolith crates/carnage/src/hot_runner.rs
 panic crates/carnage/src/bin/stress.rs::generate_workspace
 panic crates/carnage/src/bin/stress.rs::main
 panic crates/carnage/src/bin/stress.rs::percentile_ms
 panic crates/carnage/src/cranelift_cache.rs::define_var
 panic crates/carnage/src/daemon.rs::serve
-panic crates/carnage/src/header.rs::compute_tree_interface_svh_hex_with_args
 panic examples/src/bin/oss_bench.rs::bench_oss
 panic examples/src/bin/oss_bench.rs::ensure_clone
 panic examples/src/concurrency.rs::first_ok
@@ -119,13 +110,11 @@ perf crates/carnage/src/app.rs::run::alloc_in_loop
 perf crates/carnage/src/bin/stress.rs::gen_module_src::alloc_in_loop
 perf crates/carnage/src/bin/stress.rs::generate_workspace::alloc_in_loop
 perf crates/carnage/src/bin/stress.rs::main::alloc_in_loop
-perf crates/carnage/src/callgraph.rs::collect_exported_symbols::alloc_in_loop
 perf crates/carnage/src/callgraph.rs::collect_items::alloc_in_loop
-perf crates/carnage/src/daemon.rs::handle_check::alloc_in_loop
-perf crates/carnage/src/daemon.rs::handle_test::alloc_in_loop
-perf crates/carnage/src/daemon.rs::scan_changes_for::alloc_in_loop
 perf crates/carnage/src/daemon.rs::serve::alloc_in_loop
-perf crates/carnage/src/gate.rs::hash_items::alloc_in_loop
+perf crates/carnage/src/daemon/check.rs::handle_check::alloc_in_loop
+perf crates/carnage/src/daemon/check.rs::scan_changes_for::alloc_in_loop
+perf crates/carnage/src/daemon/test_exec.rs::handle_test::alloc_in_loop
 perf crates/carnage/src/hot_runner.rs::build_and_load::alloc_in_loop
 perf examples/src/bin/bench.rs::bench_incremental_check::alloc_in_loop
 perf examples/src/bin/bench.rs::bench_workspace_test::alloc_in_loop
@@ -154,11 +143,7 @@ unsafe crates/carnage/src/hot_runner/worker.rs::run_worker_loop
 unsafe crates/carnage/src/hot_runner/worker.rs::write_byte_retry_eintr
 unsafe crates/carnage/src/seed/os.rs::clone_tree_impl
 unsafe examples/src/effects_and_simd.rs::has_byte
-velocity crates/carnage/src/bin/carnage_header.rs::mod gate
-velocity crates/carnage/src/bin/carnage_header.rs::mod header
 velocity crates/carnage/src/daemon.rs::send_request_streaming
-velocity crates/carnage/src/header.rs::extract_consumer_used_symbols
-velocity crates/carnage/src/header.rs::has_svh_breaking_macro
 velocity examples/src/concurrency.rs::fetch_bounded
 velocity examples/src/concurrency.rs::first_ok
 velocity examples/src/concurrency.rs::first_reply
