@@ -1127,7 +1127,7 @@ pub fn normal_sibling(x: i64) -> i64 {
 
     #[test]
     fn stub_cache_invalidates_on_same_length_content_edit() {
-        let dir = std::env::temp_dir().join(format!("brs_stub_cache_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("carnage_stub_cache_test_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sibling.rs");
 
@@ -1157,7 +1157,7 @@ pub fn normal_sibling(x: i64) -> i64 {
     #[test]
     fn stub_cache_hit_without_reparsing_and_cached_canonicalize() {
         let dir = std::env::temp_dir().join(format!(
-            "brs_stub_cache_hit_test_{}",
+            "carnage_stub_cache_hit_test_{}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -1205,7 +1205,7 @@ pub fn normal_sibling(x: i64) -> i64 {
     #[test]
     fn stub_cache_invalidates_on_file_edit() {
         let dir = std::env::temp_dir().join(format!(
-            "brs_stub_cache_edit_test_{}",
+            "carnage_stub_cache_edit_test_{}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();

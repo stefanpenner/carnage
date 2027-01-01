@@ -389,7 +389,7 @@ fn verify_body_leak_breaks_downstream(
 }
 
 fn main() {
-    let tmp = TempDir::new("brs-gen-const-async-rpit");
+    let tmp = TempDir::new("carnage-gen-const-async-rpit");
     println!("rustc: {}", rustc_version());
     println!(
         "workload: {FN_COUNT} pub fns/crate, 2 vs 16 ops/fn, p50 of {MEASURED_RUNS} runs\n"

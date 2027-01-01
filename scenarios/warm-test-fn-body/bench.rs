@@ -118,17 +118,17 @@ fn run_bench(n: usize) -> Result<(), String> {
     // Warmup carnage test
     time_cmd(Command::new(&carnage).arg("test").arg("-w").arg(&ws))?;
 
-    let mut brs_times = Vec::with_capacity(n);
+    let mut carnage_times = Vec::with_capacity(n);
     for i in 0..n {
         let rep = format!("base.wrapping_add({} - {})", i + 101, i + 100);
         let mutated = must_replace(&orig, needle, &rep)?;
         fs::write(&target, &mutated).map_err(|e| e.to_string())?;
-        brs_times.push(time_cmd(
+        carnage_times.push(time_cmd(
             Command::new(&carnage).arg("test").arg("-w").arg(&ws),
         )?);
     }
     fs::write(&target, &orig).map_err(|e| e.to_string())?;
-    brs_times.sort_by(|a, b| a.total_cmp(b));
+    carnage_times.sort_by(|a, b| a.total_cmp(b));
 
     // Anti-troll fault injection: break compute_score_inner and assert carnage test fails.
     let broken = must_replace(&orig, needle, "base.wrapping_add(999)")?;
@@ -144,8 +144,8 @@ fn run_bench(n: usize) -> Result<(), String> {
 
     let cargo_p50 = percentile(&cargo_times, 0.50);
     let cargo_p95 = percentile(&cargo_times, 0.95);
-    let brs_p50 = percentile(&brs_times, 0.50);
-    let brs_p95 = percentile(&brs_times, 0.95);
+    let carnage_p50 = percentile(&carnage_times, 0.50);
+    let carnage_p95 = percentile(&carnage_times, 0.95);
 
     // Optional 3-way: if `BLOOD_BIN` or `blood` is installed, time warm `blood test` too.
     let blood_bin = env::var("BLOOD_BIN").unwrap_or_else(|_| "blood".to_string());
@@ -160,15 +160,15 @@ fn run_bench(n: usize) -> Result<(), String> {
     }
     println!(
         "  carnage test : {:7.2} ms (p50)  {:7.2} ms (p95)  [{:.2}x vs cargo]",
-        brs_p50,
-        brs_p95,
-        cargo_p50 / brs_p50
+        carnage_p50,
+        carnage_p95,
+        cargo_p50 / carnage_p50
     );
     println!("  verified     : logic-bug fault failed tests (hot-patched body executed)");
 
-    if brs_p50 >= cargo_p50 {
+    if carnage_p50 >= cargo_p50 {
         return Err(format!(
-            "SPEEDUP FAILURE: carnage ({brs_p50:.2} ms) >= cargo ({cargo_p50:.2} ms)"
+            "SPEEDUP FAILURE: carnage ({carnage_p50:.2} ms) >= cargo ({cargo_p50:.2} ms)"
         ));
     }
     Ok(())

@@ -1193,7 +1193,7 @@ mod tests {
     fn exact_defid_span_file_matching_filters_by_edited_files() {
         let _guard = DRIVER_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "brs_driver_span_match_{}",
+            "carnage_driver_span_match_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1261,7 +1261,7 @@ mod tests {
     fn missing_target_fails_closed_to_full_compile() {
         let _guard = DRIVER_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "brs_driver_fail_closed_{}",
+            "carnage_driver_fail_closed_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1332,7 +1332,7 @@ mod tests {
     fn query_graph_emits_compiler_resolved_edges_and_sig_hashes() {
         let _guard = DRIVER_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "brs_driver_query_graph_{}",
+            "carnage_driver_query_graph_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1510,7 +1510,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
     fn targeted_check_reports_file_and_env_dep_info_with_clear_env() {
         let _guard = DRIVER_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "brs_driver_dep_info_{}",
+            "carnage_driver_dep_info_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1600,7 +1600,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
     fn svh_override_links_cached_downstream_against_new_rlib_without_e0460() {
         let _guard = DRIVER_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "brs_driver_svh_turbine_{}",
+            "carnage_driver_svh_turbine_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1764,7 +1764,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
     fn malformed_or_zero_svh_hex_fails_closed() {
         let _guard = DRIVER_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "brs_driver_bad_svh_{}",
+            "carnage_driver_bad_svh_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1823,7 +1823,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
     fn override_svh_resets_to_zero_after_request() {
         let _guard = DRIVER_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "brs_driver_svh_reset_{}",
+            "carnage_driver_svh_reset_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1859,7 +1859,7 @@ pub fn entry(c: &Calc, x: i64) -> i64 {
     fn soundness_sibling_async_rc_across_await_fails_e0277() {
         let _guard = DRIVER_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "brs_driver_sound_async_send_{}",
+            "carnage_driver_sound_async_send_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1955,7 +1955,7 @@ pub fn check_me() {
     fn soundness_cfg_macro_stubs_concrete_but_preserves_async_e0277() {
         let _guard = DRIVER_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "brs_driver_sound_cfg_macro_{}",
+            "carnage_driver_sound_cfg_macro_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -2073,7 +2073,7 @@ pub fn check_me() -> i64 {
     fn soundness_deny_missing_docs_passes_with_stubbing_and_comment_stripping() {
         let _guard = DRIVER_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "brs_driver_sound_missing_docs_{}",
+            "carnage_driver_sound_missing_docs_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -2142,7 +2142,7 @@ pub fn compute(x: i64) -> i64 {
     fn soundness_cfg_test_preserved_when_test_or_cfg_test_in_args() {
         let _guard = DRIVER_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "brs_driver_sound_cfg_test_{}",
+            "carnage_driver_sound_cfg_test_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -2228,7 +2228,7 @@ pub fn check_test_caller() -> i64 {
     fn soundness_shallow_hir_preserves_inherent_trait_variance_closure_and_opaque() {
         let _guard = DRIVER_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "brs_driver_sound_shallow_hir_{}",
+            "carnage_driver_sound_shallow_hir_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -2356,7 +2356,7 @@ pub fn check_all<'a>(c: InvCell<'static, i64>) -> InvCell<'a, i64> {
     fn soundness_nested_const_inside_edited_fn_fails_e0499() {
         let _guard = DRIVER_TEST_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!(
-            "brs_driver_sound_nested_const_{}",
+            "carnage_driver_sound_nested_const_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

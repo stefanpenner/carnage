@@ -61,7 +61,7 @@ fn remove_path_any(path: &Path) {
 fn is_skipped_mirror_entry(name: &str, is_root: bool) -> bool {
     matches!(
         name,
-        "target" | ".git" | ".carnage" | ".brs" | SHADOW_GENERATED_DIR
+        "target" | ".git" | ".carnage" | SHADOW_GENERATED_DIR
     ) || (is_root && (name == "local" || name.starts_with("bazel-")))
 }
 

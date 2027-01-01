@@ -5,8 +5,6 @@
 /.carnage/*
 !/.carnage/ratchet.txt
 /fixtures/bench-ws/.carnage
-/.brs
-/fixtures/bench-ws/.brs
 /a.o
 /bazel-*
 /MODULE.bazel.lock

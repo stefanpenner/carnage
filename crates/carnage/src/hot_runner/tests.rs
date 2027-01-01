@@ -463,7 +463,7 @@ fn check_count() {
         shadow_doc["profile"]["dev"]["package"]["*"]["opt-level"].as_integer(),
         Some(2)
     );
-    assert!(!shadow_toml.contains("__brs_"));
+    assert!(!shadow_toml.contains("__carnage_patch"));
 
     // Edit root `&str -> usize` body and compile Path B dylib via `compile_rustc_patch_dylib`.
     let edited_lib = initial_lib.replace("s.len()", "s.len() + 10");
