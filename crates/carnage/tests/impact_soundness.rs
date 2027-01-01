@@ -828,11 +828,11 @@ fn nemesis_14_ratchet_only_fast_path_and_all_adversarial_escape_hatches() {
     // 8. Adversary: build.rs referencing ratchet.txt MUST fail closed to Full!
     repo.git(&["reset", "--hard", &base]);
     repo.write("crates/core/build.rs", "fn main() { println!(\"cargo:rerun-if-changed=../../.carnage/ratchet.txt\"); }\n");
-    let base_brs = repo.commit("build.rs watches ratchet.txt");
+    let base_build_rs = repo.commit("build.rs watches ratchet.txt");
     repo.write(".carnage/ratchet.txt", &format!("{baseline}# mutated\n"));
-    let h_brs = repo.commit("edit build.rs-watched ratchet.txt");
-    let rep_brs = compute_impact(repo.path(), "pull_request", Some(&base_brs), &h_brs, false);
-    assert_eq!(rep_brs.mode, ImpactMode::Full, "build.rs watching ratchet.txt must fail closed: {rep_brs:?}");
+    let h_build_rs = repo.commit("edit build.rs-watched ratchet.txt");
+    let rep_build_rs = compute_impact(repo.path(), "pull_request", Some(&base_build_rs), &h_build_rs, false);
+    assert_eq!(rep_build_rs.mode, ImpactMode::Full, "build.rs watching ratchet.txt must fail closed: {rep_build_rs:?}");
 }
 
 #[test]

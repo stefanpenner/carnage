@@ -167,23 +167,23 @@ fn run() -> Result<(), String> {
     cargo_times.sort_by(|a, b| a.total_cmp(b));
 
     // Warmup carnage state on the clean workspace before timing fallback edits.
-    let brs_warm = run_capture(
+    let carnage_warm = run_capture(
         Command::new(&carnage)
             .args(["check", "--workspace"])
             .arg(&ws)
             .arg("--json"),
     )?;
-    if !brs_warm.ok {
+    if !carnage_warm.ok {
         return Err(format!(
             "warmup carnage check failed:\n{}\n{}",
-            brs_warm.stdout, brs_warm.stderr
+            carnage_warm.stdout, carnage_warm.stderr
         ));
     }
 
     // 2. Measure `carnage check` on the same 1-line trait signature edits (must fall back honestly).
-    let mut brs_times = Vec::with_capacity(iterations);
-    let mut brs_fallback_count = 0usize;
-    let mut brs_crates_checked = 0usize;
+    let mut carnage_times = Vec::with_capacity(iterations);
+    let mut carnage_fallback_count = 0usize;
+    let mut carnage_crates_checked = 0usize;
     for i in 0..iterations {
         let replacement = format!(
             "    fn score_record(&self, rec: &Record) -> i64; fn sig_probe_carnage_{i}(&self) -> u64 {{ 0 }}"
@@ -203,17 +203,17 @@ fn run() -> Result<(), String> {
             ));
         }
         if res.stdout.contains("\"mode\":\"fallback-full\"") {
-            brs_fallback_count += 1;
+            carnage_fallback_count += 1;
         }
-        brs_crates_checked = count_checked_crates_json(&res.stdout);
-        brs_times.push(res.ms);
+        carnage_crates_checked = count_checked_crates_json(&res.stdout);
+        carnage_times.push(res.ms);
     }
     guard.restore()?;
-    brs_times.sort_by(|a, b| a.total_cmp(b));
+    carnage_times.sort_by(|a, b| a.total_cmp(b));
 
-    if brs_fallback_count != iterations {
+    if carnage_fallback_count != iterations {
         return Err(format!(
-            "expected carnage fallback-full on all {iterations} interface edits, got {brs_fallback_count}"
+            "expected carnage fallback-full on all {iterations} interface edits, got {carnage_fallback_count}"
         ));
     }
 
@@ -236,7 +236,7 @@ fn run() -> Result<(), String> {
             .args(["check", "--workspace"])
             .current_dir(&ws),
     )?;
-    let brs_fault = run_capture(
+    let carnage_fault = run_capture(
         Command::new(&carnage)
             .args(["check", "--workspace"])
             .arg(&ws)
@@ -258,14 +258,14 @@ fn run() -> Result<(), String> {
     if cargo_fault.ok {
         return Err("SOUNDNESS FAILURE: cargo check --workspace accepted signature mismatch".to_string());
     }
-    if brs_fault.ok {
+    if carnage_fault.ok {
         return Err("SOUNDNESS FAILURE: carnage check accepted downstream signature mismatch".to_string());
     }
 
     let cargo_p50 = percentile(&cargo_times, 0.50);
     let cargo_p95 = percentile(&cargo_times, 0.95);
-    let brs_p50 = percentile(&brs_times, 0.50);
-    let brs_p95 = percentile(&brs_times, 0.95);
+    let carnage_p50 = percentile(&carnage_times, 0.50);
+    let carnage_p95 = percentile(&carnage_times, 0.95);
 
     println!(
         "1-line trait signature edit in bench-core (fixtures/bench-ws, n={iterations}):"
@@ -274,7 +274,7 @@ fn run() -> Result<(), String> {
         "  cargo check --workspace : p50={cargo_p50:7.2} ms  p95={cargo_p95:7.2} ms  (crates checked: {cargo_crates_checked}/6)"
     );
     println!(
-        "  carnage check (fallback)    : p50={brs_p50:7.2} ms  p95={brs_p95:7.2} ms  (crates checked: {brs_crates_checked}/6, fallback={brs_fallback_count}/{iterations})"
+        "  carnage check (fallback)    : p50={carnage_p50:7.2} ms  p95={carnage_p95:7.2} ms  (crates checked: {carnage_crates_checked}/6, fallback={carnage_fallback_count}/{iterations})"
     );
     println!(
         "  fault injection         : bench-core alone PASS, cargo --workspace FAIL, carnage check FAIL (downstream caller in bench-engine caught)"

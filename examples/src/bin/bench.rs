@@ -14,7 +14,7 @@ use blood_examples::bench_cmd::{
 fn bench_incremental_check(n: usize) -> Result<(), String> {
     let guard = RestoreGuard::new(PathBuf::from("examples/src/incremental.rs"))?;
     let orig = guard.orig().to_string();
-    let brs = ensure_carnage()?;
+    let carnage = ensure_carnage()?;
     let needle = "if qty >= 10 { 20 }";
 
     // Warmup cargo check
@@ -31,34 +31,34 @@ fn bench_incremental_check(n: usize) -> Result<(), String> {
     guard.restore()?;
     cargo_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Warmup brs check (must succeed)
-    time_cmd(Command::new(&brs).args(["check", "-w", "."]))?;
-    let mut brs_times = Vec::with_capacity(n);
+    // Warmup carnage check (must succeed)
+    time_cmd(Command::new(&carnage).args(["check", "-w", "."]))?;
+    let mut carnage_times = Vec::with_capacity(n);
     for i in 0..n {
         let mutated = must_replace(&orig, needle, &format!("if qty >= 10 {{ {} }}", 31 + i))?;
         guard.write(&mutated)?;
-        brs_times.push(time_cmd(Command::new(&brs).args(["check", "-w", "."]))?.ms);
+        carnage_times.push(time_cmd(Command::new(&carnage).args(["check", "-w", "."]))?.ms);
     }
     guard.restore()?;
-    brs_times.sort_by(|a, b| a.total_cmp(b));
+    carnage_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Anti-troll check: inject a real type error inside the function body and assert brs rejects it.
+    // Anti-troll check: inject a real type error inside the function body and assert carnage rejects it.
     let broken = must_replace(&orig, needle, r#"if qty >= 10 { "not_a_u64" }"#)?;
     guard.write(&broken)?;
-    let broken_ok = run_status(Command::new(&brs).args(["check", "-w", "."]))?.success;
+    let broken_ok = run_status(Command::new(&carnage).args(["check", "-w", "."]))?.success;
     guard.restore()?;
     if broken_ok {
-        return Err("SOUNDNESS FAILURE: brs check accepted a type error!".to_string());
+        return Err("SOUNDNESS FAILURE: carnage check accepted a type error!".to_string());
     }
 
     let cargo_p50 = percentile(&cargo_times, 0.50);
-    let brs_p50 = percentile(&brs_times, 0.50);
+    let carnage_p50 = percentile(&carnage_times, 0.50);
     println!("Warm 1-line fn body check (examples/src/incremental.rs, n={n}):");
-    println!("  cargo check : {:7.2} ms (p50)", cargo_p50);
-    println!("  brs check   : {:7.2} ms (p50)  [{:.2}x]", brs_p50, cargo_p50 / brs_p50);
-    println!("  verified    : type-error fault rejected, speedup confirmed");
-    if brs_p50 >= cargo_p50 {
-        return Err(format!("SPEEDUP FAILURE: brs ({brs_p50:.2} ms) >= cargo ({cargo_p50:.2} ms)"));
+    println!("  cargo check   : {:7.2} ms (p50)", cargo_p50);
+    println!("  carnage check : {:7.2} ms (p50)  [{:.2}x]", carnage_p50, cargo_p50 / carnage_p50);
+    println!("  verified      : type-error fault rejected, speedup confirmed");
+    if carnage_p50 >= cargo_p50 {
+        return Err(format!("SPEEDUP FAILURE: carnage ({carnage_p50:.2} ms) >= cargo ({cargo_p50:.2} ms)"));
     }
     Ok(())
 }
@@ -67,7 +67,7 @@ fn bench_workspace_test(n: usize) -> Result<(), String> {
     let ws = Path::new("fixtures/bench-ws");
     let guard = RestoreGuard::new(ws.join("crates/bench-core/src/lib.rs"))?;
     let orig = guard.orig().to_string();
-    let brs = ensure_carnage()?;
+    let carnage = ensure_carnage()?;
     let needle = "base.wrapping_add(1)";
 
     // Warmup cargo test
@@ -95,43 +95,43 @@ fn bench_workspace_test(n: usize) -> Result<(), String> {
     cargo_times.sort_by(|a, b| a.total_cmp(b));
 
     // Start a fresh daemon on the benchmark fixture and wait for HotRunner warmup before timing.
-    let _ = run_status(Command::new(&brs).args(["stop", "-w", "fixtures/bench-ws"]));
+    let _ = run_status(Command::new(&carnage).args(["stop", "-w", "fixtures/bench-ws"]));
     time_cmd(
-        Command::new(&brs)
+        Command::new(&carnage)
             .args(["test", "-w", "fixtures/bench-ws"])
             .env("CARNAGE_HOT_RUNNER_WAIT_SECS", "60"),
     )?;
-    let mut brs_times = Vec::with_capacity(n);
+    let mut carnage_times = Vec::with_capacity(n);
     for i in 0..n {
         let rep = format!("base.wrapping_add({} - {})", i + 101, i + 100);
         let mutated = must_replace(&orig, needle, &rep)?;
         guard.write(&mutated)?;
-        brs_times.push(
-            time_cmd(Command::new(&brs).args(["test", "-w", "fixtures/bench-ws"]))?.ms,
+        carnage_times.push(
+            time_cmd(Command::new(&carnage).args(["test", "-w", "fixtures/bench-ws"]))?.ms,
         );
     }
     guard.restore()?;
-    brs_times.sort_by(|a, b| a.total_cmp(b));
+    carnage_times.sort_by(|a, b| a.total_cmp(b));
 
-    // Anti-troll check: inject a real logic bug inside compute_score_inner and assert brs test fails.
+    // Anti-troll check: inject a real logic bug inside compute_score_inner and assert carnage test fails.
     let broken = must_replace(&orig, needle, "base.wrapping_add(999)")?;
     guard.write(&broken)?;
     let broken_ok =
-        run_status(Command::new(&brs).args(["test", "-w", "fixtures/bench-ws"]))?.success;
+        run_status(Command::new(&carnage).args(["test", "-w", "fixtures/bench-ws"]))?.success;
     guard.restore()?;
-    let _ = run_status(Command::new(&brs).args(["stop", "-w", "fixtures/bench-ws"]));
+    let _ = run_status(Command::new(&carnage).args(["stop", "-w", "fixtures/bench-ws"]));
     if broken_ok {
-        return Err("SOUNDNESS FAILURE: brs test passed with a broken body (edit was lost)!".to_string());
+        return Err("SOUNDNESS FAILURE: carnage test passed with a broken body (edit was lost)!".to_string());
     }
 
     let cargo_p50 = percentile(&cargo_times, 0.50);
-    let brs_p50 = percentile(&brs_times, 0.50);
+    let carnage_p50 = percentile(&carnage_times, 0.50);
     println!("Warm 1-line fn body test (fixtures/bench-ws, 6 crates, 11 tests, n={n}):");
-    println!("  cargo test  : {:7.2} ms (p50)", cargo_p50);
-    println!("  brs test    : {:7.2} ms (p50)  [{:.2}x]", brs_p50, cargo_p50 / brs_p50);
-    println!("  verified    : logic-bug fault failed tests (edit applied), speedup confirmed");
-    if brs_p50 >= cargo_p50 {
-        return Err(format!("SPEEDUP FAILURE: brs ({brs_p50:.2} ms) >= cargo ({cargo_p50:.2} ms)"));
+    println!("  cargo test   : {:7.2} ms (p50)", cargo_p50);
+    println!("  carnage test : {:7.2} ms (p50)  [{:.2}x]", carnage_p50, cargo_p50 / carnage_p50);
+    println!("  verified     : logic-bug fault failed tests (edit applied), speedup confirmed");
+    if carnage_p50 >= cargo_p50 {
+        return Err(format!("SPEEDUP FAILURE: carnage ({carnage_p50:.2} ms) >= cargo ({cargo_p50:.2} ms)"));
     }
     Ok(())
 }

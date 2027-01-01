@@ -97,7 +97,7 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
     let file_path = ws.join(target.file);
     let orig = fs::read_to_string(&file_path)
         .map_err(|e| format!("failed to read {}: {e}", file_path.display()))?;
-    let brs = find_carnage();
+    let carnage = find_carnage();
 
     // 1. Cold check (clean target/ -> cargo check --workspace)
     let _ = run_status(Command::new("cargo").arg("clean").current_dir(&ws));
@@ -128,8 +128,8 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
     // Warmup carnage check (must succeed)
     let ws_str = ws.to_str().unwrap();
     let _ = fs::remove_dir_all(carnage::workspace::cache_dir(&ws));
-    time_cmd(Command::new(&brs).args(["check", "-w", ws_str]))?;
-    let mut brs_times = Vec::with_capacity(n);
+    time_cmd(Command::new(&carnage).args(["check", "-w", ws_str]))?;
+    let mut carnage_times = Vec::with_capacity(n);
     for i in 0..n {
         let mutated = inject_in_body(
             &orig,
@@ -137,10 +137,10 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
             &format!("let _carnage_probe = {}u32;", i + 100),
         )?;
         fs::write(&file_path, &mutated).map_err(|e| e.to_string())?;
-        brs_times.push(time_cmd(Command::new(&brs).args(["check", "-w", ws_str]))?.ms);
+        carnage_times.push(time_cmd(Command::new(&carnage).args(["check", "-w", ws_str]))?.ms);
     }
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
-    brs_times.sort_by(|a, b| a.total_cmp(b));
+    carnage_times.sort_by(|a, b| a.total_cmp(b));
 
     // 3. Warm signature check (unused pub fn added to file)
     let sig_mutated = format!("{orig}\n#[allow(dead_code)]\npub fn _carnage_sig_probe() -> u32 {{ 42 }}\n");
@@ -152,9 +152,9 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
     )?
     .ms;
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
-    let _ = time_cmd(Command::new(&brs).args(["check", "-w", ws_str]));
+    let _ = time_cmd(Command::new(&carnage).args(["check", "-w", ws_str]));
     fs::write(&file_path, &sig_mutated).map_err(|e| e.to_string())?;
-    let sig_carnage_ms = time_cmd(Command::new(&brs).args(["check", "-w", ws_str]))?.ms;
+    let sig_carnage_ms = time_cmd(Command::new(&carnage).args(["check", "-w", ws_str]))?.ms;
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
 
     // 4. Warm test (cargo test --workspace --no-run vs carnage test)
@@ -180,18 +180,18 @@ fn bench_oss(target: &OssTarget, n: usize) -> Result<(), String> {
         "let _carnage_type_err: u32 = \"not_a_u32\";",
     )?;
     fs::write(&file_path, &broken).map_err(|e| e.to_string())?;
-    let broken_ok = run_status(Command::new(&brs).args(["check", "-w", ws_str]))?.success;
+    let broken_ok = run_status(Command::new(&carnage).args(["check", "-w", ws_str]))?.success;
     fs::write(&file_path, &orig).map_err(|e| e.to_string())?;
     if broken_ok {
         return Err(format!("SOUNDNESS FAILURE: carnage accepted a body type error in {}", target.name));
     }
 
     let cargo_p50 = percentile(&cargo_times, 0.50);
-    let brs_p50 = percentile(&brs_times, 0.50);
+    let carnage_p50 = percentile(&carnage_times, 0.50);
     println!("=== {} ({}, n={n}) ===", target.name, target.file);
     println!("  cold cargo check --workspace : {:8.2} ms", cold_cargo_ms);
     println!("  warm body cargo check        : {:8.2} ms (p50)", cargo_p50);
-    println!("  warm body carnage check      : {:8.2} ms (p50)  [{:.2}x]", brs_p50, cargo_p50 / brs_p50);
+    println!("  warm body carnage check      : {:8.2} ms (p50)  [{:.2}x]", carnage_p50, cargo_p50 / carnage_p50);
     println!("  warm sig  cargo check        : {:8.2} ms", sig_cargo_ms);
     println!("  warm sig  carnage check      : {:8.2} ms  [{:.2}x]", sig_carnage_ms, sig_cargo_ms / sig_carnage_ms);
     println!("  warm test cargo --lib        : {:8.2} ms", test_cargo_ms);
