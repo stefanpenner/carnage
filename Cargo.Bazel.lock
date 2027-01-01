@@ -1,5 +1,5 @@
 {
-  "checksum": "5cd0f2389d77b1efd7e99daa9a67a0ac4c0176f18224d69c3f98fa7d103fa7cd",
+  "checksum": "0d596e857a6b68e2953421ab12e6abc3025b23f52753fb3d52b34b1936619608",
   "conditions": {
     "aarch64-apple-darwin": [
       "aarch64-apple-darwin"
@@ -464,7 +464,7 @@
       ],
       "version": "3.20.4"
     },
-    "carnage 0.4.9": {
+    "carnage 0.4.10": {
       "common_attrs": {
         "deps": [
           {
@@ -538,7 +538,7 @@
           }
         }
       ],
-      "version": "0.4.9"
+      "version": "0.4.10"
     },
     "carnage-lint 0.4.5": {
       "common_attrs": {
@@ -3908,7 +3908,7 @@
   ],
   "workspace_members": {
     "blood-examples 0.1.0": "examples",
-    "carnage 0.4.9": "crates/carnage",
+    "carnage 0.4.10": "crates/carnage",
     "carnage-lint 0.4.5": "crates/carnage-lint"
   }
 }
