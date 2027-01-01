@@ -15,4 +15,4 @@ serde_json = "1"
 syn = { version = "2", features = ["full", "visit"] }
 
 [package.metadata.carnage]
-allow_io = ["analyze", "analyze::cache", "analyze::fast_build"]
+allow_io = ["analyze", "analyze::cache", "analyze::deps", "analyze::fast_build"]

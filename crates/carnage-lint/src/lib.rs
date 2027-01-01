@@ -4,7 +4,6 @@
 pub mod analyze;
 pub mod host;
 pub mod os_seam;
-pub mod profile;
 pub mod promises;
 pub mod proven;
 pub mod ratchet;

@@ -15,16 +15,13 @@ pub enum Subcommand {
     Stop,
     Init,
     InstallDriver,
-    Compare,
     ClassifyDiff,
     Impact,
     Seed,
     Ci,
     Analyze,
-    Profile,
     Ratchet,
     InternalSeed,
-    InternalBacktest,
 }
 
 impl Subcommand {
@@ -39,16 +36,13 @@ impl Subcommand {
         Self::Stop,
         Self::Init,
         Self::InstallDriver,
-        Self::Compare,
         Self::ClassifyDiff,
         Self::Impact,
         Self::Seed,
         Self::Ci,
         Self::Analyze,
-        Self::Profile,
         Self::Ratchet,
         Self::InternalSeed,
-        Self::InternalBacktest,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -63,16 +57,13 @@ impl Subcommand {
             "stop" => Some(Self::Stop),
             "init" => Some(Self::Init),
             "install-driver" => Some(Self::InstallDriver),
-            "compare" => Some(Self::Compare),
             "classify-diff" => Some(Self::ClassifyDiff),
             "impact" => Some(Self::Impact),
             "seed" => Some(Self::Seed),
             "ci" => Some(Self::Ci),
             "analyze" => Some(Self::Analyze),
-            "profile" => Some(Self::Profile),
             "ratchet" => Some(Self::Ratchet),
             "_seed" => Some(Self::InternalSeed),
-            "_backtest" => Some(Self::InternalBacktest),
             _ => None,
         }
     }
@@ -89,16 +80,13 @@ impl Subcommand {
             Self::Stop => "stop",
             Self::Init => "init",
             Self::InstallDriver => "install-driver",
-            Self::Compare => "compare",
             Self::ClassifyDiff => "classify-diff",
             Self::Impact => "impact",
             Self::Seed => "seed",
             Self::Ci => "ci",
             Self::Analyze => "analyze",
-            Self::Profile => "profile",
             Self::Ratchet => "ratchet",
             Self::InternalSeed => "_seed",
-            Self::InternalBacktest => "_backtest",
         }
     }
 
@@ -114,15 +102,13 @@ impl Subcommand {
             | Self::Stop
             | Self::Init
             | Self::InstallDriver
-            | Self::Compare
             | Self::ClassifyDiff
             | Self::Impact
             | Self::Seed
             | Self::Ci
             | Self::Analyze
-            | Self::Profile
             | Self::Ratchet => true,
-            Self::InternalSeed | Self::InternalBacktest => false,
+            Self::InternalSeed => false,
         }
     }
 }
@@ -142,13 +128,11 @@ Commands:
   stop           Shut down the running workspace daemon
   init           Initialize workspace carnage config and sans-IO clippy.toml
   install-driver Install nightly carnage-driver (15-30 ms RAM checks + call graph)
-  compare        Benchmark cargo vs carnage side-by-side on this workspace
   classify-diff  Classify git diff blast_radius as `isolated` or `pub-interface`
   impact         Compute fail-closed file/symbol impact (`--explain`, `--json`, `--format=git-mq`)
   seed           Restore or save immutable Registry-Only CoW Seed (`restore` | `save`)
   ci             Fail-closed diff-scoped CI runner (`plan` | `run`)
   analyze        Report workspace findings (--card, --json) or list core crates (--core-crates)
-  profile        Sample a workload, rank >=5% hot crates, optionally --apply [--prune]
   ratchet        Rank hotspots, lock/tighten .carnage/ratchet.txt (--init, --update [--unlock], --check [--categories <csv>])";
 
 fn strip_ansi(s: &str) -> String {
@@ -1000,20 +984,17 @@ mod tests {
 
     #[test]
     fn destructive_flags_are_opt_in() {
-        for (cmd, flag) in [("profile", "--prune"), ("ratchet", "--unlock")] {
-            for enabled in [false, true] {
-                let mut args = vec!["carnage".into(), cmd.into()];
-                if enabled {
-                    args.push(flag.into());
-                }
-                let ParsedCli::Command(opts) =
-                    parse_cli_args(&args, PathBuf::new(), false).unwrap()
-                else {
-                    panic!()
-                };
-                assert_eq!(opts.prune, enabled && cmd == "profile");
-                assert_eq!(opts.unlock, enabled && cmd == "ratchet");
+        for enabled in [false, true] {
+            let mut args = vec!["carnage".into(), "ratchet".into()];
+            if enabled {
+                args.push("--unlock".into());
             }
+            let ParsedCli::Command(opts) =
+                parse_cli_args(&args, PathBuf::new(), false).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(opts.unlock, enabled);
         }
     }
 

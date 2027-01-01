@@ -80,10 +80,8 @@ escape crates/carnage/src/app.rs::ensure_daemon::allow
 escape crates/carnage/src/daemon.rs::current_binary_id::allow
 escape crates/carnage/src/daemon/scope.rs::allow
 escape crates/carnage/src/driver_client.rs::spawn_checked::allow
-file_budget crates/carnage-lint/src/analyze.rs::64KiB
 live crates/carnage/src/app.rs::ensure_daemon::prod_sleep_in_loop
 live crates/carnage/src/app.rs::run::spawn_in_loop
-monolith crates/carnage-lint/src/analyze.rs
 panic crates/carnage/src/bin/stress.rs::generate_workspace
 panic crates/carnage/src/bin/stress.rs::main
 panic crates/carnage/src/bin/stress.rs::percentile_ms
@@ -97,8 +95,6 @@ panic examples/src/derive_json.rs::record
 perf crates/carnage-lint/src/analyze.rs::audit_build_config::alloc_in_loop
 perf crates/carnage-lint/src/analyze.rs::ratchet_keys::alloc_in_loop
 perf crates/carnage-lint/src/analyze.rs::run_analyze_with_host::alloc_in_loop
-perf crates/carnage-lint/src/profile.rs::format_profile_card::alloc_in_loop
-perf crates/carnage-lint/src/profile.rs::match_symbol_to_crate::alloc_in_loop
 perf crates/carnage-lint/src/promises.rs::audit_workspace_promises::alloc_in_loop
 perf crates/carnage-lint/src/promises.rs::labels::alloc_in_loop
 perf crates/carnage-lint/src/ratchet.rs::evaluate_ratchet_with_locks::alloc_in_loop
