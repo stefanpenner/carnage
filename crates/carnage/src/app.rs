@@ -254,7 +254,10 @@ pub fn run() -> ExitCode {
             Ok(report) => {
                 if core_crates {
                     if json_out {
-                        println!("{}", serde_json::json!(report.tcb_crates));
+                        println!(
+                            "{}",
+                            serde_json::to_string(&report.tcb_crates).unwrap_or_default()
+                        );
                     } else {
                         for name in report.tcb_crates {
                             println!("{name}");
@@ -276,14 +279,11 @@ pub fn run() -> ExitCode {
         Some(Subcommand::Init) => match init::run_init(&ws_dir, force) {
             Ok(report) => {
                 if json_out {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "created": report.created,
-                            "overwritten": report.overwritten,
-                            "skipped": report.skipped,
-                        })
-                    );
+                    let mut m = serde_json::Map::new();
+                    m.insert("created".into(), serde_json::to_value(&report.created).unwrap_or_default());
+                    m.insert("overwritten".into(), serde_json::to_value(&report.overwritten).unwrap_or_default());
+                    m.insert("skipped".into(), serde_json::to_value(&report.skipped).unwrap_or_default());
+                    println!("{}", serde_json::Value::Object(m));
                 } else {
                     for p in &report.created {
                         println!("created:     {}", p.display());
@@ -305,13 +305,10 @@ pub fn run() -> ExitCode {
         Some(Subcommand::InstallDriver) => match driver_client::install_driver() {
             Ok(path) => {
                 if json_out {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "ok": true,
-                            "driver_path": path,
-                        })
-                    );
+                    let mut m = serde_json::Map::new();
+                    m.insert("ok".into(), serde_json::Value::Bool(true));
+                    m.insert("driver_path".into(), serde_json::to_value(&path).unwrap_or_default());
+                    println!("{}", serde_json::Value::Object(m));
                 } else {
                     println!("carnage-driver installed ({})", path.display());
                     println!(
@@ -1025,7 +1022,7 @@ pub fn run() -> ExitCode {
                     .unwrap_or_else(|| driver_client::format_driver_health_status(&health));
                 st.driver_ready &= matches!(health, driver_client::DriverHealth::Ready { .. });
                 if json_out {
-                    let mut info = serde_json::json!(st);
+                    let mut info = serde_json::to_value(&st).unwrap_or(serde_json::Value::Null);
                     info["driver_status"] = driver_hint.into();
                     if info["daemon_log_path"].is_null() {
                         info["daemon_log_path"] =
@@ -1051,15 +1048,15 @@ pub fn run() -> ExitCode {
                 &driver_client::probe_driver_health(&ws_dir),
             );
             if json_out {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "daemon_running": false,
-                        "driver_ready": false,
-                        "driver_status": driver_hint,
-                        "daemon_log_path": fallback_log_path.display().to_string(),
-                    })
+                let mut m = serde_json::Map::new();
+                m.insert("daemon_running".into(), serde_json::Value::Bool(false));
+                m.insert("driver_ready".into(), serde_json::Value::Bool(false));
+                m.insert("driver_status".into(), serde_json::Value::String(driver_hint));
+                m.insert(
+                    "daemon_log_path".into(),
+                    serde_json::Value::String(fallback_log_path.display().to_string()),
                 );
+                println!("{}", serde_json::Value::Object(m));
                 return ExitCode::SUCCESS;
             }
             match workspace::WorkspaceState::load_cached(&ws_dir) {

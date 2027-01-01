@@ -127,7 +127,7 @@ pub(crate) fn cfg_meta_requires_test(meta: &Meta) -> bool {
         return false;
     };
     let Ok(parts) =
-        list.parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+        list.parse_args_with(syn::punctuated::Punctuated::<Meta, syn::token::Comma>::parse_terminated)
     else {
         return false;
     };
@@ -162,7 +162,7 @@ fn cfg_meta_mentions_os(meta: &Meta) -> bool {
                 .get_ident()
                 .is_some_and(|id| matches!(unraw(id).as_str(), "all" | "any" | "not"))
                 && let Ok(parts) = list.parse_args_with(
-                    syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+                    syn::punctuated::Punctuated::<Meta, syn::token::Comma>::parse_terminated,
                 )
             {
                 return parts.iter().any(cfg_meta_mentions_os);
@@ -183,7 +183,7 @@ fn attr_mentions_os_cfg(attr: &Attribute) -> bool {
     }
     if name == "cfg_attr" {
         let Ok(parts) = attr.parse_args_with(
-            syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+            syn::punctuated::Punctuated::<Meta, syn::token::Comma>::parse_terminated,
         ) else {
             return false;
         };
@@ -1027,13 +1027,13 @@ pub(crate) fn attr_escapes_policy_lint(attr: &Attribute) -> bool {
     if attr.path().is_ident("allow") || attr.path().is_ident("expect") {
         return attr
             .parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                syn::punctuated::Punctuated::<syn::Meta, syn::token::Comma>::parse_terminated,
             )
             .is_ok_and(|entries| entries.iter().any(policy_lint));
     }
     if attr.path().is_ident("cfg_attr") {
         let Ok(entries) = attr.parse_args_with(
-            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            syn::punctuated::Punctuated::<syn::Meta, syn::token::Comma>::parse_terminated,
         ) else {
             return false;
         };
@@ -1051,7 +1051,7 @@ pub(crate) fn attr_escapes_policy_lint(attr: &Attribute) -> bool {
             (list.path.is_ident("allow") || list.path.is_ident("expect"))
                 && list
                     .parse_args_with(
-                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                        syn::punctuated::Punctuated::<syn::Meta, syn::token::Comma>::parse_terminated,
                     )
                     .is_ok_and(|inner| inner.iter().any(policy_lint))
         });

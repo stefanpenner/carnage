@@ -153,6 +153,10 @@ pub struct ImpactPlan {
     pub skipped_tests: Vec<TestEntry>,
 }
 
+fn canon_ident(s: &str) -> String {
+    s.strip_prefix("r#").unwrap_or(s).to_string()
+}
+
 struct CalleeCollector {
     callees: BTreeSet<String>,
 }
@@ -161,26 +165,26 @@ impl<'ast> Visit<'ast> for CalleeCollector {
     fn visit_expr_call(&mut self, node: &'ast ExprCall) {
         if let syn::Expr::Path(ep) = node.func.as_ref()
             && let Some(seg) = ep.path.segments.last() {
-                self.callees.insert(seg.ident.to_string());
+                self.callees.insert(canon_ident(&seg.ident.to_string()));
             }
         syn::visit::visit_expr_call(self, node);
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
-        self.callees.insert(node.method.to_string());
+        self.callees.insert(canon_ident(&node.method.to_string()));
         syn::visit::visit_expr_method_call(self, node);
     }
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
         if let Some(seg) = node.path.segments.last() {
-            self.callees.insert(seg.ident.to_string());
+            self.callees.insert(canon_ident(&seg.ident.to_string()));
         }
         syn::visit::visit_expr_path(self, node);
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
         if let Some(seg) = node.path.segments.last() {
-            self.callees.insert(seg.ident.to_string());
+            self.callees.insert(canon_ident(&seg.ident.to_string()));
         }
         collect_idents_from_tokens(node.tokens.clone(), &mut self.callees);
         syn::visit::visit_macro(self, node);
@@ -191,7 +195,7 @@ fn collect_idents_from_tokens(stream: proc_macro2::TokenStream, out: &mut BTreeS
     for tt in stream {
         match tt {
             proc_macro2::TokenTree::Ident(id) => {
-                out.insert(id.to_string());
+                out.insert(canon_ident(&id.to_string()));
             }
             proc_macro2::TokenTree::Group(g) => {
                 collect_idents_from_tokens(g.stream(), out);
@@ -227,8 +231,8 @@ fn collect_use_renames(tree: &UseTree, out: &mut BTreeMap<String, BTreeSet<Strin
     match tree {
         UseTree::Path(p) => collect_use_renames(&p.tree, out),
         UseTree::Rename(r) => {
-            let orig = r.ident.to_string();
-            let alias = r.rename.to_string();
+            let orig = canon_ident(&r.ident.to_string());
+            let alias = canon_ident(&r.rename.to_string());
             if alias != "_" && orig != "self" && alias != orig {
                 out.entry(alias).or_default().insert(orig);
             }
@@ -405,17 +409,20 @@ impl GraphCollector<'_> {
         for item in items {
             match item {
                 Item::Fn(f) => {
-                    let name = f.sig.ident.to_string();
-                    let qual = self.target.qualified(self.crate_name, mod_prefix, &name);
-                    let edge_key = self.target.edge_key(self.crate_name, mod_prefix, &name);
+                    let raw_name = f.sig.ident.to_string();
+                    let name = canon_ident(&raw_name);
+                    let is_test = is_test_fn(f);
+                    let key_name = if is_test { &raw_name } else { &name };
+                    let qual = self.target.qualified(self.crate_name, mod_prefix, &raw_name);
+                    let edge_key = self.target.edge_key(self.crate_name, mod_prefix, key_name);
                     let mut col = CalleeCollector { callees: BTreeSet::new() };
                     col.visit_block(&f.block);
                     expand_aliases_in_set(&mut col.callees, self.aliases);
                     for callee in col.callees {
                         self.reverse_edges.entry(callee).or_default().insert(edge_key.clone());
                     }
-                    if self.record_tests && is_test_fn(f) {
-                        let test_name = if mod_prefix.is_empty() { name } else { format!("{mod_prefix}::{name}") };
+                    if self.record_tests && is_test {
+                        let test_name = if mod_prefix.is_empty() { raw_name } else { format!("{mod_prefix}::{raw_name}") };
                         self.tests.push(TestEntry {
                             crate_name: self.crate_name.to_string(),
                             test_name,
@@ -427,7 +434,7 @@ impl GraphCollector<'_> {
                 Item::Impl(ItemImpl { items: impl_items, .. }) => {
                     for ii in impl_items {
                         if let syn::ImplItem::Fn(m) = ii {
-                            let edge_key = self.target.edge_key(self.crate_name, "", &m.sig.ident.to_string());
+                            let edge_key = self.target.edge_key(self.crate_name, "", &canon_ident(&m.sig.ident.to_string()));
                             let mut col = CalleeCollector { callees: BTreeSet::new() };
                             col.visit_block(&m.block);
                             expand_aliases_in_set(&mut col.callees, self.aliases);
@@ -447,7 +454,7 @@ impl GraphCollector<'_> {
                 }
                 Item::Macro(m) => {
                     if let Some(macro_ident) = &m.ident {
-                        let edge_key = self.target.edge_key(self.crate_name, "", &macro_ident.to_string());
+                        let edge_key = self.target.edge_key(self.crate_name, "", &canon_ident(&macro_ident.to_string()));
                         let mut idents = BTreeSet::new();
                         collect_idents_from_tokens(m.mac.tokens.clone(), &mut idents);
                         expand_aliases_in_set(&mut idents, self.aliases);

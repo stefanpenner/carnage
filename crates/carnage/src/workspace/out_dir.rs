@@ -220,7 +220,7 @@ pub fn parse_out_dir_include_suffix(tokens: proc_macro2::TokenStream) -> Option<
     if !is_std_or_bare_macro_path(&em.mac.path, "concat") {
         return None;
     }
-    let parser = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+    let parser = syn::punctuated::Punctuated::<syn::Expr, syn::token::Comma>::parse_terminated;
     let args = syn::parse::Parser::parse2(parser, em.mac.tokens).ok()?;
     let mut iter = args.iter();
     let first = iter.next()?;

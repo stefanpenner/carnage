@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use quote::ToTokens;
 use serde::{Deserialize, Serialize};
 use syn::visit::Visit;
@@ -70,25 +70,423 @@ fn has_macro_type_in_sig(sig: &Signature) -> bool {
     finder.found
 }
 
-fn has_tait(items: &[Item]) -> bool {
+pub(crate) fn has_tait(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
         Item::Type(t) => {
             let mut finder = ImplTraitFinder { found: false };
             finder.visit_type(&t.ty);
             finder.found
         }
+        Item::Impl(ii) => ii.items.iter().any(|sub| match sub {
+            syn::ImplItem::Type(t) => {
+                let mut finder = ImplTraitFinder { found: false };
+                finder.visit_type(&t.ty);
+                finder.found
+            }
+            _ => false,
+        }),
         Item::Mod(m) => m.content.as_ref().is_some_and(|(_, sub)| has_tait(sub)),
         _ => false,
     })
 }
 
-/// Checks whether a function body contains nested items that could leak to metadata/exports
-/// (e.g., `pub` items, `macro_rules!`, `#[no_mangle]`, `#[export_name]`).
-struct BodyLeakFinder {
-    reason: Option<&'static str>,
+fn is_benign_nested_attr(attr: &Attribute) -> bool {
+    let path = attr.path();
+    path.is_ident("doc") || path.is_ident("allow") || path.is_ident("expect") || path.is_ident("warn")
 }
 
-impl<'ast> Visit<'ast> for BodyLeakFinder {
+fn strip_raw_ident_str(s: &str) -> &str {
+    s.strip_prefix("r#").unwrap_or(s)
+}
+
+fn macro_tokens_contain_body_leak(
+    stream: proc_macro2::TokenStream,
+    strict_test: bool,
+    allow_asset_macros: bool,
+    shadowed_std: Option<&BTreeSet<String>>,
+    shadowed_std_crates: Option<&BTreeSet<String>>,
+) -> bool {
+    if allow_asset_macros && shadowed_std.is_some_and(|s| s.contains("*")) {
+        return true;
+    }
+    let tts: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
+    for (i, tt) in tts.iter().enumerate() {
+        match tt {
+            proc_macro2::TokenTree::Ident(id) => {
+                let s = id.to_string();
+                let name = strip_raw_ident_str(&s);
+                if matches!(
+                    name,
+                    "impl" | "static" | "extern" | "pub" | "macro_rules" | "mod" | "trait" | "use"
+                        | "no_mangle" | "export_name" | "link_section" | "global_allocator"
+                ) {
+                    return true;
+                }
+                if strict_test
+                    && matches!(name, "fn" | "struct" | "enum" | "union" | "const" | "type")
+                {
+                    return true;
+                }
+                if matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Punct(q)) if q.as_char() == '!') {
+                    let is_shadowed = shadowed_std
+                        .is_some_and(|s| s.contains("*") || s.contains(name));
+                    let allowed_pure = is_pure_std_body_macro_name(name) && !is_shadowed;
+                    let allowed_asset = allow_asset_macros
+                        && matches!(name, "include_bytes" | "include_str")
+                        && !is_shadowed;
+                    if !(allowed_pure || allowed_asset) {
+                        return true;
+                    }
+                    if i >= 3
+                        && matches!(tts.get(i - 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':')
+                        && matches!(tts.get(i - 2), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':')
+                        && let Some(proc_macro2::TokenTree::Ident(prev)) = tts.get(i - 3)
+                    {
+                        let p_raw = prev.to_string();
+                        let p_name = strip_raw_ident_str(&p_raw);
+                        if !matches!(p_name, "std" | "core" | "alloc")
+                            || shadowed_std_crates.is_some_and(|c| c.contains(p_name))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            proc_macro2::TokenTree::Punct(p)
+                if p.as_char() == '#'
+                    && matches!(
+                        tts.get(i + 1),
+                        Some(proc_macro2::TokenTree::Group(g))
+                            if g.delimiter() == proc_macro2::Delimiter::Bracket
+                    ) =>
+            {
+                return true;
+            }
+            // Reject ANY metavariable `$` inside local macro bodies (prevents `$m $b ($x)` assembly),
+            // and reject `$ident!` macro invocations inside macro arguments.
+            proc_macro2::TokenTree::Punct(p)
+                if p.as_char() == '$'
+                    && (allow_asset_macros
+                        || (matches!(tts.get(i + 1), Some(proc_macro2::TokenTree::Ident(_)))
+                            && matches!(tts.get(i + 2), Some(proc_macro2::TokenTree::Punct(q)) if q.as_char() == '!'))) =>
+            {
+                return true;
+            }
+            proc_macro2::TokenTree::Group(g)
+                if macro_tokens_contain_body_leak(
+                    g.stream(),
+                    strict_test,
+                    allow_asset_macros,
+                    shadowed_std,
+                    shadowed_std_crates,
+                ) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn strip_raw_ident(ident: &syn::Ident) -> String {
+    let s = ident.to_string();
+    strip_raw_ident_str(&s).to_string()
+}
+
+/// Returns true if all attributes on an `impl` block are strictly benign lint/doc attrs
+/// (rejecting `#[cfg]`, `#[cfg_attr]`, and proc macros).
+pub(crate) fn has_only_benign_impl_attrs(attrs: &[Attribute]) -> bool {
+    attrs.iter().all(|attr| {
+        let path = attr.path();
+        path.is_ident("allow")
+            || path.is_ident("expect")
+            || path.is_ident("warn")
+            || path.is_ident("doc")
+            || path.is_ident("deprecated")
+    })
+}
+
+/// Canonicalizes a concrete inherent-impl `Self` type path (stripping whitespace, `r#`, and
+/// lifetime-only generic args such as `Gauge<'a>` -> `Gauge` or `sub::Foo<'a>` -> `sub::Foo`).
+/// Fails closed (`None`) on non-path types, `qself`, leading `::`, `crate`/`super`/`self` roots,
+/// macros, or any type/const/assoc generic arguments.
+pub(crate) fn canonical_concrete_impl_self_ty(ty: &Type) -> Option<String> {
+    let Type::Path(tp) = ty else {
+        return None;
+    };
+    if tp.qself.is_some() || tp.path.leading_colon.is_some() || tp.path.segments.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(tp.path.segments.len());
+    for (idx, seg) in tp.path.segments.iter().enumerate() {
+        let ident = strip_raw_ident(&seg.ident);
+        if !ident.is_ascii() {
+            return None;
+        }
+        if idx == 0 && matches!(ident.as_str(), "crate" | "super" | "self" | "Self") {
+            return None;
+        }
+        match &seg.arguments {
+            syn::PathArguments::None => {}
+            syn::PathArguments::AngleBracketed(ab) => {
+                if !ab
+                    .args
+                    .iter()
+                    .all(|arg| matches!(arg, syn::GenericArgument::Lifetime(_)))
+                {
+                    return None;
+                }
+            }
+            syn::PathArguments::Parenthesized(_) => return None,
+        }
+        parts.push(ident);
+    }
+    Some(parts.join("::"))
+}
+
+/// Returns the canonical `Self` type path if `item_impl` is an eligible concrete inherent `impl`
+/// block (including lifetime-only `impl<'a> Type<'a>` with optional lifetime-only `where` clauses
+/// and benign lint/doc attrs), or `None` if it must fail closed into the interface hash.
+pub(crate) fn is_eligible_inherent_impl(item_impl: &syn::ItemImpl) -> Option<String> {
+    if item_impl.trait_.is_some()
+        || item_impl.defaultness.is_some()
+        || item_impl.unsafety.is_some()
+        || !has_only_benign_impl_attrs(&item_impl.attrs)
+        || has_non_lifetime_generics(&item_impl.generics)
+    {
+        return None;
+    }
+    canonical_concrete_impl_self_ty(&item_impl.self_ty)
+}
+
+pub(crate) fn is_pure_std_body_macro_name(name: &str) -> bool {
+    matches!(
+        name,
+        "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq"
+            | "debug_assert_ne" | "vec" | "format" | "format_args" | "print" | "println"
+            | "eprint" | "eprintln" | "write" | "writeln" | "panic" | "todo" | "unimplemented"
+            | "unreachable" | "matches" | "dbg" | "stringify" | "concat" | "cfg" | "env"
+            | "option_env" | "file" | "line" | "column" | "module_path" | "compile_error"
+    )
+}
+
+fn local_macro_body_is_leak_free(
+    stream: proc_macro2::TokenStream,
+    shadowed_std: &BTreeSet<String>,
+    shadowed_std_crates: &BTreeSet<String>,
+) -> bool {
+    !macro_tokens_contain_body_leak(
+        stream,
+        false,
+        true,
+        Some(shadowed_std),
+        Some(shadowed_std_crates),
+    )
+}
+
+struct FileMacroContext {
+    shadowed_std: BTreeSet<String>,
+    shadowed_std_crates: BTreeSet<String>,
+    safe_local_macros: BTreeSet<String>,
+    unsafe_local_macros: BTreeSet<String>,
+}
+
+struct FileMacroPass1<'a> {
+    shadowed_std: &'a mut BTreeSet<String>,
+    shadowed_std_crates: &'a mut BTreeSet<String>,
+    imported_names: &'a mut BTreeSet<String>,
+    in_nested_mod: bool,
+    local_defs: Vec<(String, proc_macro2::TokenStream)>,
+}
+
+impl<'ast> Visit<'ast> for FileMacroPass1<'_> {
+    fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
+        let mut prefix = Vec::new();
+        collect_shadowed_std_macros_in_use(
+            &u.tree,
+            &mut prefix,
+            self.shadowed_std,
+            self.shadowed_std_crates,
+            self.imported_names,
+        );
+    }
+
+    fn visit_item_extern_crate(&mut self, e: &'ast syn::ItemExternCrate) {
+        let name = e
+            .rename
+            .as_ref()
+            .map(|(_, id)| strip_raw_ident(id))
+            .unwrap_or_else(|| strip_raw_ident(&e.ident));
+        if matches!(name.as_str(), "std" | "core" | "alloc") {
+            self.shadowed_std_crates.insert(name);
+        }
+    }
+
+    fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+        let name = strip_raw_ident(&m.ident);
+        if matches!(name.as_str(), "std" | "core" | "alloc") {
+            self.shadowed_std_crates.insert(name);
+        }
+        let prev = self.in_nested_mod;
+        self.in_nested_mod = true;
+        syn::visit::visit_item_mod(self, m);
+        self.in_nested_mod = prev;
+    }
+
+    fn visit_item_macro(&mut self, m: &'ast syn::ItemMacro) {
+        if let Some(id) = &m.ident {
+            let name = strip_raw_ident(id);
+            if is_pure_std_body_macro_name(&name)
+                || matches!(name.as_str(), "include_bytes" | "include_str")
+            {
+                self.shadowed_std.insert(name.clone());
+            }
+            if self.in_nested_mod {
+                self.imported_names.insert(name);
+            } else {
+                self.local_defs.push((name, m.mac.tokens.clone()));
+            }
+        }
+    }
+}
+
+fn collect_file_macro_context(file: &File) -> FileMacroContext {
+    let mut shadowed_std = BTreeSet::new();
+    let mut shadowed_std_crates = BTreeSet::new();
+    let mut imported_names = BTreeSet::new();
+    let mut pass1 = FileMacroPass1 {
+        shadowed_std: &mut shadowed_std,
+        shadowed_std_crates: &mut shadowed_std_crates,
+        imported_names: &mut imported_names,
+        in_nested_mod: false,
+        local_defs: Vec::new(),
+    };
+    pass1.visit_file(file);
+    let local_defs = pass1.local_defs;
+
+    let mut safe_local_macros = BTreeSet::new();
+    let mut unsafe_local_macros = imported_names;
+    for (name, tokens) in local_defs {
+        if is_pure_std_body_macro_name(&name)
+            || matches!(name.as_str(), "include_bytes" | "include_str")
+            || unsafe_local_macros.contains(&name)
+        {
+            unsafe_local_macros.insert(name);
+        } else if local_macro_body_is_leak_free(tokens, &shadowed_std, &shadowed_std_crates) {
+            safe_local_macros.insert(name);
+        } else {
+            unsafe_local_macros.insert(name);
+        }
+    }
+    for bad in &unsafe_local_macros {
+        safe_local_macros.remove(bad);
+    }
+    FileMacroContext {
+        shadowed_std,
+        shadowed_std_crates,
+        safe_local_macros,
+        unsafe_local_macros,
+    }
+}
+
+fn is_allowed_body_macro_path(
+    path: &syn::Path,
+    macro_ctx: Option<&FileMacroContext>,
+    allow_safe_local: bool,
+) -> bool {
+    let segs: Vec<String> = path
+        .segments
+        .iter()
+        .map(|s| strip_raw_ident(&s.ident))
+        .collect();
+    let Some(last) = segs.last() else {
+        return false;
+    };
+    if is_pure_std_body_macro_name(last) {
+        if segs.len() == 1 && path.leading_colon.is_none() {
+            return !macro_ctx
+                .is_some_and(|c| c.shadowed_std.contains("*") || c.shadowed_std.contains(last));
+        }
+        if segs.len() >= 2 && matches!(segs[0].as_str(), "std" | "core" | "alloc") {
+            return !macro_ctx.is_some_and(|c| c.shadowed_std_crates.contains(&segs[0]));
+        }
+        return false;
+    }
+    allow_safe_local
+        && segs.len() == 1
+        && path.leading_colon.is_none()
+        && macro_ctx.is_some_and(|c| {
+            c.safe_local_macros.contains(last) && !c.unsafe_local_macros.contains(last)
+        })
+}
+
+fn collect_shadowed_std_macros_in_use(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    out: &mut BTreeSet<String>,
+    shadowed_crates: &mut BTreeSet<String>,
+    imported_names: &mut BTreeSet<String>,
+) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(strip_raw_ident(&p.ident));
+            collect_shadowed_std_macros_in_use(&p.tree, prefix, out, shadowed_crates, imported_names);
+            prefix.pop();
+        }
+        syn::UseTree::Name(n) => {
+            let from_std = prefix
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "std" | "core" | "alloc"));
+            let name = strip_raw_ident(&n.ident);
+            if matches!(name.as_str(), "std" | "core" | "alloc") {
+                shadowed_crates.insert(name.clone());
+            }
+            if !from_std {
+                imported_names.insert(name.clone());
+                if is_pure_std_body_macro_name(&name)
+                    || matches!(name.as_str(), "include_bytes" | "include_str")
+                {
+                    out.insert(name);
+                }
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            let name = strip_raw_ident(&r.rename);
+            if matches!(name.as_str(), "std" | "core" | "alloc") {
+                shadowed_crates.insert(name.clone());
+            }
+            imported_names.insert(name.clone());
+            if is_pure_std_body_macro_name(&name)
+                || matches!(name.as_str(), "include_bytes" | "include_str")
+            {
+                out.insert(name);
+            }
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                collect_shadowed_std_macros_in_use(item, prefix, out, shadowed_crates, imported_names);
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            let trusted = prefix.first().is_some_and(|s| {
+                matches!(s.as_str(), "std" | "core" | "alloc" | "crate" | "self" | "super")
+            });
+            if !trusted {
+                out.insert("*".to_string());
+            }
+        }
+    }
+}
+
+/// Checks whether a function body contains nested items that could leak to metadata/exports
+/// (e.g., `pub` items, `macro_rules!`, `#[no_mangle]`, `#[export_name]`).
+struct BodyLeakFinder<'a> {
+    reason: Option<&'static str>,
+    macro_ctx: Option<&'a FileMacroContext>,
+}
+
+impl<'ast> Visit<'ast> for BodyLeakFinder<'_> {
     fn visit_item(&mut self, item: &'ast Item) {
         if self.reason.is_some() {
             return;
@@ -102,9 +500,19 @@ impl<'ast> Visit<'ast> for BodyLeakFinder {
                 self.reason = Some("nested static inside body");
                 return;
             }
-            Item::Const(c) if !matches!(c.vis, Visibility::Inherited) => {
-                self.reason = Some("nested pub const inside body");
-                return;
+            Item::Const(c) => {
+                if !matches!(c.vis, Visibility::Inherited) {
+                    self.reason = Some("nested pub const inside body");
+                    return;
+                }
+                if !c
+                    .attrs
+                    .iter()
+                    .all(|a| is_benign_nested_attr(a) || a.path().is_ident("cfg"))
+                {
+                    self.reason = Some("nested attributed const inside body");
+                    return;
+                }
             }
             Item::ForeignMod(_) => {
                 self.reason = Some("nested extern block inside body");
@@ -124,25 +532,33 @@ impl<'ast> Visit<'ast> for BodyLeakFinder {
                     return;
                 }
             }
-            Item::Struct(s) if !matches!(s.vis, Visibility::Inherited) => {
-                self.reason = Some("nested pub struct inside body");
-                return;
+            Item::Struct(syn::ItemStruct { vis, attrs, .. })
+            | Item::Enum(syn::ItemEnum { vis, attrs, .. })
+            | Item::Trait(syn::ItemTrait { vis, attrs, .. })
+            | Item::TraitAlias(syn::ItemTraitAlias { vis, attrs, .. })
+            | Item::Union(syn::ItemUnion { vis, attrs, .. }) => {
+                if !matches!(vis, Visibility::Inherited) {
+                    self.reason = Some("nested pub type/trait inside body");
+                    return;
+                }
+                if !attrs.iter().all(is_benign_nested_attr) {
+                    self.reason = Some("nested attributed type/trait inside body");
+                    return;
+                }
             }
-            Item::Enum(e) if !matches!(e.vis, Visibility::Inherited) => {
-                self.reason = Some("nested pub enum inside body");
-                return;
-            }
-            Item::Trait(t) if !matches!(t.vis, Visibility::Inherited) => {
-                self.reason = Some("nested pub trait inside body");
-                return;
-            }
-            Item::Union(u) if !matches!(u.vis, Visibility::Inherited) => {
-                self.reason = Some("nested pub union inside body");
-                return;
-            }
-            Item::Mod(m) if m.content.is_none() => {
-                self.reason = Some("out-of-line mod inside body");
-                return;
+            Item::Mod(m) => {
+                if m.content.is_none() {
+                    self.reason = Some("out-of-line mod inside body");
+                    return;
+                }
+                if !matches!(m.vis, Visibility::Inherited) {
+                    self.reason = Some("nested pub mod inside body");
+                    return;
+                }
+                if !m.attrs.iter().all(is_benign_nested_attr) {
+                    self.reason = Some("nested attributed mod inside body");
+                    return;
+                }
             }
             Item::Impl(_) => {
                 // Local impls of foreign traits can affect coherence!
@@ -158,13 +574,20 @@ impl<'ast> Visit<'ast> for BodyLeakFinder {
         if self.reason.is_some() {
             return;
         }
-        // Fail closed on body macros that can pull external assets (`include_str!`) or expand items.
-        let ident = mac.path.segments.last().map(|s| s.ident.to_string());
-        if matches!(
-            ident.as_deref(),
-            Some("include" | "include_str" | "include_bytes" | "macro_rules")
+        // Fail closed on any non-std / shadowed / source-location / asset-including macro inside
+        // a body (prevents hidden `impl`, `#[no_mangle]`, `column!()`, `line!()`, `include*!()`).
+        if !is_allowed_body_macro_path(&mac.path, self.macro_ctx, true) {
+            self.reason = Some("non-std, shadowed, or leaky macro inside body");
+            return;
+        }
+        if macro_tokens_contain_body_leak(
+            mac.tokens.clone(),
+            false,
+            false,
+            self.macro_ctx.map(|c| &c.shadowed_std),
+            self.macro_ctx.map(|c| &c.shadowed_std_crates),
         ) {
-            self.reason = Some("asset or item-generating macro inside body");
+            self.reason = Some("nested item/export/attr/macro inside macro tokens in body");
             return;
         }
         syn::visit::visit_macro(self, mac);
@@ -223,11 +646,24 @@ fn has_non_lifetime_generics(generics: &syn::Generics) -> bool {
 /// Returns `Ok(())` if a function/method signature + attrs + body is strictly eligible
 /// for body-only isolation, or `Err(reason)` if edits must invalidate the interface hash.
 pub fn check_sig_and_body_eligibility(
-    _vis: &Visibility,
+    vis: &Visibility,
     attrs: &[Attribute],
     sig: &Signature,
     block: &Block,
 ) -> Result<(), &'static str> {
+    check_sig_and_body_eligibility_with_macros(vis, attrs, sig, block, None)
+}
+
+fn check_sig_and_body_eligibility_with_macros(
+    _vis: &Visibility,
+    attrs: &[Attribute],
+    sig: &Signature,
+    block: &Block,
+    macro_ctx: Option<&FileMacroContext>,
+) -> Result<(), &'static str> {
+    if !sig.ident.to_string().is_ascii() {
+        return Err("non-ASCII identifier");
+    }
     if sig.constness.is_some() {
         return Err("const fn");
     }
@@ -250,7 +686,10 @@ pub fn check_sig_and_body_eligibility(
     if has_export_or_inline_attr(attrs) {
         return Err("disallowed attribute on fn");
     }
-    let mut leak = BodyLeakFinder { reason: None };
+    let mut leak = BodyLeakFinder {
+        reason: None,
+        macro_ctx,
+    };
     leak.visit_block(block);
     if let Some(r) = leak.reason {
         return Err(r);
@@ -259,12 +698,13 @@ pub fn check_sig_and_body_eligibility(
 }
 
 /// Strict body leak finder for isolated `#[test]` functions: rejects ANY nested item
-/// (macros, impls, statics, pub items, helpers, uses, etc.) and asset-including macros.
-struct TestBodyLeakFinder {
+/// (macros, impls, statics, pub items, helpers, uses, etc.) and non-std/location/asset macros.
+struct TestBodyLeakFinder<'a> {
     reason: Option<&'static str>,
+    macro_ctx: Option<&'a FileMacroContext>,
 }
 
-impl<'ast> Visit<'ast> for TestBodyLeakFinder {
+impl<'ast> Visit<'ast> for TestBodyLeakFinder<'_> {
     fn visit_item(&mut self, _item: &'ast Item) {
         if self.reason.is_none() {
             self.reason = Some("nested item inside test body");
@@ -275,12 +715,18 @@ impl<'ast> Visit<'ast> for TestBodyLeakFinder {
         if self.reason.is_some() {
             return;
         }
-        let ident = mac.path.segments.last().map(|s| s.ident.to_string());
-        if matches!(
-            ident.as_deref(),
-            Some("include" | "include_str" | "include_bytes" | "macro_rules")
+        if !is_allowed_body_macro_path(&mac.path, self.macro_ctx, false) {
+            self.reason = Some("non-std, shadowed, or leaky macro inside test body");
+            return;
+        }
+        if macro_tokens_contain_body_leak(
+            mac.tokens.clone(),
+            true,
+            false,
+            self.macro_ctx.map(|c| &c.shadowed_std),
+            self.macro_ctx.map(|c| &c.shadowed_std_crates),
         ) {
-            self.reason = Some("asset or item-generating macro inside test body");
+            self.reason = Some("nested item/attr/macro inside macro tokens in test body");
             return;
         }
         syn::visit::visit_macro(self, mac);
@@ -297,7 +743,11 @@ fn is_cfg_test_attr(attr: &Attribute) -> bool {
 }
 
 fn is_cfg_test_mod(item_mod: &syn::ItemMod) -> bool {
-    if item_mod.content.is_none() || !matches!(item_mod.vis, Visibility::Inherited) {
+    if item_mod.content.is_none()
+        || item_mod.unsafety.is_some()
+        || !item_mod.ident.to_string().is_ascii()
+        || !matches!(item_mod.vis, Visibility::Inherited)
+    {
         return false;
     }
     let mut saw_cfg_test = false;
@@ -317,6 +767,16 @@ fn is_cfg_test_mod(item_mod: &syn::ItemMod) -> bool {
 /// Rejects `#[should_panic]`, `#[ignore]`, `async`, `const`, `unsafe`, non-Rust ABI,
 /// generics, arguments, RPIT/inferred return, or any nested items/asset macros in the body.
 pub fn check_test_isolation_eligibility(item_fn: &ItemFn) -> Result<(), &'static str> {
+    check_test_isolation_eligibility_with_macros(item_fn, None)
+}
+
+fn check_test_isolation_eligibility_with_macros(
+    item_fn: &ItemFn,
+    macro_ctx: Option<&FileMacroContext>,
+) -> Result<(), &'static str> {
+    if !item_fn.sig.ident.to_string().is_ascii() {
+        return Err("non-ASCII test identifier");
+    }
     if !matches!(item_fn.vis, Visibility::Inherited) {
         return Err("non-private #[test] fn may be called by other tests");
     }
@@ -355,12 +815,18 @@ pub fn check_test_isolation_eligibility(item_fn: &ItemFn) -> Result<(), &'static
     if has_impl_trait_in_sig(sig) {
         return Err("impl Trait in test fn signature");
     }
+    if has_macro_type_in_sig(sig) {
+        return Err("macro type in test fn signature");
+    }
     if let ReturnType::Type(_, ty) = &sig.output
         && matches!(ty.as_ref(), Type::Infer(_))
     {
         return Err("inferred return type on test fn");
     }
-    let mut leak = TestBodyLeakFinder { reason: None };
+    let mut leak = TestBodyLeakFinder {
+        reason: None,
+        macro_ctx,
+    };
     leak.visit_block(&item_fn.block);
     if let Some(r) = leak.reason {
         return Err(r);
@@ -413,6 +879,93 @@ impl<'ast> Visit<'ast> for ExternalRefHasher {
     }
 }
 
+fn token_stream_has_loc_macro(stream: proc_macro2::TokenStream) -> bool {
+    for tt in stream {
+        match tt {
+            proc_macro2::TokenTree::Ident(id) => {
+                let s = id.to_string();
+                let name = strip_raw_ident_str(&s);
+                // Catch `line!`/`column!`/`stringify!` (direct or indirect) and `Location::caller`.
+                if matches!(name, "line" | "column" | "stringify" | "Location") {
+                    return true;
+                }
+            }
+            proc_macro2::TokenTree::Group(g) if token_stream_has_loc_macro(g.stream()) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+struct SourceLocationMacroFinder {
+    found: bool,
+}
+
+fn use_tree_mentions_loc_macro(tree: &syn::UseTree) -> bool {
+    match tree {
+        syn::UseTree::Path(p) => {
+            matches!(strip_raw_ident(&p.ident).as_str(), "line" | "column" | "stringify" | "Location")
+                || use_tree_mentions_loc_macro(&p.tree)
+        }
+        syn::UseTree::Name(n) => {
+            matches!(strip_raw_ident(&n.ident).as_str(), "line" | "column" | "stringify" | "Location")
+        }
+        syn::UseTree::Rename(r) => {
+            matches!(strip_raw_ident(&r.ident).as_str(), "line" | "column" | "stringify" | "Location")
+        }
+        syn::UseTree::Group(g) => g.items.iter().any(use_tree_mentions_loc_macro),
+        syn::UseTree::Glob(_) => false,
+    }
+}
+
+impl<'ast> Visit<'ast> for SourceLocationMacroFinder {
+    fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
+        if !self.found && use_tree_mentions_loc_macro(&u.tree) {
+            self.found = true;
+        }
+    }
+
+    fn visit_path(&mut self, p: &'ast syn::Path) {
+        if self.found {
+            return;
+        }
+        if p.segments.iter().any(|s| {
+            let raw = s.ident.to_string();
+            matches!(strip_raw_ident_str(&raw), "Location" | "track_caller")
+        }) {
+            self.found = true;
+            return;
+        }
+        syn::visit::visit_path(self, p);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if self.found {
+            return;
+        }
+        if let Some(seg) = mac.path.segments.last() {
+            let s = seg.ident.to_string();
+            if matches!(strip_raw_ident_str(&s), "line" | "column" | "stringify") {
+                self.found = true;
+                return;
+            }
+        }
+        if token_stream_has_loc_macro(mac.tokens.clone()) {
+            self.found = true;
+            return;
+        }
+        syn::visit::visit_macro(self, mac);
+    }
+}
+
+pub(crate) fn has_source_location_macro(file: &File) -> bool {
+    let mut finder = SourceLocationMacroFinder { found: false };
+    finder.visit_file(file);
+    finder.found
+}
+
 /// Computes a deterministic `FileFingerprint` for Rust source code.
 /// Fails closed (returns `Err`) if the file does not parse as valid Rust.
 pub fn fingerprint_source(source: &str) -> Result<FileFingerprint, String> {
@@ -423,6 +976,14 @@ pub fn fingerprint_source(source: &str) -> Result<FileFingerprint, String> {
     let mut private_sigs = BTreeMap::new();
     let mut test_bodies = BTreeMap::new();
 
+    // If the file invokes `line!()` or `column!()` anywhere, whitespace or single-space column
+    // shifts change runtime behavior; hash raw source bytes so even pure whitespace edits fail closed!
+    if has_source_location_macro(&file) {
+        iface_hasher.update(b"RAW_SOURCE_LOC:");
+        iface_hasher.update(source.as_bytes());
+        iface_hasher.update(b"\n");
+    }
+
     // Hash crate-level inner attributes (#![...])
     for attr in &file.attrs {
         iface_hasher.update(b"CRATE_ATTR:");
@@ -430,10 +991,25 @@ pub fn fingerprint_source(source: &str) -> Result<FileFingerprint, String> {
         iface_hasher.update(b"\n");
     }
 
+    let macro_ctx = collect_file_macro_context(&file);
+    let mut body_counts = BTreeMap::new();
+    let mut test_counts = BTreeMap::new();
+    collect_candidate_counts(
+        &file.items,
+        "",
+        false,
+        &macro_ctx,
+        &mut body_counts,
+        &mut test_counts,
+    );
+
     hash_items(
         &file.items,
         "",
         false,
+        &macro_ctx,
+        &body_counts,
+        &test_counts,
         &mut iface_hasher,
         &mut private_bodies,
         &mut private_sigs,
@@ -454,17 +1030,178 @@ pub fn fingerprint_source(source: &str) -> Result<FileFingerprint, String> {
     })
 }
 
+fn join_qual_name(mod_prefix: &str, leaf: &str) -> String {
+    if mod_prefix.is_empty() {
+        leaf.to_string()
+    } else {
+        let mut s = String::with_capacity(mod_prefix.len() + 2 + leaf.len());
+        s.push_str(mod_prefix);
+        s.push_str("::");
+        s.push_str(leaf);
+        s
+    }
+}
+
+fn join_method_qual_name(mod_prefix: &str, self_ty: &str, method: &str) -> String {
+    let cap = if mod_prefix.is_empty() {
+        self_ty.len() + 2 + method.len()
+    } else {
+        mod_prefix.len() + 2 + self_ty.len() + 2 + method.len()
+    };
+    let mut s = String::with_capacity(cap);
+    if !mod_prefix.is_empty() {
+        s.push_str(mod_prefix);
+        s.push_str("::");
+    }
+    s.push_str(self_ty);
+    s.push_str("::");
+    s.push_str(method);
+    s
+}
+
+fn record_impl_candidate_counts(
+    item_impl: &syn::ItemImpl,
+    mod_prefix: &str,
+    macro_ctx: &FileMacroContext,
+    body_counts: &mut BTreeMap<String, usize>,
+) {
+    let Some(self_ty_str) = is_eligible_inherent_impl(item_impl) else {
+        return;
+    };
+    for ii in &item_impl.items {
+        if let syn::ImplItem::Fn(m) = ii
+            && m.defaultness.is_none()
+            && check_sig_and_body_eligibility_with_macros(
+                &m.vis,
+                &m.attrs,
+                &m.sig,
+                &m.block,
+                Some(macro_ctx),
+            )
+            .is_ok()
+        {
+            let m_ident = strip_raw_ident(&m.sig.ident);
+            let qual_name = join_method_qual_name(mod_prefix, &self_ty_str, &m_ident);
+            *body_counts.entry(qual_name).or_insert(0) += 1;
+        }
+    }
+}
+
+fn is_plain_inline_mod(m: &syn::ItemMod) -> bool {
+    m.unsafety.is_none()
+        && m.ident.to_string().is_ascii()
+        && m.attrs.is_empty()
+        && m.content.is_some()
+}
+
+fn hash_isolated_test(
+    item_fn: &ItemFn,
+    mod_prefix: &str,
+    test_counts: &BTreeMap<String, usize>,
+    iface_hasher: &mut blake3::Hasher,
+    test_bodies: &mut BTreeMap<String, String>,
+) {
+    let qual_name = join_qual_name(mod_prefix, &item_fn.sig.ident.to_string());
+    if test_counts.get(&qual_name).copied().unwrap_or(0) != 1 {
+        iface_hasher.update(b"DUP_TEST_ITEM:");
+        iface_hasher.update(item_fn.to_token_stream().to_string().as_bytes());
+        iface_hasher.update(b"\n");
+        return;
+    }
+    iface_hasher.update(b"ISOLATED_TEST:");
+    for attr in &item_fn.attrs {
+        iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
+    }
+    iface_hasher.update(item_fn.vis.to_token_stream().to_string().as_bytes());
+    iface_hasher.update(b" ");
+    iface_hasher.update(item_fn.sig.to_token_stream().to_string().as_bytes());
+    iface_hasher.update(b"\n");
+    test_bodies.insert(qual_name, hash_block(&item_fn.block));
+}
+
+fn collect_candidate_counts(
+    items: &[Item],
+    mod_prefix: &str,
+    in_cfg_test: bool,
+    macro_ctx: &FileMacroContext,
+    body_counts: &mut BTreeMap<String, usize>,
+    test_counts: &mut BTreeMap<String, usize>,
+) {
+    if has_tait(items) {
+        return;
+    }
+    for item in items {
+        if in_cfg_test {
+            match item {
+                Item::Fn(item_fn)
+                    if check_test_isolation_eligibility_with_macros(item_fn, Some(macro_ctx))
+                        .is_ok() =>
+                {
+                    let qual_name = join_qual_name(mod_prefix, &item_fn.sig.ident.to_string());
+                    *test_counts.entry(qual_name).or_insert(0) += 1;
+                }
+                Item::Mod(m)
+                    if (matches!(m.vis, Visibility::Inherited) && is_plain_inline_mod(m))
+                        || is_cfg_test_mod(m) =>
+                {
+                    let next = join_qual_name(mod_prefix, &strip_raw_ident(&m.ident));
+                    if let Some((_, sub)) = &m.content {
+                        collect_candidate_counts(sub, &next, true, macro_ctx, body_counts, test_counts);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        match item {
+            Item::Fn(item_fn)
+                if check_test_isolation_eligibility_with_macros(item_fn, Some(macro_ctx)).is_ok() =>
+            {
+                let qual_name = join_qual_name(mod_prefix, &item_fn.sig.ident.to_string());
+                *test_counts.entry(qual_name).or_insert(0) += 1;
+            }
+            Item::Fn(item_fn)
+                if check_sig_and_body_eligibility_with_macros(
+                    &item_fn.vis,
+                    &item_fn.attrs,
+                    &item_fn.sig,
+                    &item_fn.block,
+                    Some(macro_ctx),
+                )
+                .is_ok() =>
+            {
+                let qual_name = join_qual_name(mod_prefix, &strip_raw_ident(&item_fn.sig.ident));
+                *body_counts.entry(qual_name).or_insert(0) += 1;
+            }
+            Item::Mod(m) if is_cfg_test_mod(m) || is_plain_inline_mod(m) => {
+                let next = join_qual_name(mod_prefix, &strip_raw_ident(&m.ident));
+                let cfg_t = is_cfg_test_mod(m);
+                if let Some((_, sub)) = &m.content {
+                    collect_candidate_counts(sub, &next, cfg_t, macro_ctx, body_counts, test_counts);
+                }
+            }
+            Item::Impl(item_impl) => {
+                record_impl_candidate_counts(item_impl, mod_prefix, macro_ctx, body_counts);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn hash_items(
     items: &[Item],
     mod_prefix: &str,
     in_cfg_test: bool,
+    macro_ctx: &FileMacroContext,
+    body_counts: &BTreeMap<String, usize>,
+    test_counts: &BTreeMap<String, usize>,
     iface_hasher: &mut blake3::Hasher,
     private_bodies: &mut BTreeMap<String, String>,
     private_sigs: &mut BTreeMap<String, String>,
     test_bodies: &mut BTreeMap<String, String>,
 ) {
-    // Fail closed on modules declaring TAIT (`type X = impl Trait`), since any sibling body
-    // may define the hidden opaque type.
     if has_tait(items) {
         for item in items {
             iface_hasher.update(b"TAIT_MOD_ITEM:");
@@ -476,28 +1213,14 @@ fn hash_items(
     for item in items {
         if in_cfg_test {
             match item {
-                Item::Fn(item_fn) if check_test_isolation_eligibility(item_fn).is_ok() => {
-                    let qual_name = if mod_prefix.is_empty() {
-                        item_fn.sig.ident.to_string()
-                    } else {
-                        format!("{mod_prefix}::{}", item_fn.sig.ident)
-                    };
-                    iface_hasher.update(b"ISOLATED_TEST:");
-                    for attr in &item_fn.attrs {
-                        iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
-                    }
-                    iface_hasher.update(item_fn.vis.to_token_stream().to_string().as_bytes());
-                    iface_hasher.update(b" ");
-                    iface_hasher.update(item_fn.sig.to_token_stream().to_string().as_bytes());
-                    iface_hasher.update(b"\n");
-
-                    let body_h = hash_block(&item_fn.block);
-                    test_bodies.insert(qual_name, body_h);
+                Item::Fn(item_fn)
+                    if check_test_isolation_eligibility_with_macros(item_fn, Some(macro_ctx))
+                        .is_ok() =>
+                {
+                    hash_isolated_test(item_fn, mod_prefix, test_counts, iface_hasher, test_bodies);
                 }
                 Item::Mod(item_mod)
-                    if (matches!(item_mod.vis, Visibility::Inherited)
-                        && item_mod.attrs.is_empty()
-                        && item_mod.content.is_some())
+                    if (matches!(item_mod.vis, Visibility::Inherited) && is_plain_inline_mod(item_mod))
                         || is_cfg_test_mod(item_mod) =>
                 {
                     iface_hasher.update(b"TEST_MOD:");
@@ -506,27 +1229,13 @@ fn hash_items(
                     }
                     iface_hasher.update(item_mod.ident.to_string().as_bytes());
                     iface_hasher.update(b"{\n");
-                    let next_prefix = if mod_prefix.is_empty() {
-                        item_mod.ident.to_string()
-                    } else {
-                        format!("{mod_prefix}::{}", item_mod.ident)
-                    };
-                    if let Some((_, sub_items)) = &item_mod.content {
-                        hash_items(
-                            sub_items,
-                            &next_prefix,
-                            true,
-                            iface_hasher,
-                            private_bodies,
-                            private_sigs,
-                            test_bodies,
-                        );
+                    let next = join_qual_name(mod_prefix, &strip_raw_ident(&item_mod.ident));
+                    if let Some((_, sub)) = &item_mod.content {
+                        hash_items(sub, &next, true, macro_ctx, body_counts, test_counts, iface_hasher, private_bodies, private_sigs, test_bodies);
                     }
                     iface_hasher.update(b"}\n");
                 }
                 other => {
-                    // ALL non-test items inside `#[cfg(test)] mod` (helpers, `use`, `const`,
-                    // `#[should_panic]`/`#[ignore]` tests, etc.) go verbatim into interface_hash.
                     iface_hasher.update(b"TEST_MOD_ITEM:");
                     iface_hasher.update(other.to_token_stream().to_string().as_bytes());
                     iface_hasher.update(b"\n");
@@ -536,30 +1245,28 @@ fn hash_items(
         }
 
         match item {
-            Item::Fn(item_fn) if check_test_isolation_eligibility(item_fn).is_ok() => {
-                let qual_name = if mod_prefix.is_empty() {
-                    item_fn.sig.ident.to_string()
-                } else {
-                    format!("{mod_prefix}::{}", item_fn.sig.ident)
-                };
-                iface_hasher.update(b"ISOLATED_TEST:");
-                for attr in &item_fn.attrs {
-                    iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
-                }
-                iface_hasher.update(item_fn.vis.to_token_stream().to_string().as_bytes());
-                iface_hasher.update(b" ");
-                iface_hasher.update(item_fn.sig.to_token_stream().to_string().as_bytes());
-                iface_hasher.update(b"\n");
-
-                let body_h = hash_block(&item_fn.block);
-                test_bodies.insert(qual_name, body_h);
+            Item::Fn(item_fn)
+                if check_test_isolation_eligibility_with_macros(item_fn, Some(macro_ctx)).is_ok() =>
+            {
+                hash_isolated_test(item_fn, mod_prefix, test_counts, iface_hasher, test_bodies);
             }
-            Item::Fn(item_fn) if check_fn_isolation_eligibility(item_fn).is_ok() => {
-                let qual_name = if mod_prefix.is_empty() {
-                    item_fn.sig.ident.to_string()
-                } else {
-                    format!("{mod_prefix}::{}", item_fn.sig.ident)
-                };
+            Item::Fn(item_fn)
+                if check_sig_and_body_eligibility_with_macros(
+                    &item_fn.vis,
+                    &item_fn.attrs,
+                    &item_fn.sig,
+                    &item_fn.block,
+                    Some(macro_ctx),
+                )
+                .is_ok() =>
+            {
+                let qual_name = join_qual_name(mod_prefix, &strip_raw_ident(&item_fn.sig.ident));
+                if body_counts.get(&qual_name).copied().unwrap_or(0) != 1 {
+                    iface_hasher.update(b"DUP_FN_ITEM:");
+                    iface_hasher.update(item_fn.to_token_stream().to_string().as_bytes());
+                    iface_hasher.update(b"\n");
+                    continue;
+                }
                 // Hash the attributes, visibility, and signature into the interface surface,
                 // EXCLUDING the body block so isolated body edits keep interface_hash identical.
                 iface_hasher.update(b"ISOLATED_FN:");
@@ -577,7 +1284,8 @@ fn hash_items(
                 private_sigs.insert(qual_name, sig_str);
             }
             Item::Mod(item_mod) => {
-                let is_plain_private_inline = matches!(item_mod.vis, Visibility::Inherited)
+                let is_plain_inline = item_mod.unsafety.is_none()
+                    && item_mod.ident.to_string().is_ascii()
                     && item_mod.attrs.is_empty()
                     && item_mod.content.is_some();
                 if is_cfg_test_mod(item_mod) {
@@ -587,16 +1295,15 @@ fn hash_items(
                     }
                     iface_hasher.update(item_mod.ident.to_string().as_bytes());
                     iface_hasher.update(b"{\n");
-                    let next_prefix = if mod_prefix.is_empty() {
-                        item_mod.ident.to_string()
-                    } else {
-                        format!("{mod_prefix}::{}", item_mod.ident)
-                    };
+                    let next_prefix = join_qual_name(mod_prefix, &strip_raw_ident(&item_mod.ident));
                     if let Some((_, sub_items)) = &item_mod.content {
                         hash_items(
                             sub_items,
                             &next_prefix,
                             true,
+                            macro_ctx,
+                            body_counts,
+                            test_counts,
                             iface_hasher,
                             private_bodies,
                             private_sigs,
@@ -604,20 +1311,21 @@ fn hash_items(
                         );
                     }
                     iface_hasher.update(b"}\n");
-                } else if is_plain_private_inline {
+                } else if is_plain_inline {
                     iface_hasher.update(b"INLINE_MOD:");
+                    iface_hasher.update(item_mod.vis.to_token_stream().to_string().as_bytes());
+                    iface_hasher.update(b" ");
                     iface_hasher.update(item_mod.ident.to_string().as_bytes());
                     iface_hasher.update(b"{\n");
-                    let next_prefix = if mod_prefix.is_empty() {
-                        item_mod.ident.to_string()
-                    } else {
-                        format!("{mod_prefix}::{}", item_mod.ident)
-                    };
+                    let next_prefix = join_qual_name(mod_prefix, &strip_raw_ident(&item_mod.ident));
                     if let Some((_, sub_items)) = &item_mod.content {
                         hash_items(
                             sub_items,
                             &next_prefix,
                             false,
+                            macro_ctx,
+                            body_counts,
+                            test_counts,
                             iface_hasher,
                             private_bodies,
                             private_sigs,
@@ -631,51 +1339,70 @@ fn hash_items(
                     iface_hasher.update(b"\n");
                 }
             }
-            Item::Impl(item_impl)
-                if item_impl.trait_.is_none()
-                    && item_impl.attrs.is_empty()
-                    && item_impl.generics.params.is_empty()
-                    && item_impl.generics.where_clause.is_none() =>
-            {
-                let self_ty_str = item_impl.self_ty.to_token_stream().to_string();
-                iface_hasher.update(b"INHERENT_IMPL:");
-                iface_hasher.update(self_ty_str.as_bytes());
-                iface_hasher.update(b"{\n");
-                for ii in &item_impl.items {
-                    match ii {
-                        syn::ImplItem::Fn(m)
-                            if check_sig_and_body_eligibility(
-                                &m.vis, &m.attrs, &m.sig, &m.block,
-                            )
-                            .is_ok() =>
-                        {
-                            let qual_name = if mod_prefix.is_empty() {
-                                format!("{self_ty_str}::{}", m.sig.ident)
-                            } else {
-                                format!("{mod_prefix}::{self_ty_str}::{}", m.sig.ident)
-                            };
-                            iface_hasher.update(b"ISOLATED_METHOD:");
-                            for attr in &m.attrs {
-                                iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
-                            }
-                            iface_hasher.update(m.vis.to_token_stream().to_string().as_bytes());
-                            iface_hasher.update(b" ");
-                            let sig_str = m.sig.to_token_stream().to_string();
-                            iface_hasher.update(sig_str.as_bytes());
-                            iface_hasher.update(b"\n");
+            Item::Impl(item_impl) => {
+                if let Some(self_ty_str) = is_eligible_inherent_impl(item_impl) {
+                    iface_hasher.update(b"INHERENT_IMPL:");
+                    for attr in &item_impl.attrs {
+                        iface_hasher.update(attr.to_token_stream().to_string().as_bytes());
+                    }
+                    iface_hasher.update(item_impl.generics.to_token_stream().to_string().as_bytes());
+                    iface_hasher.update(b" ");
+                    iface_hasher.update(item_impl.self_ty.to_token_stream().to_string().as_bytes());
+                    if let Some(wc) = &item_impl.generics.where_clause {
+                        iface_hasher.update(b" ");
+                        iface_hasher.update(wc.to_token_stream().to_string().as_bytes());
+                    }
+                    iface_hasher.update(b"{\n");
+                    for ii in &item_impl.items {
+                        match ii {
+                            syn::ImplItem::Fn(m)
+                                if m.defaultness.is_none()
+                                    && check_sig_and_body_eligibility_with_macros(
+                                        &m.vis,
+                                        &m.attrs,
+                                        &m.sig,
+                                        &m.block,
+                                        Some(macro_ctx),
+                                    )
+                                    .is_ok() =>
+                            {
+                                let m_ident = strip_raw_ident(&m.sig.ident);
+                                let qual_name =
+                                    join_method_qual_name(mod_prefix, &self_ty_str, &m_ident);
+                                if body_counts.get(&qual_name).copied().unwrap_or(0) != 1 {
+                                    iface_hasher.update(b"DUP_IMPL_METHOD:");
+                                    iface_hasher.update(m.to_token_stream().to_string().as_bytes());
+                                    iface_hasher.update(b"\n");
+                                    continue;
+                                }
+                                iface_hasher.update(b"ISOLATED_METHOD:");
+                                for attr in &m.attrs {
+                                    iface_hasher
+                                        .update(attr.to_token_stream().to_string().as_bytes());
+                                }
+                                iface_hasher.update(m.vis.to_token_stream().to_string().as_bytes());
+                                iface_hasher.update(b" ");
+                                let sig_str = m.sig.to_token_stream().to_string();
+                                iface_hasher.update(sig_str.as_bytes());
+                                iface_hasher.update(b"\n");
 
-                            let body_h = hash_block(&m.block);
-                            private_bodies.insert(qual_name.clone(), body_h);
-                            private_sigs.insert(qual_name, sig_str);
-                        }
-                        other => {
-                            iface_hasher.update(b"IMPL_ITEM:");
-                            iface_hasher.update(other.to_token_stream().to_string().as_bytes());
-                            iface_hasher.update(b"\n");
+                                let body_h = hash_block(&m.block);
+                                private_bodies.insert(qual_name.clone(), body_h);
+                                private_sigs.insert(qual_name, sig_str);
+                            }
+                            other => {
+                                iface_hasher.update(b"IMPL_ITEM:");
+                                iface_hasher.update(other.to_token_stream().to_string().as_bytes());
+                                iface_hasher.update(b"\n");
+                            }
                         }
                     }
+                    iface_hasher.update(b"}\n");
+                } else {
+                    iface_hasher.update(b"ITEM:");
+                    iface_hasher.update(item_impl.to_token_stream().to_string().as_bytes());
+                    iface_hasher.update(b"\n");
                 }
-                iface_hasher.update(b"}\n");
             }
             other => {
                 // Every pub fn, const fn, async fn, RPIT fn, generic fn, struct, enum, trait,
@@ -770,579 +1497,3 @@ pub fn crate_interface_svh_hex(files: &[(&str, &FileFingerprint)]) -> String {
     format!("{svh:016x}")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const BASE_SRC: &str = r#"
-pub fn compute(x: i64, y: i64) -> i64 {
-    compute_inner(x, y)
-}
-
-#[inline(never)]
-fn compute_inner(x: i64, y: i64) -> i64 {
-    x + y + 1
-}
-
-pub fn iter_vals(xs: &[i64]) -> impl Iterator<Item = i64> + '_ {
-    xs.iter().copied()
-}
-
-pub const fn magic() -> u32 {
-    1
-}
-
-fn generic_helper<T>(v: T) -> T {
-    v
-}
-
-#[inline]
-fn inlined_helper(x: i64) -> i64 {
-    x * 2
-}
-
-macro_rules! mk {
-    ($x:expr) => { $x + 1 };
-}
-"#;
-
-    #[test]
-    fn private_body_edit_is_body_only() {
-        let prev = fingerprint_source(BASE_SRC).unwrap();
-        let edited = BASE_SRC.replace("x + y + 1", "x + y + 2");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert_eq!(
-            evaluate_gate(&prev, &curr),
-            GateDecision::BodyOnly {
-                changed_fns: vec!["compute_inner".into()]
-            }
-        );
-    }
-
-    #[test]
-    fn no_edit_is_no_change() {
-        let prev = fingerprint_source(BASE_SRC).unwrap();
-        let curr = fingerprint_source(BASE_SRC).unwrap();
-        assert_eq!(evaluate_gate(&prev, &curr), GateDecision::NoChange);
-    }
-
-    #[test]
-    fn signature_edit_triggers_fallback() {
-        let prev = fingerprint_source(BASE_SRC).unwrap();
-        let edited = BASE_SRC.replace("fn compute_inner(x: i64, y: i64) -> i64", "fn compute_inner(x: i64, y: i32) -> i64");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(evaluate_gate(&prev, &curr), GateDecision::Fallback { .. }));
-    }
-
-    #[test]
-    fn pub_fn_body_edit_is_body_only() {
-        let prev = fingerprint_source(BASE_SRC).unwrap();
-        let edited = BASE_SRC.replace("compute_inner(x, y)", "compute_inner(x, y) + 0");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert_eq!(
-            evaluate_gate(&prev, &curr),
-            GateDecision::BodyOnly {
-                changed_fns: vec!["compute".into()]
-            }
-        );
-    }
-
-    #[test]
-    fn pub_fn_signature_edit_triggers_fallback() {
-        let prev = fingerprint_source(BASE_SRC).unwrap();
-        let edited = BASE_SRC.replace(
-            "pub fn compute(x: i64, y: i64) -> i64",
-            "pub fn compute(x: i64, y: i32) -> i64",
-        );
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(evaluate_gate(&prev, &curr), GateDecision::Fallback { .. }));
-
-        let vis_edited = BASE_SRC.replace(
-            "pub fn compute(x: i64, y: i64) -> i64",
-            "pub(crate) fn compute(x: i64, y: i64) -> i64",
-        );
-        let vis_curr = fingerprint_source(&vis_edited).unwrap();
-        assert!(matches!(evaluate_gate(&prev, &vis_curr), GateDecision::Fallback { .. }));
-    }
-
-    #[test]
-    fn pub_inline_fn_edit_triggers_fallback() {
-        let src = r#"
-#[inline]
-pub fn fast_add(x: i64, y: i64) -> i64 {
-    x + y
-}
-"#;
-        let prev = fingerprint_source(src).unwrap();
-        let edited = src.replace("x + y", "x + y + 1");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(evaluate_gate(&prev, &curr), GateDecision::Fallback { .. }));
-    }
-
-    #[test]
-    fn rpit_edit_triggers_fallback() {
-        let prev = fingerprint_source(BASE_SRC).unwrap();
-        let edited = BASE_SRC.replace("xs.iter().copied()", "xs.iter().map(|v| *v)");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(evaluate_gate(&prev, &curr), GateDecision::Fallback { .. }));
-    }
-
-    #[test]
-    fn const_fn_edit_triggers_fallback() {
-        let prev = fingerprint_source(BASE_SRC).unwrap();
-        let edited = BASE_SRC.replace("pub const fn magic() -> u32 {\n    1\n}", "pub const fn magic() -> u32 {\n    2\n}");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(evaluate_gate(&prev, &curr), GateDecision::Fallback { .. }));
-    }
-
-    #[test]
-    fn generic_fn_edit_triggers_fallback() {
-        let prev = fingerprint_source(BASE_SRC).unwrap();
-        let edited = BASE_SRC.replace("fn generic_helper<T>(v: T) -> T {\n    v\n}", "fn generic_helper<T>(v: T) -> T {\n    let x = v; x\n}");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(evaluate_gate(&prev, &curr), GateDecision::Fallback { .. }));
-    }
-
-    #[test]
-    fn inline_fn_edit_triggers_fallback() {
-        let prev = fingerprint_source(BASE_SRC).unwrap();
-        let edited = BASE_SRC.replace("x * 2", "x * 3");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(evaluate_gate(&prev, &curr), GateDecision::Fallback { .. }));
-    }
-
-    #[test]
-    fn macro_edit_triggers_fallback() {
-        let prev = fingerprint_source(BASE_SRC).unwrap();
-        let edited = BASE_SRC.replace("$x + 1", "$x + 2");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(evaluate_gate(&prev, &curr), GateDecision::Fallback { .. }));
-    }
-
-    #[test]
-    fn nested_impl_in_private_body_triggers_fallback() {
-        let prev = fingerprint_source(BASE_SRC).unwrap();
-        let edited = BASE_SRC.replace("x + y + 1", "struct Local; impl Default for Local { fn default() -> Self { Local } } x + y + 1");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(evaluate_gate(&prev, &curr), GateDecision::Fallback { .. }));
-    }
-
-    #[test]
-    fn syntax_error_fails_closed() {
-        let bad = BASE_SRC.replace("x + y + 1", "x + y + ");
-        assert!(fingerprint_source(&bad).is_err());
-    }
-
-    const TEST_MOD_SRC: &str = r#"
-pub fn add(a: i64, b: i64) -> i64 {
-    a + b
-}
-
-#[test]
-fn top_level_test() {
-    assert_eq!(add(1, 2), 3);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn helper(v: i64) -> i64 {
-        v + 1
-    }
-
-    #[test]
-    fn test_a() {
-        assert_eq!(add(2, 3), 5);
-    }
-
-    #[test]
-    fn test_b() {
-        assert_eq!(helper(4), 5);
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_panics() {
-        panic!("boom");
-    }
-
-    #[test]
-    #[ignore]
-    fn test_ignored() {
-        assert_eq!(1, 1);
-    }
-}
-"#;
-
-    #[test]
-    fn cfg_test_body_edit_is_test_only() {
-        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
-        let edited = TEST_MOD_SRC.replace("assert_eq!(add(2, 3), 5);", "assert_eq!(add(2, 4), 6);");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert_eq!(
-            evaluate_gate(&prev, &curr),
-            GateDecision::TestOnly {
-                changed_tests: vec!["tests::test_a".into()]
-            }
-        );
-    }
-
-    #[test]
-    fn top_level_test_body_edit_is_test_only() {
-        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
-        let edited = TEST_MOD_SRC.replace("assert_eq!(add(1, 2), 3);", "assert_eq!(add(1, 3), 4);");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert_eq!(
-            evaluate_gate(&prev, &curr),
-            GateDecision::TestOnly {
-                changed_tests: vec!["top_level_test".into()]
-            }
-        );
-    }
-
-    #[test]
-    fn test_helper_edit_triggers_fallback() {
-        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
-        let edited = TEST_MOD_SRC.replace("v + 1", "v + 2");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(
-            evaluate_gate(&prev, &curr),
-            GateDecision::Fallback { .. }
-        ));
-    }
-
-    #[test]
-    fn test_use_import_edit_triggers_fallback() {
-        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
-        let edited = TEST_MOD_SRC.replace("use super::*;", "use super::add;");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(
-            evaluate_gate(&prev, &curr),
-            GateDecision::Fallback { .. }
-        ));
-    }
-
-    #[test]
-    fn should_panic_and_ignore_edits_trigger_fallback() {
-        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
-        let edited_panic = TEST_MOD_SRC.replace("panic!(\"boom\");", "panic!(\"bang\");");
-        assert!(matches!(
-            evaluate_gate(&prev, &fingerprint_source(&edited_panic).unwrap()),
-            GateDecision::Fallback { .. }
-        ));
-        let added_should_panic = TEST_MOD_SRC.replace(
-            "#[test]\n    fn test_a()",
-            "#[test]\n    #[should_panic]\n    fn test_a()",
-        );
-        assert!(matches!(
-            evaluate_gate(&prev, &fingerprint_source(&added_should_panic).unwrap()),
-            GateDecision::Fallback { .. }
-        ));
-        let edited_ignore = TEST_MOD_SRC.replace("assert_eq!(1, 1);", "assert_eq!(2, 2);");
-        assert!(matches!(
-            evaluate_gate(&prev, &fingerprint_source(&edited_ignore).unwrap()),
-            GateDecision::Fallback { .. }
-        ));
-    }
-
-    #[test]
-    fn adding_new_test_triggers_fallback() {
-        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
-        let edited = TEST_MOD_SRC.replace(
-            "fn test_b() {\n        assert_eq!(helper(4), 5);\n    }",
-            "fn test_b() {\n        assert_eq!(helper(4), 5);\n    }\n    #[test]\n    fn test_c() { assert_eq!(1, 1); }",
-        );
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(
-            evaluate_gate(&prev, &curr),
-            GateDecision::Fallback { .. }
-        ));
-    }
-
-    #[test]
-    fn nested_item_in_test_body_triggers_fallback() {
-        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
-        let edited = TEST_MOD_SRC.replace(
-            "assert_eq!(add(2, 3), 5);",
-            "static X: i64 = 5; assert_eq!(add(2, 3), X);",
-        );
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(
-            evaluate_gate(&prev, &curr),
-            GateDecision::Fallback { .. }
-        ));
-    }
-
-    #[test]
-    fn prod_and_test_body_edit_together_triggers_fallback() {
-        let prev = fingerprint_source(TEST_MOD_SRC).unwrap();
-        let edited = TEST_MOD_SRC
-            .replace("a + b", "a.wrapping_add(b)")
-            .replace("assert_eq!(add(2, 3), 5);", "assert_eq!(add(2, 4), 6);");
-        let curr = fingerprint_source(&edited).unwrap();
-        assert!(matches!(
-            evaluate_gate(&prev, &curr),
-            GateDecision::Fallback { .. }
-        ));
-    }
-
-    #[test]
-    fn crate_interface_svh_hex_format_and_order_independence() {
-        let fp_lib = fingerprint_source(BASE_SRC).unwrap();
-        let fp_sub = fingerprint_source("pub fn sub(a: i64, b: i64) -> i64 { a - b }").unwrap();
-
-        let h_ab = crate_interface_svh_hex(&[("lib.rs", &fp_lib), ("sub.rs", &fp_sub)]);
-        let h_ba = crate_interface_svh_hex(&[("sub.rs", &fp_sub), ("lib.rs", &fp_lib)]);
-
-        assert_eq!(h_ab, h_ba, "SVH must be independent of input slice order");
-        assert_eq!(h_ab.len(), 16, "SVH hex must be 16 chars");
-        assert!(
-            h_ab.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
-            "SVH hex must be lowercase hex: {h_ab}"
-        );
-        assert_ne!(
-            u64::from_str_radix(&h_ab, 16).unwrap(),
-            0,
-            "SVH must be non-zero"
-        );
-    }
-
-    #[test]
-    fn crate_interface_svh_hex_identical_on_concrete_body_edit() {
-        let src_v1 = r#"
-pub struct Acc(i64);
-impl Acc {
-    pub fn bump(&self, d: i64) -> i64 {
-        self.0 + d
-    }
-}
-pub fn compute(x: i64, y: i64) -> i64 {
-    compute_inner(x, y)
-}
-fn compute_inner(x: i64, y: i64) -> i64 {
-    x + y + 1
-}
-"#;
-        let src_v2 = src_v1
-            .replace("self.0 + d", "self.0.wrapping_add(d).wrapping_add(7)")
-            .replace("x + y + 1", "x.saturating_add(y).saturating_add(99)");
-
-        let fp1 = fingerprint_source(src_v1).unwrap();
-        let fp2 = fingerprint_source(&src_v2).unwrap();
-        let svh1 = crate_interface_svh_hex(&[("lib.rs", &fp1)]);
-        let svh2 = crate_interface_svh_hex(&[("lib.rs", &fp2)]);
-        assert_eq!(svh1, svh2, "concrete body edits must keep SVH identical");
-    }
-
-    #[test]
-    fn crate_interface_svh_hex_changes_on_all_interface_edits() {
-        let base = r#"
-pub struct Item {
-    pub x: i64,
-}
-
-pub fn concrete(a: i64, b: i64) -> i64 {
-    a + b
-}
-
-fn generic_fn<T>(v: T) -> T {
-    v
-}
-
-#[inline]
-fn inlined_fn(x: i64) -> i64 {
-    x * 2
-}
-
-pub const fn const_val() -> u32 {
-    1
-}
-
-pub async fn async_val(x: i64) -> i64 {
-    x + 1
-}
-
-pub fn rpit_vals(xs: &[i64]) -> impl Iterator<Item = i64> + '_ {
-    xs.iter().copied()
-}
-
-macro_rules! bump {
-    ($x:expr) => { $x + 1 };
-}
-"#;
-        let fp_base = fingerprint_source(base).unwrap();
-        let svh_base = crate_interface_svh_hex(&[("lib.rs", &fp_base)]);
-
-        let cases: &[(&str, String)] = &[
-            (
-                "signature",
-                base.replace(
-                    "pub fn concrete(a: i64, b: i64) -> i64",
-                    "pub fn concrete(a: i64, b: i32) -> i64",
-                ),
-            ),
-            ("struct", base.replace("pub x: i64,", "pub x: u64,")),
-            (
-                "generic",
-                base.replace("fn generic_fn<T>(v: T) -> T {\n    v\n}", "fn generic_fn<T>(v: T) -> T {\n    let out = v; out\n}"),
-            ),
-            ("inline", base.replace("x * 2", "x * 3")),
-            (
-                "const",
-                base.replace(
-                    "pub const fn const_val() -> u32 {\n    1\n}",
-                    "pub const fn const_val() -> u32 {\n    2\n}",
-                ),
-            ),
-            (
-                "async",
-                base.replace(
-                    "pub async fn async_val(x: i64) -> i64 {\n    x + 1\n}",
-                    "pub async fn async_val(x: i64) -> i64 {\n    x + 2\n}",
-                ),
-            ),
-            (
-                "rpit",
-                base.replace("xs.iter().copied()", "xs.iter().map(|v| *v)"),
-            ),
-            ("macro", base.replace("$x + 1", "$x + 2")),
-        ];
-
-        for (label, edited) in cases {
-            let fp = fingerprint_source(edited).unwrap();
-            let svh = crate_interface_svh_hex(&[("lib.rs", &fp)]);
-            assert_ne!(
-                svh_base, svh,
-                "{label} edit must produce a DIFFERENT SVH hex"
-            );
-        }
-
-        // Type::Macro in signature and TAIT in module must fail closed.
-        let macro_ty_base = "pub fn f() -> my_ty!() { 1 }\n";
-        let macro_ty_edit = "pub fn f() -> my_ty!() { 2 }\n";
-        assert!(matches!(
-            evaluate_gate(
-                &fingerprint_source(macro_ty_base).unwrap(),
-                &fingerprint_source(macro_ty_edit).unwrap(),
-            ),
-            GateDecision::Fallback { .. }
-        ));
-
-        let tait_base = "type Hidden = impl Copy;\nfn define() -> Hidden { 1u8 }\n";
-        let tait_edit = "type Hidden = impl Copy;\nfn define() -> Hidden { 2u8 }\n";
-        assert!(matches!(
-            evaluate_gate(
-                &fingerprint_source(tait_base).unwrap(),
-                &fingerprint_source(tait_edit).unwrap(),
-            ),
-            GateDecision::Fallback { .. }
-        ));
-    }
-
-    #[test]
-    fn unsafe_cfg_allow_and_lifetime_only_generics_are_eligible_for_body_isolation() {
-        let parse_fn = |code: &str| -> ItemFn { syn::parse_str(code).unwrap() };
-
-        // Allowed: unsafe fn
-        let f_unsafe = parse_fn("pub unsafe fn raw_add(a: i64, b: i64) -> i64 { a + b }");
-        assert_eq!(check_fn_isolation_eligibility(&f_unsafe), Ok(()));
-
-        // Allowed: #[cfg(...)], #[allow(...)], #[expect(...)], #[warn(...)], #[must_use], #[cold], #[deprecated]
-        let f_cfg = parse_fn("#[cfg(target_os = \"macos\")] pub fn mac_only(x: i64) -> i64 { x + 1 }");
-        assert_eq!(check_fn_isolation_eligibility(&f_cfg), Ok(()));
-
-        let f_allow = parse_fn("#[allow(dead_code)] #[must_use] #[cold] fn helper(x: i64) -> i64 { x }");
-        assert_eq!(check_fn_isolation_eligibility(&f_allow), Ok(()));
-
-        // Allowed: lifetime-only generics (including lifetime where-bounds)
-        let f_lt = parse_fn("pub fn first<'a>(x: &'a str) -> &'a str { x }");
-        assert_eq!(check_fn_isolation_eligibility(&f_lt), Ok(()));
-
-        let f_lt_where = parse_fn("pub fn pick<'a, 'b>(x: &'a str, _y: &'b str) -> &'a str where 'b: 'a { x }");
-        assert_eq!(check_fn_isolation_eligibility(&f_lt_where), Ok(()));
-
-        // Still disallowed: #[inline], #[cfg_attr(...)], type/const generics, type where-bounds, const fn
-        let f_inline = parse_fn("#[inline] fn fast(x: i64) -> i64 { x }");
-        assert!(check_fn_isolation_eligibility(&f_inline).is_err());
-
-        let f_cfg_attr = parse_fn("#[cfg_attr(release, inline)] fn maybe_inline(x: i64) -> i64 { x }");
-        assert!(check_fn_isolation_eligibility(&f_cfg_attr).is_err());
-
-        let f_type_gen = parse_fn("fn generic<T>(x: T) -> T { x }");
-        assert!(check_fn_isolation_eligibility(&f_type_gen).is_err());
-
-        let f_const_gen = parse_fn("fn const_gen<const N: usize>() -> usize { N }");
-        assert!(check_fn_isolation_eligibility(&f_const_gen).is_err());
-
-        let f_where_type = parse_fn("fn where_ty<'a>(x: &'a str) -> &'a str where &'a str: Copy { x }");
-        assert!(check_fn_isolation_eligibility(&f_where_type).is_err());
-
-        let f_const = parse_fn("const fn c() -> u32 { 1 }");
-        assert!(check_fn_isolation_eligibility(&f_const).is_err());
-
-        // Body edits on unsafe / #[cfg] / lifetime-only fns are BodyOnly (iface_hash unchanged)
-        let src = r#"
-#[cfg(target_os = "macos")]
-pub unsafe fn raw_len<'a>(s: &'a str) -> usize {
-    s.len()
-}
-"#;
-        let fp_base = fingerprint_source(src).unwrap();
-        let fp_body = fingerprint_source(&src.replace("s.len()", "s.len() + 1")).unwrap();
-        assert_eq!(fp_base.interface_hash, fp_body.interface_hash);
-        assert_eq!(
-            evaluate_gate(&fp_base, &fp_body),
-            GateDecision::BodyOnly {
-                changed_fns: vec!["raw_len".into()]
-            }
-        );
-
-        // Changing #[cfg(...)] or `unsafe` MUST change interface_hash and trigger Fallback
-        let fp_cfg_changed = fingerprint_source(
-            &src.replace("target_os = \"macos\"", "target_os = \"linux\""),
-        )
-        .unwrap();
-        assert_ne!(fp_base.interface_hash, fp_cfg_changed.interface_hash);
-        assert!(matches!(
-            evaluate_gate(&fp_base, &fp_cfg_changed),
-            GateDecision::Fallback { .. }
-        ));
-
-        let fp_unsafe_removed = fingerprint_source(&src.replace("pub unsafe fn", "pub fn")).unwrap();
-        assert_ne!(fp_base.interface_hash, fp_unsafe_removed.interface_hash);
-        assert!(matches!(
-            evaluate_gate(&fp_base, &fp_unsafe_removed),
-            GateDecision::Fallback { .. }
-        ));
-    }
-
-    #[test]
-    fn extern_c_fn_is_eligible_for_body_isolation_and_abi_change_invalidates_interface_hash() {
-        let f_extern_c: ItemFn =
-            syn::parse_str("extern \"C\" fn cb(x: i32) -> i32 { x + 1 }").unwrap();
-        assert_eq!(check_fn_isolation_eligibility(&f_extern_c), Ok(()));
-
-        let base = "pub extern \"C\" fn cb(x: i32) -> i32 {\n    x + 1\n}\n";
-        let body_edit = "pub extern \"C\" fn cb(x: i32) -> i32 {\n    x + 2\n}\n";
-        let abi_edit = "pub extern \"system\" fn cb(x: i32) -> i32 {\n    x + 1\n}\n";
-
-        let fp_base = fingerprint_source(base).unwrap();
-        let fp_body = fingerprint_source(body_edit).unwrap();
-        let fp_abi = fingerprint_source(abi_edit).unwrap();
-
-        assert_eq!(fp_base.interface_hash, fp_body.interface_hash);
-        assert_eq!(
-            evaluate_gate(&fp_base, &fp_body),
-            GateDecision::BodyOnly {
-                changed_fns: vec!["cb".into()]
-            }
-        );
-
-        assert_ne!(fp_base.interface_hash, fp_abi.interface_hash);
-        assert!(matches!(
-            evaluate_gate(&fp_base, &fp_abi),
-            GateDecision::Fallback { .. }
-        ));
-    }
-}

@@ -200,11 +200,15 @@ fn is_test_fn(f: &ItemFn) -> bool {
     })
 }
 
+fn canon_ident(s: &str) -> String {
+    s.strip_prefix("r#").unwrap_or(s).to_string()
+}
+
 fn collect_all_idents(stream: TokenStream, out: &mut BTreeSet<String>) {
     for tt in stream {
         match tt {
             TokenTree::Ident(id) => {
-                out.insert(id.to_string());
+                out.insert(canon_ident(&id.to_string()));
             }
             TokenTree::Group(g) => collect_all_idents(g.stream(), out),
             _ => {}
@@ -330,10 +334,11 @@ fn collect_macro_calls_in_tokens(
                 let is_bang = matches!(tts.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
                 let is_group = matches!(tts.get(i + 2), Some(TokenTree::Group(_)));
                 if is_bang && is_group {
-                    let name = id.to_string();
-                    if is_rust_keyword(&name) || name == "macro_rules" {
+                    let raw = id.to_string();
+                    if is_rust_keyword(&raw) || raw == "macro_rules" {
                         continue;
                     }
+                    let name = canon_ident(&raw);
                     if matches!(name.as_str(), "line" | "column") {
                         *has_line_reflection = true;
                     }
@@ -363,8 +368,9 @@ struct MacroCallVisitor<'a> {
 impl<'ast> Visit<'ast> for MacroCallVisitor<'_> {
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
         if let Some(seg) = node.path.segments.last() {
-            let name = seg.ident.to_string();
-            if name != "macro_rules" && !is_rust_keyword(&name) {
+            let raw = seg.ident.to_string();
+            if raw != "macro_rules" && !is_rust_keyword(&raw) {
+                let name = canon_ident(&raw);
                 if matches!(name.as_str(), "line" | "column") {
                     *self.has_line_reflection = true;
                 }
@@ -392,8 +398,8 @@ fn collect_use_aliases(tree: &UseTree, out: &mut BTreeMap<String, BTreeSet<Strin
     match tree {
         UseTree::Path(p) => collect_use_aliases(&p.tree, out),
         UseTree::Rename(r) => {
-            let orig = r.ident.to_string();
-            let alias = r.rename.to_string();
+            let orig = canon_ident(&r.ident.to_string());
+            let alias = canon_ident(&r.rename.to_string());
             if alias != "_" && orig != "self" && alias != orig {
                 out.entry(orig).or_default().insert(alias);
             }
@@ -559,6 +565,9 @@ fn resolve_cfg_test_path_mount(attrs: &[Attribute], rel_path: &str) -> Option<St
     Some(parts.join("/"))
 }
 
+mod scan;
+use scan::{file_has_hidden_nested_impl, token_stream_has_non_ascii_ident};
+
 impl TokenGraph {
     pub fn add_source_file(
         &mut self,
@@ -582,6 +591,34 @@ impl TokenGraph {
                 return;
             }
         };
+
+        // Fail closed on any non-ASCII identifier token (prevents NFC/Kelvin-sign U+212A
+        // vs ASCII `K` identifier normalization mismatches without adding Unicode deps).
+        if !src.is_ascii()
+            && let Some((bad_id, line)) = token_stream_has_non_ascii_ident(parsed.to_token_stream())
+        {
+            self.crate_boundaries.entry(crate_name.to_string()).or_default().push(BoundaryWitness {
+                boundary: BoundaryKind::HiddenSyntax,
+                symbol: bad_id.clone(),
+                file: rel_path.to_string(),
+                line,
+                chain: vec![bad_id],
+                detail: "non-ASCII identifier requires NFC normalization; failing closed".into(),
+            });
+        }
+
+        // Fail closed on any `impl` block hidden inside a block, expression, const/fn/type
+        // signature array length, or macro argument (cannot be traced by module-item graph).
+        if let Some(line) = file_has_hidden_nested_impl(&parsed) {
+            self.crate_boundaries.entry(crate_name.to_string()).or_default().push(BoundaryWitness {
+                boundary: BoundaryKind::ImplicitDispatch,
+                symbol: "impl".into(),
+                file: rel_path.to_string(),
+                line,
+                chain: vec![format!("nested `impl` ({rel_path}:{line})")],
+                detail: "nested `impl` inside expression, type, block, or macro argument".into(),
+            });
+        }
 
         self.ingested_file_crates
             .insert(rel_path.to_string(), crate_name.to_string());
@@ -685,7 +722,7 @@ impl TokenGraph {
             Item::Impl(imp) => self.visit_impl(crate_name, rel_path, target, mod_prefix, imp),
             Item::Trait(tr) => self.visit_trait(crate_name, rel_path, mod_prefix, tr),
             Item::Static(st) => {
-                let name = st.ident.to_string();
+                let name = canon_ident(&st.ident.to_string());
                 let id = format!("static:{crate_name}::{mod_prefix}::{name}");
                 self.insert_node(
                     NodeInfo {
@@ -701,7 +738,7 @@ impl TokenGraph {
                 );
             }
             Item::Const(co) => {
-                let name = co.ident.to_string();
+                let name = canon_ident(&co.ident.to_string());
                 let id = format!("const:{crate_name}::{mod_prefix}::{name}");
                 self.insert_node(
                     NodeInfo {
@@ -806,13 +843,17 @@ impl TokenGraph {
         let mut b = Vec::new();
         let has_ffi = check_item_attrs(&f.attrs, crate_name, rel_path, &mut b) || f.sig.abi.is_some();
         self.crate_boundaries.entry(crate_name.to_string()).or_default().extend(b);
-        let name = f.sig.ident.to_string();
-        let line = f.sig.ident.span().start().line;
+        let raw_name = f.sig.ident.to_string();
+        let name = canon_ident(&raw_name);
+        let start = f.sig.ident.span().start();
+        let line = start.line;
+        let col = start.column;
         let is_test = is_test_fn(f);
+        // Preserve raw `r#` on test names so libtest filters match Rust's `StaticTestName`!
         let test_path = if mod_prefix.is_empty() {
-            name.clone()
+            raw_name.clone()
         } else {
-            format!("{mod_prefix}::{name}")
+            format!("{mod_prefix}::{raw_name}")
         };
         let test_label = if is_test {
             if let TargetKind::Integration(t) = target {
@@ -832,7 +873,7 @@ impl TokenGraph {
         };
         let id = test_label
             .clone()
-            .unwrap_or_else(|| format!("fn:{crate_name}::{test_path}@{rel_path}:{line}"));
+            .unwrap_or_else(|| format!("fn:{crate_name}::{test_path}@{rel_path}:{line}:{col}"));
         self.insert_node(
             NodeInfo {
                 id,
@@ -861,8 +902,10 @@ impl TokenGraph {
                 let mut mb = Vec::new();
                 let has_ffi = check_item_attrs(&m.attrs, crate_name, rel_path, &mut mb) || m.sig.abi.is_some();
                 self.crate_boundaries.entry(crate_name.to_string()).or_default().extend(mb);
-                let mname = m.sig.ident.to_string();
-                let line = m.sig.ident.span().start().line;
+                let mname = canon_ident(&m.sig.ident.to_string());
+                let start = m.sig.ident.span().start();
+                let line = start.line;
+                let col = start.column;
                 let boundary = if let Some(tr) = trait_name {
                     Some((BoundaryKind::ImplicitDispatch, format!("impl {tr} for {self_ty}::{mname}")))
                 } else if has_ffi {
@@ -870,7 +913,8 @@ impl TokenGraph {
                 } else {
                     None
                 };
-                let id = format!("impl:{crate_name}::{mod_prefix}::{self_ty}::{mname}@{rel_path}:{line}");
+                let tr_tag = trait_name.unwrap_or("_");
+                let id = format!("impl:{crate_name}::{mod_prefix}::{tr_tag}::{self_ty}::{mname}@{rel_path}:{line}:{col}");
                 self.insert_node(
                     NodeInfo {
                         id,
@@ -885,14 +929,17 @@ impl TokenGraph {
                 );
             }
             ImplItem::Const(c) => {
-                let cname = c.ident.to_string();
-                let line = c.ident.span().start().line;
+                let cname = canon_ident(&c.ident.to_string());
+                let start = c.ident.span().start();
+                let line = start.line;
+                let col = start.column;
                 let kind = if trait_name.is_some() {
                     BoundaryKind::ImplicitDispatch
                 } else {
                     BoundaryKind::ImplicitEntry
                 };
-                let id = format!("implconst:{crate_name}::{self_ty}::{cname}@{rel_path}:{line}");
+                let tr_tag = trait_name.unwrap_or("_");
+                let id = format!("implconst:{crate_name}::{tr_tag}::{self_ty}::{cname}@{rel_path}:{line}:{col}");
                 self.insert_node(
                     NodeInfo {
                         id,
@@ -905,6 +952,24 @@ impl TokenGraph {
                     },
                     c.expr.to_token_stream(),
                 );
+            }
+            ImplItem::Macro(mac) => {
+                let mname = mac
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| canon_ident(&s.ident.to_string()))
+                    .unwrap_or_default();
+                let label = format!("{mname}!");
+                self.crate_boundaries.entry(crate_name.to_string()).or_default().push(BoundaryWitness {
+                    boundary: BoundaryKind::HiddenSyntax,
+                    symbol: label.clone(),
+                    file: rel_path.to_string(),
+                    line: mac.span().start().line,
+                    chain: vec![label],
+                    detail: format!("impl-level macro `{mname}!` may generate methods or consts"),
+                });
             }
             _ => {}
         }
@@ -937,7 +1002,7 @@ impl TokenGraph {
         m: &syn::TraitItemFn,
     ) {
         let Some(body) = &m.default else { return };
-        let mname = m.sig.ident.to_string();
+        let mname = canon_ident(&m.sig.ident.to_string());
         let line = m.sig.ident.span().start().line;
         let id = format!("trait:{crate_name}::{mod_prefix}::{tr_name}::{mname}@{rel_path}:{line}");
         self.insert_node(
@@ -954,11 +1019,78 @@ impl TokenGraph {
         );
     }
 
+    fn record_trait_const_default(
+        &mut self,
+        crate_name: &str,
+        rel_path: &str,
+        mod_prefix: &str,
+        tr_name: &str,
+        c: &syn::TraitItemConst,
+    ) {
+        let Some((_, expr)) = &c.default else { return };
+        let cname = canon_ident(&c.ident.to_string());
+        let line = c.ident.span().start().line;
+        let id = format!(
+            "traitconst:{crate_name}::{mod_prefix}::{tr_name}::{cname}@{rel_path}:{line}"
+        );
+        self.insert_node(
+            NodeInfo {
+                id,
+                crate_name: crate_name.to_string(),
+                file: rel_path.to_string(),
+                line,
+                bare_name: cname.clone(),
+                test_label: None,
+                boundary: Some((
+                    BoundaryKind::ImplicitDispatch,
+                    format!("trait default const `{tr_name}::{cname}`"),
+                )),
+            },
+            expr.to_token_stream(),
+        );
+    }
+
+    fn record_trait_macro(
+        &mut self,
+        crate_name: &str,
+        rel_path: &str,
+        mac: &syn::TraitItemMacro,
+    ) {
+        let mname = mac
+            .mac
+            .path
+            .segments
+            .last()
+            .map(|s| canon_ident(&s.ident.to_string()))
+            .unwrap_or_default();
+        let label = format!("{mname}!");
+        self.crate_boundaries
+            .entry(crate_name.to_string())
+            .or_default()
+            .push(BoundaryWitness {
+                boundary: BoundaryKind::HiddenSyntax,
+                symbol: label.clone(),
+                file: rel_path.to_string(),
+                line: mac.span().start().line,
+                chain: vec![label],
+                detail: format!("trait-level macro `{mname}!` may generate default methods or consts"),
+            });
+    }
+
     fn visit_trait(&mut self, crate_name: &str, rel_path: &str, mod_prefix: &str, tr: &syn::ItemTrait) {
-        let tr_name = tr.ident.to_string();
+        let tr_name = canon_ident(&tr.ident.to_string());
         for ti in &tr.items {
-            if let TraitItem::Fn(m) = ti {
-                self.record_trait_default(crate_name, rel_path, mod_prefix, &tr_name, m);
+            match ti {
+                TraitItem::Fn(m) => {
+                    self.record_trait_default(crate_name, rel_path, mod_prefix, &tr_name, m);
+                }
+                TraitItem::Const(c) => {
+                    self.record_trait_const_default(crate_name, rel_path, mod_prefix, &tr_name, c);
+                }
+                TraitItem::Macro(mac) => {
+                    self.record_trait_macro(crate_name, rel_path, mac);
+                }
+                _ => {}
             }
         }
     }
@@ -972,7 +1104,7 @@ impl TokenGraph {
         m: &syn::ItemMacro,
     ) {
         if let Some(ident) = &m.ident {
-            let name = ident.to_string();
+            let name = canon_ident(&ident.to_string());
             let line = ident.span().start().line;
             if macro_body_is_opaque(m.mac.tokens.clone()) {
                 self.unsafe_local_macros.insert(name.clone());
@@ -994,17 +1126,20 @@ impl TokenGraph {
             );
             return;
         }
-        let mac_name = m.mac.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
+        let mac_name = m.mac.path.segments.last().map(|s| canon_ident(&s.ident.to_string())).unwrap_or_default();
         if mac_name == "proptest" {
             self.visit_proptest_macro(crate_name, rel_path, target, mod_prefix, m.mac.tokens.clone());
-        } else if mac_name == "include" {
+        } else {
+            // Any other item-level macro invocation (including `include!` or local `pass! { #[test] ... }`)
+            // can generate arbitrary items, tests, or impls -> fail closed on Boundary 1!
+            let label = format!("{mac_name}!");
             self.crate_boundaries.entry(crate_name.to_string()).or_default().push(BoundaryWitness {
                 boundary: BoundaryKind::HiddenSyntax,
-                symbol: "include!".into(),
+                symbol: label.clone(),
                 file: rel_path.to_string(),
                 line: m.span().start().line,
-                chain: vec!["include!".into()],
-                detail: "item-level `include!` macro".into(),
+                chain: vec![label],
+                detail: format!("item-level macro `{mac_name}!` may generate items or tests"),
             });
         }
     }
@@ -1018,7 +1153,7 @@ impl TokenGraph {
         fn_id: &proc_macro2::Ident,
         slice: &[TokenTree],
     ) {
-        let name = fn_id.to_string();
+        let name = canon_ident(&fn_id.to_string());
         let line = fn_id.span().start().line;
         let test_path = if mod_prefix.is_empty() {
             name.clone()
@@ -1166,7 +1301,7 @@ impl TokenGraph {
         let mut queue: VecDeque<(String, String)> = VecDeque::new();
 
         for f in seed_fns {
-            let bare = f.rsplit("::").next().unwrap_or(f).to_string();
+            let bare = canon_ident(f.rsplit("::").next().unwrap_or(f));
             for sym in self.expand_sym_with_aliases(&bare) {
                 if visited_syms.insert(sym.clone()) {
                     parent.entry(sym.clone()).or_insert(None);
@@ -1176,6 +1311,39 @@ impl TokenGraph {
         }
 
         let mut hits: Vec<ScopedTestHit> = Vec::new();
+
+        // Check boundary / #[path] / self-test properties on the seeded edited nodes themselves
+        // (e.g. editing an `extern "C" fn` or `fn main()` with zero Rust callers MUST fail closed!).
+        for (node_id, node) in &self.nodes {
+            if !closure_crates.contains(&node.crate_name)
+                || !visited_syms.contains(&node.bare_name)
+            {
+                continue;
+            }
+            if let Some((bkind, detail)) = &node.boundary {
+                return GraphQueryResult::FailClosed(BoundaryWitness {
+                    boundary: *bkind,
+                    symbol: node.bare_name.clone(),
+                    file: node.file.clone(),
+                    line: node.line,
+                    chain: vec![format_node_label(node_id, &self.nodes)],
+                    detail: detail.clone(),
+                });
+            }
+            if self.path_mounted_files.contains(&node.file) {
+                return GraphQueryResult::FailClosed(BoundaryWitness {
+                    boundary: BoundaryKind::HiddenSyntax,
+                    symbol: node.bare_name.clone(),
+                    file: node.file.clone(),
+                    line: node.line,
+                    chain: vec![format_node_label(node_id, &self.nodes)],
+                    detail: format!(
+                        "edited node lives in `#[path]`-mounted file `{}`",
+                        node.file
+                    ),
+                });
+            }
+        }
 
         while let Some((sym, chain_key)) = queue.pop_front() {
             let Some(callers) = self.reverse_edges.get(&sym) else {
@@ -1272,178 +1440,4 @@ fn reconstruct_chain(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn closure(names: &[&str]) -> BTreeSet<String> {
-        names.iter().map(|s| (*s).to_string()).collect()
-    }
-
-    #[test]
-    fn scopes_direct_and_transitive_callers_with_witness() {
-        let mut g = TokenGraph::default();
-        g.add_source_file(
-            "demo",
-            "src/lib.rs",
-            &TargetKind::Lib,
-            "",
-            r#"
-            fn helper() -> i32 { 42 }
-            fn mid() -> i32 { helper() + 1 }
-            fn unrelated() -> i32 { 7 }
-            #[test] fn test_hit() { assert_eq!(mid(), 43); }
-            #[test] fn test_miss() { assert_eq!(unrelated(), 7); }
-            "#,
-        );
-        let res = g.query_impact(&closure(&["demo"]), &["helper".into()]);
-        let GraphQueryResult::Scoped { hits } = res else {
-            panic!("expected scoped, got {res:?}");
-        };
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].target_label, "test:demo:lib::test_hit");
-        assert!(hits[0].witness_chain.len() >= 3);
-    }
-
-    #[test]
-    fn follows_use_rename_alias_chain() {
-        let mut g = TokenGraph::default();
-        g.add_source_file(
-            "demo",
-            "src/lib.rs",
-            &TargetKind::Lib,
-            "",
-            r#"
-            mod a { pub fn secret() -> i32 { 1 } }
-            use a::secret as hidden_alias;
-            #[test] fn test_aliased() { assert_eq!(hidden_alias(), 1); }
-            "#,
-        );
-        let res = g.query_impact(&closure(&["demo"]), &["secret".into()]);
-        let GraphQueryResult::Scoped { hits } = res else {
-            panic!("expected scoped, got {res:?}");
-        };
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].target_label, "test:demo:lib::test_aliased");
-    }
-
-    #[test]
-    fn fails_closed_on_all_four_boundaries() {
-        // Boundary 1: unknown external macro
-        let mut g1 = TokenGraph::default();
-        g1.add_source_file(
-            "demo",
-            "src/lib.rs",
-            &TargetKind::Lib,
-            "",
-            "fn helper() -> i32 { 1 }\n#[test] fn t() { mystery_macro!(); }\n",
-        );
-        assert!(matches!(
-            g1.query_impact(&closure(&["demo"]), &["helper".into()]),
-            GraphQueryResult::FailClosed(w) if w.boundary == BoundaryKind::HiddenSyntax
-        ));
-
-        // Boundary 2: transitive impl Trait (Display / Drop)
-        let mut g2 = TokenGraph::default();
-        g2.add_source_file(
-            "demo",
-            "src/lib.rs",
-            &TargetKind::Lib,
-            "",
-            "fn helper() -> &'static str { \"ok\" }\nstruct S;\nimpl std::fmt::Display for S { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(helper()) } }\n",
-        );
-        assert!(matches!(
-            g2.query_impact(&closure(&["demo"]), &["helper".into()]),
-            GraphQueryResult::FailClosed(w) if w.boundary == BoundaryKind::ImplicitDispatch
-        ));
-
-        // Boundary 3a: static initializer
-        let mut g3 = TokenGraph::default();
-        g3.add_source_file(
-            "demo",
-            "src/lib.rs",
-            &TargetKind::Lib,
-            "",
-            "fn helper() -> i32 { 1 }\nstatic VAL: std::sync::LazyLock<i32> = std::sync::LazyLock::new(helper);\n",
-        );
-        assert!(matches!(
-            g3.query_impact(&closure(&["demo"]), &["helper".into()]),
-            GraphQueryResult::FailClosed(w) if w.boundary == BoundaryKind::ImplicitEntry
-        ));
-
-        // Boundary 3b: main() reachability
-        let mut g4 = TokenGraph::default();
-        g4.add_source_file(
-            "demo",
-            "src/main.rs",
-            &TargetKind::Bin("demo".into()),
-            "",
-            "fn helper() -> i32 { 1 }\nfn main() { let _ = helper(); }\n",
-        );
-        assert!(matches!(
-            g4.query_impact(&closure(&["demo"]), &["helper".into()]),
-            GraphQueryResult::FailClosed(w) if w.boundary == BoundaryKind::ImplicitEntry
-        ));
-
-        // Boundary 3c: #[no_mangle] FFI export
-        let mut g5 = TokenGraph::default();
-        g5.add_source_file(
-            "demo",
-            "src/lib.rs",
-            &TargetKind::Lib,
-            "",
-            "fn helper() -> i32 { 1 }\n#[no_mangle] pub extern \"C\" fn exported() -> i32 { helper() }\n",
-        );
-        assert!(matches!(
-            g5.query_impact(&closure(&["demo"]), &["helper".into()]),
-            GraphQueryResult::FailClosed(w) if w.boundary == BoundaryKind::ImplicitEntry
-        ));
-    }
-
-    #[test]
-    fn test_calling_another_test_is_included() {
-        let mut g = TokenGraph::default();
-        g.add_source_file(
-            "demo",
-            "src/lib.rs",
-            &TargetKind::Lib,
-            "",
-            r#"
-            #[test] fn test_a() { assert_eq!(1, 1); }
-            #[test] fn test_b() { test_a(); }
-            #[test] fn test_c() { assert_eq!(2, 2); }
-            "#,
-        );
-        let res = g.query_impact(&closure(&["demo"]), &["test_a".into()]);
-        let GraphQueryResult::Scoped { hits } = res else {
-            panic!("expected scoped");
-        };
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].target_label, "test:demo:lib::test_b");
-    }
-
-    #[test]
-    fn unary_not_after_keywords_is_not_treated_as_macro_call() {
-        let mut g = TokenGraph::default();
-        g.add_source_file(
-            "demo",
-            "src/lib.rs",
-            &TargetKind::Lib,
-            "",
-            r#"
-            fn helper(x: bool) -> bool {
-                if !(x) { return !(x); }
-                while !(x) { break; }
-                false
-            }
-            #[test] fn t_hit() { assert!(!helper(true)); }
-            #[test] fn t_other() { assert!(true); }
-            "#,
-        );
-        let res = g.query_impact(&closure(&["demo"]), &["helper".into()]);
-        let GraphQueryResult::Scoped { hits } = res else {
-            panic!("if !(x) must not trigger Boundary 1, got {res:?}");
-        };
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].target_label, "test:demo:lib::t_hit");
-    }
-}
+mod tests;

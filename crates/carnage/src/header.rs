@@ -141,6 +141,10 @@ fn token_stream_is_defid_free(
 
 const SHADOWED_ALL_SENTINEL: &str = "*";
 
+fn is_tracked_std_macro_name(name: &str) -> bool {
+    is_zero_defid_std_macro(name) || crate::gate::is_pure_std_body_macro_name(name)
+}
+
 fn collect_shadowed_std_macros_in_use(
     tree: &syn::UseTree,
     prefix: &mut Vec<String>,
@@ -148,7 +152,8 @@ fn collect_shadowed_std_macros_in_use(
 ) {
     match tree {
         syn::UseTree::Path(p) => {
-            prefix.push(p.ident.to_string());
+            let raw = p.ident.to_string();
+            prefix.push(raw.strip_prefix("r#").unwrap_or(&raw).to_string());
             collect_shadowed_std_macros_in_use(&p.tree, prefix, out);
             prefix.pop();
         }
@@ -156,15 +161,17 @@ fn collect_shadowed_std_macros_in_use(
             let from_std = prefix
                 .first()
                 .is_some_and(|s| matches!(s.as_str(), "std" | "core" | "alloc"));
-            let name = n.ident.to_string();
-            if !from_std && is_zero_defid_std_macro(&name) {
-                out.insert(name);
+            let raw = n.ident.to_string();
+            let name = raw.strip_prefix("r#").unwrap_or(&raw);
+            if !from_std && is_tracked_std_macro_name(name) {
+                out.insert(name.to_string());
             }
         }
         syn::UseTree::Rename(r) => {
-            let name = r.rename.to_string();
-            if is_zero_defid_std_macro(&name) {
-                out.insert(name);
+            let raw = r.rename.to_string();
+            let name = raw.strip_prefix("r#").unwrap_or(&raw);
+            if is_tracked_std_macro_name(name) {
+                out.insert(name.to_string());
             }
         }
         syn::UseTree::Group(g) => {
@@ -204,12 +211,34 @@ impl<'ast> Visit<'ast> for ShadowedStdMacroCollector<'_> {
 
     fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
         if let Some(id) = &node.ident {
-            let name = id.to_string();
-            if is_zero_defid_std_macro(&name) {
-                self.out.insert(name);
+            let raw = id.to_string();
+            let name = raw.strip_prefix("r#").unwrap_or(&raw);
+            if is_tracked_std_macro_name(name) {
+                self.out.insert(name.to_string());
             }
         }
         syn::visit::visit_item_macro(self, node);
+    }
+
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        let raw = node
+            .rename
+            .as_ref()
+            .map(|(_, id)| id.to_string())
+            .unwrap_or_else(|| node.ident.to_string());
+        let name = raw.strip_prefix("r#").unwrap_or(&raw);
+        if matches!(name, "std" | "core" | "alloc") {
+            self.out.insert(SHADOWED_ALL_SENTINEL.to_string());
+        }
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        let raw = node.ident.to_string();
+        let name = raw.strip_prefix("r#").unwrap_or(&raw);
+        if matches!(name, "std" | "core" | "alloc") {
+            self.out.insert(SHADOWED_ALL_SENTINEL.to_string());
+        }
+        syn::visit::visit_item_mod(self, node);
     }
 }
 
@@ -421,12 +450,13 @@ pub fn strip_concrete_bodies_turbine(src: &str) -> Option<String> {
 
 fn strip_concrete_bodies_with_mode(src: &str, turbine_svh: bool) -> Option<String> {
     let mut file = syn::parse_file(src).ok()?;
+    // Files invoking or importing `line!()` / `column!()` are sensitive to whitespace/column shifts;
+    // return verbatim source so header fingerprints never lose column/line precision!
+    if crate::gate::has_source_location_macro(&file) {
+        return Some(src.to_string());
+    }
     let stub_block: syn::Block = syn::parse_str("{ loop {} }").ok()?;
-    let shadowed_macros = if turbine_svh {
-        collect_shadowed_std_macros(&file)
-    } else {
-        BTreeSet::new()
-    };
+    let shadowed_macros = collect_shadowed_std_macros(&file);
 
     file.items.retain(|item| !is_cfg_test_item(item));
     if !has_tait(&file.items) {
@@ -452,7 +482,7 @@ fn strip_concrete_bodies_with_mode(src: &str, turbine_svh: bool) -> Option<Strin
     let mut kept: Vec<bool> = file
         .items
         .iter()
-        .map(|item| droppable_item_ident(item, allow_drop_private_use).is_none())
+        .map(|item| droppable_item_ident(item, allow_drop_private_use, &shadowed_macros).is_none())
         .collect();
     loop {
         let kept_tokens: String = file
@@ -466,7 +496,8 @@ fn strip_concrete_bodies_with_mode(src: &str, turbine_svh: bool) -> Option<Strin
         let mut changed = false;
         for (item, is_kept) in file.items.iter().zip(kept.iter_mut()) {
             if !*is_kept
-                && let Some(name) = droppable_item_ident(item, allow_drop_private_use)
+                && let Some(name) =
+                    droppable_item_ident(item, allow_drop_private_use, &shadowed_macros)
                 && kept_tokens.contains(&name)
             {
                 *is_kept = true;
@@ -539,9 +570,13 @@ fn droppable_private_use_ident(item: &Item) -> Option<String> {
     leaf_ident(&u.tree)
 }
 
-fn droppable_item_ident(item: &Item, allow_drop_private_use: bool) -> Option<String> {
+fn droppable_item_ident(
+    item: &Item,
+    allow_drop_private_use: bool,
+    shadowed_macros: &BTreeSet<String>,
+) -> Option<String> {
     if let Item::Fn(f) = item
-        && is_droppable_private_fn(item)
+        && is_droppable_private_fn(item, shadowed_macros)
     {
         return Some(f.sig.ident.to_string());
     }
@@ -552,9 +587,15 @@ fn droppable_item_ident(item: &Item, allow_drop_private_use: bool) -> Option<Str
     }
     if let Item::Const(c) = item
         && matches!(c.vis, syn::Visibility::Inherited)
+        && c.ident != "_"
         && has_only_doc_or_allow_attrs(&c.attrs)
     {
-        return Some(c.ident.to_string());
+        let mut checker = ModBlockLeakChecker { leaked: false };
+        checker.visit_type(&c.ty);
+        checker.visit_expr(&c.expr);
+        if !checker.leaked {
+            return Some(c.ident.to_string());
+        }
     }
     if allow_drop_private_use
         && let Some(use_ident) = droppable_private_use_ident(item)
@@ -564,10 +605,14 @@ fn droppable_item_ident(item: &Item, allow_drop_private_use: bool) -> Option<Str
     None
 }
 
-fn is_droppable_private_fn(item: &Item) -> bool {
+fn is_droppable_private_fn(item: &Item, shadowed_macros: &BTreeSet<String>) -> bool {
     if let Item::Fn(f) = item {
+        let mut sig_checker = ModBlockLeakChecker { leaked: false };
+        sig_checker.visit_signature(&f.sig);
         matches!(f.vis, syn::Visibility::Inherited)
+            && !sig_checker.leaked
             && check_fn_isolation_eligibility(f).is_ok()
+            && (shadowed_macros.is_empty() || !block_invokes_any_macro(&f.block))
             && !f.attrs.iter().any(|a| {
                 a.path().is_ident("no_mangle")
                     || a.path().is_ident("export_name")
@@ -584,26 +629,8 @@ fn has_only_doc_or_allow_attrs(attrs: &[syn::Attribute]) -> bool {
         .all(|a| a.path().is_ident("doc") || a.path().is_ident("allow"))
 }
 
-struct TaitFinder {
-    found: bool,
-}
-
-impl<'ast> Visit<'ast> for TaitFinder {
-    fn visit_type_impl_trait(&mut self, _node: &'ast syn::TypeImplTrait) {
-        self.found = true;
-    }
-}
-
 fn has_tait(items: &[Item]) -> bool {
-    items.iter().any(|item| match item {
-        Item::Type(t) => {
-            let mut f = TaitFinder { found: false };
-            f.visit_type(&t.ty);
-            f.found
-        }
-        Item::Mod(m) => m.content.as_ref().is_some_and(|(_, sub)| has_tait(sub)),
-        _ => false,
-    })
+    crate::gate::has_tait(items)
 }
 
 struct ModBlockLeakChecker {
@@ -626,56 +653,64 @@ impl<'ast> Visit<'ast> for ModBlockLeakChecker {
 }
 
 fn mod_item_is_privately_droppable(item: &Item) -> bool {
+    let check_sub_leaks = |item: &Item| -> bool {
+        let mut checker = ModBlockLeakChecker { leaked: false };
+        syn::visit::visit_item(&mut checker, item);
+        !checker.leaked
+    };
     match item {
         Item::Const(x) => {
-            if !matches!(x.vis, syn::Visibility::Inherited)
-                || !has_only_doc_or_allow_attrs(&x.attrs)
-            {
-                return false;
-            }
-            let mut checker = ModBlockLeakChecker { leaked: false };
-            checker.visit_expr(&x.expr);
-            !checker.leaked
+            matches!(x.vis, syn::Visibility::Inherited)
+                && x.ident != "_"
+                && has_only_doc_or_allow_attrs(&x.attrs)
+                && check_sub_leaks(item)
         }
         Item::Enum(x) => {
-            matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
+            matches!(x.vis, syn::Visibility::Inherited)
+                && has_only_doc_or_allow_attrs(&x.attrs)
+                && check_sub_leaks(item)
         }
         Item::Fn(x) => {
-            if !matches!(x.vis, syn::Visibility::Inherited)
-                || !has_only_doc_or_allow_attrs(&x.attrs)
-            {
-                return false;
-            }
-            let mut checker = ModBlockLeakChecker { leaked: false };
-            checker.visit_block(&x.block);
-            !checker.leaked
+            matches!(x.vis, syn::Visibility::Inherited)
+                && has_only_doc_or_allow_attrs(&x.attrs)
+                && check_sub_leaks(item)
         }
         Item::Mod(x) => is_droppable_private_mod_ref(x),
         Item::Struct(x) => {
-            matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
+            matches!(x.vis, syn::Visibility::Inherited)
+                && has_only_doc_or_allow_attrs(&x.attrs)
+                && check_sub_leaks(item)
         }
         Item::Trait(x) => {
-            matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
+            matches!(x.vis, syn::Visibility::Inherited)
+                && has_only_doc_or_allow_attrs(&x.attrs)
+                && check_sub_leaks(item)
         }
         Item::TraitAlias(x) => {
-            matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
+            matches!(x.vis, syn::Visibility::Inherited)
+                && has_only_doc_or_allow_attrs(&x.attrs)
+                && check_sub_leaks(item)
         }
         Item::Type(x) => {
-            matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
+            matches!(x.vis, syn::Visibility::Inherited)
+                && has_only_doc_or_allow_attrs(&x.attrs)
+                && check_sub_leaks(item)
         }
         Item::Union(x) => {
-            matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
+            matches!(x.vis, syn::Visibility::Inherited)
+                && has_only_doc_or_allow_attrs(&x.attrs)
+                && check_sub_leaks(item)
         }
         Item::Use(x) => {
             matches!(x.vis, syn::Visibility::Inherited) && has_only_doc_or_allow_attrs(&x.attrs)
         }
-        // Fail closed on Item::Const, Item::Impl, Item::Static, Item::ForeignMod, Item::Macro, etc.
+        // Fail closed on Item::Impl, Item::Static, Item::ForeignMod, Item::Macro, etc.
         _ => false,
     }
 }
 
 fn is_droppable_private_mod_ref(m: &syn::ItemMod) -> bool {
-    if !matches!(m.vis, syn::Visibility::Inherited) || !m.attrs.is_empty() {
+    if !matches!(m.vis, syn::Visibility::Inherited) || m.unsafety.is_some() || !m.attrs.is_empty() {
         return false;
     }
     let Some((_, ref items)) = m.content else {
@@ -707,6 +742,20 @@ fn is_cfg_test_item(item: &Item) -> bool {
     })
 }
 
+struct BodyMacroFinder(bool);
+
+impl<'ast> Visit<'ast> for BodyMacroFinder {
+    fn visit_macro(&mut self, _: &'ast syn::Macro) {
+        self.0 = true;
+    }
+}
+
+fn block_invokes_any_macro(block: &syn::Block) -> bool {
+    let mut f = BodyMacroFinder(false);
+    f.visit_block(block);
+    f.0
+}
+
 fn strip_block_for_mode(
     block: &syn::Block,
     stub_block: &syn::Block,
@@ -714,6 +763,9 @@ fn strip_block_for_mode(
     shadowed_macros: &BTreeSet<String>,
 ) -> Option<syn::Block> {
     if !turbine_svh {
+        if !shadowed_macros.is_empty() && block_invokes_any_macro(block) {
+            return None;
+        }
         return Some(stub_block.clone());
     }
     let spec = analyze_turbine_body_stub(block, shadowed_macros)?;
@@ -729,6 +781,7 @@ fn strip_item_bodies(
     match item {
         Item::Fn(item_fn) => {
             if check_fn_isolation_eligibility(item_fn).is_ok()
+                && !shadowed_macros.contains(SHADOWED_ALL_SENTINEL)
                 && let Some(replacement) =
                     strip_block_for_mode(&item_fn.block, stub_block, turbine_svh, shadowed_macros)
             {
@@ -736,16 +789,23 @@ fn strip_item_bodies(
             }
         }
         Item::Impl(item_impl) => {
-            // Strip concrete non-generic inherent impl methods, plus concrete non-generic trait
-            // impl methods in Turbine SVH mode (never attributed or generic/where-clause impls).
-            let impl_eligible = (item_impl.trait_.is_none() || turbine_svh)
-                && item_impl.defaultness.is_none()
-                && item_impl.attrs.is_empty()
-                && item_impl.generics.params.is_empty()
-                && item_impl.generics.where_clause.is_none();
+            // Mirror `gate::is_eligible_inherent_impl` in strict lockstep for inherent impls
+            // (including lifetime-only `impl<'a> Type<'a>` and benign lint/doc attrs), plus
+            // concrete non-generic trait impl methods in Turbine SVH mode.
+            let impl_eligible = if item_impl.trait_.is_none() {
+                crate::gate::is_eligible_inherent_impl(item_impl).is_some()
+            } else {
+                turbine_svh
+                    && item_impl.defaultness.is_none()
+                    && item_impl.unsafety.is_none()
+                    && crate::gate::has_only_benign_impl_attrs(&item_impl.attrs)
+                    && item_impl.generics.params.is_empty()
+                    && item_impl.generics.where_clause.is_none()
+            };
             if impl_eligible {
                 for impl_item in &mut item_impl.items {
                     if let ImplItem::Fn(m) = impl_item
+                        && m.defaultness.is_none()
                         && check_sig_and_body_eligibility(&m.vis, &m.attrs, &m.sig, &m.block)
                             .is_ok()
                         && let Some(replacement) = strip_block_for_mode(
@@ -761,7 +821,8 @@ fn strip_item_bodies(
             }
         }
         Item::Mod(item_mod) => {
-            if item_mod.attrs.is_empty()
+            if item_mod.unsafety.is_none()
+                && item_mod.attrs.is_empty()
                 && let Some((_, ref mut sub_items)) = item_mod.content
                 && !has_tait(sub_items)
             {

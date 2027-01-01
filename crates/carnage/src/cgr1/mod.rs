@@ -7,6 +7,7 @@
 
 pub mod cli;
 pub mod contract;
+pub mod demangle;
 pub mod eval;
 pub mod linker;
 pub mod obj_reloc;

@@ -2936,7 +2936,6 @@ impl ResidentWorker {
             ));
         }
 
-        #[derive(Default)]
         struct Section {
             run: Vec<String>,
             failed: Vec<String>,
@@ -2957,7 +2956,10 @@ impl ResidentWorker {
                     .or_else(|| rest.strip_suffix(" test"))
                 && num.trim().parse::<usize>().is_ok()
             {
-                sections.push(Section::default());
+                sections.push(Section {
+                    run: Vec::new(),
+                    failed: Vec::new(),
+                });
                 in_section = true;
                 seen_result = false;
                 continue;
