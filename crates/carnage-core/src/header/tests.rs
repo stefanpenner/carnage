@@ -936,39 +936,43 @@ fn turbine_mode_strips_multi_statement_def_index_free_bodies_and_preserves_def_a
         s1.contains("pub fn with_repeat () -> u8 { let _ : [() ; 0] ; loop { } }"),
         "1-repeat body must strip to 1-anon-const DefId stub, got:\n{s1}"
     );
+    // Macro invocations allocate sequential `LocalExpnId`s in `rustc` and must remain verbatim
+    // in Turbine SVH mode so downstream `SyntaxContext` decoding never hits a missing `ExpnId`.
     assert!(
-        s1.contains("pub fn with_macro (x : u64) -> Vec < u64 > { loop { } }"),
-        "zero-DefId vec! body must strip to loop stub, got:\n{s1}"
+        s1.contains("vec ! [x , x + 1]"),
+        "macro body must fail closed to preserve LocalExpnId parity, got:\n{s1}"
     );
     // Inner items cannot be DefId-counted syntactically and must remain verbatim.
     assert!(s1.contains("const K : u64 = 9"), "inner item body must not be stripped");
 }
 
 #[test]
-fn turbine_mode_strips_concrete_trait_impl_and_fails_closed_on_shadowed_or_closure_in_macro() {
+fn turbine_mode_strips_concrete_trait_impl_and_fails_closed_on_macros_and_doc_macros() {
     let v1 = r#"
         pub struct Foo(pub u64);
-        impl core::fmt::Display for Foo {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "v1={}", self.0)
+        impl Default for Foo {
+            fn default() -> Self {
+                Self(1)
             }
         }
         pub fn closure_body_edit(v: &[u64]) -> Vec<u64> {
             v.iter().map(|x| x + 1).collect()
         }
-        pub fn closure_inside_macro(v: &[u64]) {
-            assert!(v.iter().any(|x| *x > 0));
+        pub fn macro_body(v: &[u64]) -> Vec<u64> {
+            vec![v.len() as u64]
         }
-        pub fn repeat_inside_vec() -> Vec<[u8; 4]> {
-            vec![[0u8; 4]]
+        pub fn doc_macro_attr_body(x: u64) -> u64 {
+            #[doc = concat!("a", "b")]
+            let y = x + 1;
+            y
         }
     "#;
     let v2 = r#"
         pub struct Foo(pub u64);
-        impl core::fmt::Display for Foo {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                let doubled = self.0.wrapping_mul(2);
-                write!(f, "v2={}", doubled)
+        impl Default for Foo {
+            fn default() -> Self {
+                let base = 2u64;
+                Self(base.wrapping_mul(3))
             }
         }
         pub fn closure_body_edit(v: &[u64]) -> Vec<u64> {
@@ -978,21 +982,23 @@ fn turbine_mode_strips_concrete_trait_impl_and_fails_closed_on_shadowed_or_closu
             }
             out
         }
-        pub fn closure_inside_macro(v: &[u64]) {
-            assert!(v.iter().any(|x| *x > 0));
+        pub fn macro_body(v: &[u64]) -> Vec<u64> {
+            vec![v.len() as u64]
         }
-        pub fn repeat_inside_vec() -> Vec<[u8; 4]> {
-            vec![[0u8; 4]]
+        pub fn doc_macro_attr_body(x: u64) -> u64 {
+            #[doc = concat!("a", "b")]
+            let y = x + 1;
+            y
         }
     "#;
     let s1 = strip_concrete_bodies_turbine(v1).unwrap();
     let s2 = strip_concrete_bodies_turbine(v2).unwrap();
     assert_eq!(
         s1, s2,
-        "concrete trait impl and same-count closure body edits must yield identical Turbine headers"
+        "concrete macro-free trait impl and same-count closure edits must yield identical Turbine headers"
     );
-    assert!(s1.contains("assert !"), "closure inside macro args must fail closed");
-    assert!(s1.contains("vec ! [[0u8 ; 4]]"), "nested array repeat inside macro must fail closed");
+    assert!(s1.contains("vec ! [v . len () as u64]"), "macro body must fail closed");
+    assert!(s1.contains("concat ! (\"a\" , \"b\")"), "doc macro attr inside body must fail closed");
 
     // Shadowing `format!` via local `macro_rules! format` must fail closed.
     let shadowed = r#"

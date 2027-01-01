@@ -122,6 +122,61 @@ fn extract_trailing_def_indices(src: &str, tag: &str) -> Result<BTreeMap<String,
     Ok(defs)
 }
 
+/// Runs real `rustc` with `RUSTC_BOOTSTRAP=1 -Z unpretty=expanded,hygiene` and extracts
+/// every `crate0::{{expnN}}` expansion kind in order. Any deleted macro or active attr
+/// shifts subsequent `LocalExpnId` indices and breaks downstream `SyntaxContext` decoding
+/// (`rustc_metadata::rmeta::decoder::decode_expn_id`).
+fn extract_local_expn_kinds(src: &str, tag: &str) -> Result<Vec<(u32, String)>, String> {
+    let dir = std::env::temp_dir().join(format!(
+        "carnage_turbine_expnid_{}_{}",
+        std::process::id(),
+        tag
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+    let lib_rs = dir.join("lib.rs");
+    fs::write(&lib_rs, src).map_err(|e| format!("write lib.rs: {e}"))?;
+
+    let out = Command::new(resolve_rustc())
+        .env("RUSTC_BOOTSTRAP", "1")
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--crate-name=turbine_fuzz",
+            "-Z",
+            "unpretty=expanded,hygiene",
+        ])
+        .arg(&lib_rs)
+        .output()
+        .map_err(|e| format!("spawn rustc: {e}"))?;
+    let _ = fs::remove_dir_all(&dir);
+
+    if !out.status.success() {
+        return Err(format!(
+            "rustc expanded,hygiene failed ({}):\n{}\n--- SOURCE ---\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+            src
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut expns = Vec::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("crate0::{{expn")
+            && let Some((id_str, tail)) = rest.split_once("}}:")
+            && let Ok(id) = id_str.parse::<u32>()
+            && let Some((_, kind)) = tail.split_once("kind: ")
+        {
+            expns.push((id, kind.trim().to_string()));
+        }
+    }
+    if expns.is_empty() {
+        return Err("missing crate0::{{expn*}} entries in expanded,hygiene output".to_string());
+    }
+    Ok(expns)
+}
+
 const SNIPPETS: &[&str] = &[
     // 0: plain arithmetic + control flow
     "let a = x.wrapping_add(1); if a > 2 { let _ = a * 3; }",
@@ -165,8 +220,10 @@ const SNIPPETS: &[&str] = &[
     "#[cfg(not(target_arch = \"wasm32\"))] let _ = x;",
     // 20: adversarial inner item (must fail closed)
     "const LOCAL_K: u64 = 7; let _ = LOCAL_K;",
-    // 21: dyn Fn reference (+0 Phase-1 DefId)
+    // 21: dyn Fn reference (+0 Phase-1 DefId, +0 LocalExpnId)
     "let _: Option<&dyn Fn(&u64)> = None;",
+    // 22: adversarial #[doc = concat!(...)] inside body (+1 LocalExpnId, must fail closed)
+    "#[doc = concat!(\"a\", \"b\")] let _ = x;",
 ];
 
 fn build_fuzz_crate(
@@ -281,13 +338,24 @@ fn turbine_strip_preserves_exact_rustc_def_indices() {
             stripped_defs,
             "DefIndex drift on seed={seed} case={case_idx} (fn1={fn1:?} fn2={fn2:?} tr={tr:?} shadow={shadow_format})!\n--- ORIG ---\n{orig}\n--- STRIPPED ---\n{stripped}"
         );
+
+        let orig_expns = extract_local_expn_kinds(&orig, &format!("c{case_idx}_orig"))
+            .expect("original fuzz crate must expand hygiene");
+        let stripped_expns = extract_local_expn_kinds(&stripped, &format!("c{case_idx}_stripped"))
+            .expect("stripped fuzz crate must expand hygiene");
+        assert_eq!(
+            orig_expns,
+            stripped_expns,
+            "LocalExpnId drift on seed={seed} case={case_idx} (fn1={fn1:?} fn2={fn2:?} tr={tr:?} shadow={shadow_format})!\n--- ORIG ---\n{orig}\n--- STRIPPED ---\n{stripped}"
+        );
     }
 }
 
 #[test]
-fn turbine_deterministic_all_adversarial_snippets_preserve_def_indices() {
-    // Exhaustively check every single snippet individually so even with small proptest case
-    // counts, 100% of the adversarial palette is guaranteed verified on every PR.
+fn turbine_deterministic_all_adversarial_snippets_preserve_def_and_expn_indices() {
+    // Exhaustively check every single snippet individually so even with small fuzz case
+    // counts, 100% of the adversarial palette is verified for BOTH DefIndex AND LocalExpnId
+    // parity on every PR.
     for (idx, snippet) in SNIPPETS.iter().enumerate() {
         let orig = build_fuzz_crate(&[idx], &[idx], &[idx], false);
         let stripped = strip_concrete_bodies_turbine(&orig).unwrap();
@@ -298,11 +366,18 @@ fn turbine_deterministic_all_adversarial_snippets_preserve_def_indices() {
             orig_defs, stripped_defs,
             "DefIndex drift on snippet {idx}: `{snippet}`\n--- STRIPPED ---\n{stripped}"
         );
+        let orig_expns = extract_local_expn_kinds(&orig, &format!("s{idx}_orig")).unwrap();
+        let stripped_expns =
+            extract_local_expn_kinds(&stripped, &format!("s{idx}_stripped")).unwrap();
+        assert_eq!(
+            orig_expns, stripped_expns,
+            "LocalExpnId drift on snippet {idx}: `{snippet}`\n--- STRIPPED ---\n{stripped}"
+        );
     }
 }
 
 #[test]
-fn turbine_oracle_is_non_vacuous_and_catches_missing_closure_stub() {
+fn turbine_oracle_is_non_vacuous_and_catches_missing_closure_and_macro_expn_shifts() {
     let orig = build_fuzz_crate(&[1], &[], &[], false);
     let stripped = strip_concrete_bodies_turbine(&orig).unwrap();
     let orig_defs = extract_trailing_def_indices(&orig, "nonvac_orig").unwrap();
@@ -321,6 +396,20 @@ fn turbine_oracle_is_non_vacuous_and_catches_missing_closure_stub() {
         corrupted_defs["AfterDerive"] + 1,
         orig_defs["AfterDerive"],
         "dropping 1 closure must shift AfterDerive DefIndex by -1"
+    );
+
+    // Non-vacuous LocalExpnId oracle check: stripping a single `matches!` macro must be caught.
+    let macro_orig = build_fuzz_crate(&[12], &[], &[], false);
+    let macro_stripped = strip_concrete_bodies_turbine(&macro_orig).unwrap();
+    let orig_expns = extract_local_expn_kinds(&macro_orig, "nonvac_expn_orig").unwrap();
+    let stripped_expns =
+        extract_local_expn_kinds(&macro_stripped, "nonvac_expn_stripped").unwrap();
+    assert_eq!(orig_expns, stripped_expns);
+    let bad_macro_strip = macro_orig.replace(SNIPPETS[12], "let _ = x;");
+    let bad_expns = extract_local_expn_kinds(&bad_macro_strip, "nonvac_expn_bad").unwrap();
+    assert_ne!(
+        orig_expns, bad_expns,
+        "LocalExpnId oracle must detect deleted std macros"
     );
 }
 

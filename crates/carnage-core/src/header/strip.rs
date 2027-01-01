@@ -14,129 +14,10 @@ pub struct TurbineBodyStubSpec {
     pub anon_consts: usize,
 }
 
-fn is_zero_defid_std_macro(name: &str) -> bool {
-    matches!(
-        name,
-        "format"
-            | "matches"
-            | "vec"
-            | "write"
-            | "writeln"
-            | "assert"
-            | "assert_eq"
-            | "assert_ne"
-            | "debug_assert"
-            | "debug_assert_eq"
-            | "debug_assert_ne"
-            | "eprintln"
-            | "println"
-            | "eprint"
-            | "print"
-            | "unreachable"
-            | "panic"
-            | "todo"
-            | "unimplemented"
-    )
-}
-
-fn token_stream_is_defid_free(
-    stream: proc_macro2::TokenStream,
-    shadowed_macros: &BTreeSet<String>,
-) -> bool {
-    let tts: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
-    for (i, tt) in tts.iter().enumerate() {
-        match tt {
-            proc_macro2::TokenTree::Punct(p) if p.as_char() == '|' => {
-                return false;
-            }
-            proc_macro2::TokenTree::Punct(p)
-                if p.as_char() == ':'
-                    && matches!(
-                        tts.get(i + 1),
-                        Some(proc_macro2::TokenTree::Punct(next)) if next.as_char() == '<'
-                    ) =>
-            {
-                // Turbofish (`::<4>`, `::<{ ... }>`) can allocate a Phase-1 AnonConst DefId.
-                return false;
-            }
-            proc_macro2::TokenTree::Ident(id) => {
-                let s = id.to_string();
-                if matches!(
-                    s.as_str(),
-                    "fn" | "struct"
-                        | "enum"
-                        | "union"
-                        | "trait"
-                        | "impl"
-                        | "const"
-                        | "static"
-                        | "type"
-                        | "mod"
-                        | "use"
-                        | "extern"
-                        | "async"
-                        | "macro_rules"
-                        | "gen"
-                ) {
-                    return false;
-                }
-                if s == "for"
-                    && matches!(
-                        tts.get(i + 1),
-                        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '<'
-                    )
-                {
-                    // Higher-ranked `for<'a>` allocates a Phase-1 LifetimeParam DefId.
-                    return false;
-                }
-                if s == "as"
-                    && tts[i + 1..].iter().take_while(|t| {
-                        !matches!(
-                            t,
-                            proc_macro2::TokenTree::Punct(p)
-                                if matches!(p.as_char(), ',' | ';')
-                        )
-                    }).any(|t| {
-                        matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == '<')
-                    })
-                {
-                    // `x as Foo<4>` can allocate an AnonConst DefId in the target type.
-                    return false;
-                }
-                if matches!(
-                    tts.get(i + 1),
-                    Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!'
-                ) && (!is_zero_defid_std_macro(&s) || shadowed_macros.contains(&s))
-                {
-                    return false;
-                }
-            }
-            proc_macro2::TokenTree::Group(g) => {
-                if g.delimiter() == proc_macro2::Delimiter::Brace {
-                    // Fail closed on blocks / struct literals inside macro args.
-                    return false;
-                }
-                if g.delimiter() == proc_macro2::Delimiter::Bracket
-                    && g.stream().into_iter().any(|t| {
-                        matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ';')
-                    })
-                {
-                    return false;
-                }
-                if !token_stream_is_defid_free(g.stream(), shadowed_macros) {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    true
-}
-
 const SHADOWED_ALL_SENTINEL: &str = "*";
 
 fn is_tracked_std_macro_name(name: &str) -> bool {
-    is_zero_defid_std_macro(name) || crate::gate::is_pure_std_body_macro_name(name)
+    crate::gate::is_pure_std_body_macro_name(name)
 }
 
 fn collect_shadowed_std_macros_in_use(
@@ -242,13 +123,12 @@ fn collect_shadowed_std_macros(file: &syn::File) -> BTreeSet<String> {
     out
 }
 
-struct TurbineStubAnalyzer<'a> {
+struct TurbineStubAnalyzer {
     ok: bool,
     spec: TurbineBodyStubSpec,
-    shadowed_macros: &'a BTreeSet<String>,
 }
 
-impl<'ast> Visit<'ast> for TurbineStubAnalyzer<'_> {
+impl<'ast> Visit<'ast> for TurbineStubAnalyzer {
     fn visit_item(&mut self, _: &'ast Item) {
         self.ok = false;
     }
@@ -258,12 +138,10 @@ impl<'ast> Visit<'ast> for TurbineStubAnalyzer<'_> {
             return;
         }
         match stmt {
-            syn::Stmt::Item(_) => self.ok = false,
-            syn::Stmt::Macro(m) => {
-                if !self.macro_is_zero_defid(&m.mac) {
-                    self.ok = false;
-                }
-            }
+            // Every macro invocation allocates >= 1 sequential `LocalExpnId` in `rustc`.
+            // Stripping any macro shifts subsequent `LocalExpnId`s between `.rmeta` and
+            // `.rlib`, causing `rustc_metadata::rmeta::decoder::decode_expn_id` to ICE.
+            syn::Stmt::Item(_) | syn::Stmt::Macro(_) => self.ok = false,
             _ => syn::visit::visit_stmt(self, stmt),
         }
     }
@@ -285,12 +163,8 @@ impl<'ast> Visit<'ast> for TurbineStubAnalyzer<'_> {
                 self.spec.anon_consts += 1;
                 syn::visit::visit_expr_repeat(self, r);
             }
-            syn::Expr::Macro(m) => {
-                if !self.macro_is_zero_defid(&m.mac) {
-                    self.ok = false;
-                }
-            }
-            syn::Expr::Async(_)
+            syn::Expr::Macro(_)
+            | syn::Expr::Async(_)
             | syn::Expr::Const(_)
             | syn::Expr::TryBlock(_)
             | syn::Expr::Verbatim(_)
@@ -354,11 +228,21 @@ impl<'ast> Visit<'ast> for TurbineStubAnalyzer<'_> {
             return;
         }
         let p = attr.path();
+        if p.is_ident("doc") {
+            // `#[doc = concat!(...)]` / `#[doc = include_str!(...)]` expands a macro
+            // and allocates a `LocalExpnId`. Allow only plain string-literal doc attrs.
+            if !matches!(
+                &attr.meta,
+                syn::Meta::NameValue(nv) if matches!(nv.value, syn::Expr::Lit(_))
+            ) {
+                self.ok = false;
+            }
+            return;
+        }
         if !(p.is_ident("allow")
             || p.is_ident("warn")
             || p.is_ident("deny")
             || p.is_ident("expect")
-            || p.is_ident("doc")
             || p.is_ident("cold"))
         {
             self.ok = false;
@@ -366,35 +250,14 @@ impl<'ast> Visit<'ast> for TurbineStubAnalyzer<'_> {
     }
 }
 
-impl TurbineStubAnalyzer<'_> {
-    fn macro_is_zero_defid(&self, mac: &syn::Macro) -> bool {
-        if self.shadowed_macros.contains(SHADOWED_ALL_SENTINEL) {
-            return false;
-        }
-        if mac.path.segments.len() != 1 {
-            return false;
-        }
-        let Some(seg) = mac.path.segments.last() else {
-            return false;
-        };
-        let name = seg.ident.to_string();
-        is_zero_defid_std_macro(&name)
-            && !self.shadowed_macros.contains(&name)
-            && token_stream_is_defid_free(mac.tokens.clone(), self.shadowed_macros)
-    }
-}
-
 /// Analyze a concrete function body for Bazel Turbine SVH stripping, returning the exact
 /// counts of closure and anon-const `DefId`s that must be preserved in the stub, or `None`
-/// when the body contains constructs whose `DefId` count cannot be preserved syntactically.
-pub fn analyze_turbine_body_stub(
-    block: &syn::Block,
-    shadowed_macros: &BTreeSet<String>,
-) -> Option<TurbineBodyStubSpec> {
+/// when the body contains macros or constructs whose `DefIndex` or `LocalExpnId` count
+/// cannot be preserved syntactically.
+pub fn analyze_turbine_body_stub(block: &syn::Block) -> Option<TurbineBodyStubSpec> {
     let mut analyzer = TurbineStubAnalyzer {
         ok: true,
         spec: TurbineBodyStubSpec::default(),
-        shadowed_macros,
     };
     analyzer.visit_block(block);
     analyzer.ok.then_some(analyzer.spec)
@@ -416,11 +279,11 @@ fn build_turbine_stub_block(spec: TurbineBodyStubSpec, loop_stub: &syn::Block) -
     syn::parse_str(&src).ok()
 }
 
-/// Returns `true` iff `block` allocates zero `rustc` `LocalDefId` / `DefIndex` entries.
+/// Returns `true` iff `block` allocates zero `rustc` `LocalDefId` / `DefIndex` and
+/// zero `LocalExpnId` entries.
 #[allow(dead_code)]
 pub fn block_is_def_index_free(block: &syn::Block) -> bool {
-    let empty = BTreeSet::new();
-    analyze_turbine_body_stub(block, &empty) == Some(TurbineBodyStubSpec::default())
+    analyze_turbine_body_stub(block) == Some(TurbineBodyStubSpec::default())
 }
 
 /// Strip eligible concrete function bodies in a Rust source file to `{ loop {} }` and
@@ -762,7 +625,7 @@ fn strip_block_for_mode(
         }
         return Some(stub_block.clone());
     }
-    let spec = analyze_turbine_body_stub(block, shadowed_macros)?;
+    let spec = analyze_turbine_body_stub(block)?;
     build_turbine_stub_block(spec, stub_block)
 }
 
