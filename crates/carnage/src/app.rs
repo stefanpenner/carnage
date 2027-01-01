@@ -4,8 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use crate::{
-    analyze, backtest, check, ci, compare, daemon, driver_client, header, impact, init, profile,
-    rules_tiered, seed, workspace,
+    analyze, check, ci, daemon, driver_client, header, impact, init, seed, workspace,
 };
 use daemon::{DaemonDriverHealth, DaemonRequest, DaemonResponse};
 
@@ -162,12 +161,12 @@ pub fn run() -> ExitCode {
         json_out,
         card_out,
         tcb_crates: core_crates,
-        apply_hot,
-        prune,
+        apply_hot: _,
+        prune: _,
         unlock,
         ratchet_categories,
         from_profile,
-        profile_secs,
+        profile_secs: _,
         verbose,
         force,
         do_init,
@@ -184,9 +183,9 @@ pub fn run() -> ExitCode {
         into_target,
         seed_action,
         seed_profile,
-        max_commits,
-        seed_test,
-        live_check,
+        max_commits: _,
+        seed_test: _,
+        live_check: _,
         ci_action,
         ci_event,
         ci_base_sha,
@@ -669,13 +668,6 @@ pub fn run() -> ExitCode {
                 }
             }
         }
-        Some(Subcommand::Compare) => compare::run_compare_cmd(
-            &ws_dir,
-            pkg.as_deref(),
-            client_env.as_ref(),
-            json_out,
-            ensure_daemon,
-        ),
         Some(Subcommand::ClassifyDiff) => {
             if !old_files.is_empty() || !new_files.is_empty() {
                 if old_files.len() != new_files.len() {
@@ -799,209 +791,6 @@ pub fn run() -> ExitCode {
                 );
             } else {
                 println!("{blast_radius}");
-            }
-            ExitCode::SUCCESS
-        }
-        Some(Subcommand::Profile) => {
-            let state = match workspace::WorkspaceState::discover_structure(&ws_dir) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("carnage profile discover error: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            let profile_text = if let Some(ref p) = from_profile {
-                match std::fs::read_to_string(p) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        eprintln!("carnage profile read {}: {e}", p.display());
-                        return ExitCode::from(1);
-                    }
-                }
-            } else {
-                let target_cmd: Vec<String> = if let Some(ref bname) = bin_name {
-                    let mut bcmd = Command::new("cargo");
-                    bcmd.args(["build", "--release", "--bin", bname])
-                        .env("CARGO_PROFILE_RELEASE_DEBUG", "line-tables-only")
-                        .current_dir(&ws_dir);
-                    if let Some(ref p) = pkg {
-                        bcmd.args(["-p", p]);
-                    }
-                    match bcmd.status() {
-                        Ok(s) if s.success() => {}
-                        Ok(s) => {
-                            eprintln!("carnage profile build failed: {s}");
-                            return ExitCode::from(1);
-                        }
-                        Err(e) => {
-                            eprintln!("carnage profile build error: {e}");
-                            return ExitCode::from(1);
-                        }
-                    }
-                    let bin_path = ws_dir.join("target").join("release").join(bname);
-                    let mut v = vec![bin_path.display().to_string()];
-                    v.extend(passthrough_args.iter().cloned());
-                    v
-                } else if !passthrough_args.is_empty() {
-                    passthrough_args.clone()
-                } else {
-                    eprintln!(
-                        "usage: carnage profile -w <dir> [--bin <name> | --from <file> | -- <cmd...>] [--apply [--prune]]"
-                    );
-                    return ExitCode::from(2);
-                };
-
-                let cache_dir = workspace::ensure_cache_dir(&ws_dir)
-                    .unwrap_or_else(|_| workspace::cache_dir(&ws_dir));
-                let out_path = cache_dir.join("profile.txt");
-                let _ = std::fs::remove_file(&out_path);
-
-                let mut child = match Command::new(&target_cmd[0])
-                    .args(&target_cmd[1..])
-                    .current_dir(&ws_dir)
-                    .spawn()
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!("carnage profile spawn {}: {e}", target_cmd[0]);
-                        return ExitCode::from(1);
-                    }
-                };
-                let pid = child.id().to_string();
-                let secs_str = profile_secs.max(1).to_string();
-                let sample_status = if cfg!(target_os = "macos") {
-                    Command::new("/usr/bin/sample")
-                        .args([&pid, &secs_str, "1", "-file"])
-                        .arg(&out_path)
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                } else {
-                    let perf_data = cache_dir.join("perf.data");
-                    let rec = Command::new("perf")
-                        .args(["record", "-F", "999", "-g", "-p", &pid, "-o"])
-                        .arg(&perf_data)
-                        .args(["--", "sleep", &secs_str])
-                        .status();
-                    if rec.as_ref().is_ok_and(|s| s.success()) {
-                        let script = Command::new("perf")
-                            .args(["script", "-i"])
-                            .arg(&perf_data)
-                            .output();
-                        if let Ok(o) = script {
-                            let _ = std::fs::write(&out_path, &o.stdout);
-                        }
-                    }
-                    rec
-                };
-                let _ = child.wait();
-                if let Err(e) = sample_status {
-                    eprintln!("carnage profile sampler error: {e}");
-                    return ExitCode::from(1);
-                }
-                match std::fs::read_to_string(&out_path) {
-                    Ok(t) => t,
-                    Err(_) => {
-                        eprintln!(
-                            "carnage profile: process exited before the 1ms sampler could attach; run a workload lasting >=100ms"
-                        );
-                        return ExitCode::from(1);
-                    }
-                }
-            };
-
-            let crate_list: Vec<(String, Vec<String>, bool)> = state
-                .crates
-                .values()
-                .map(|info| {
-                    let meta = std::fs::read_to_string(info.manifest_dir.join("Cargo.toml"))
-                        .map(|s| rules_tiered::parse_crate_meta(&s))
-                        .unwrap_or_default();
-                    let is_hot = meta.hot || !meta.hot_modules.is_empty();
-                    let mut targets = vec![info.lib_name.clone()];
-                    let bin_dir = info.manifest_dir.join("src").join("bin");
-                    if let Ok(entries) = std::fs::read_dir(&bin_dir) {
-                        for entry in entries.flatten() {
-                            if let Some(stem) = entry.path().file_stem().and_then(|s| s.to_str()) {
-                                let norm = stem.replace('-', "_");
-                                if !targets.contains(&norm) {
-                                    targets.push(norm);
-                                }
-                            }
-                        }
-                    }
-                    (info.name.clone(), targets, is_hot)
-                })
-                .collect();
-            let stacks = profile::parse_profile_stacks(&profile_text);
-            let report = profile::attribute_stacks_to_workspace_crates(&stacks, &crate_list);
-
-            if apply_hot {
-                for hit in &report.crates {
-                    if let Some(hot_val) = hit.action.applied_hot(prune)
-                        && let Some(info) = state.crates.get(&hit.crate_name)
-                    {
-                        let toml_path = info.manifest_dir.join("Cargo.toml");
-                        if let Ok(raw) = std::fs::read_to_string(&toml_path) {
-                            let patched = profile::patch_cargo_toml_hot_scoped(
-                                &raw,
-                                hot_val,
-                                &hit.hot_modules,
-                            );
-                            if let Err(e) = std::fs::write(&toml_path, patched) {
-                                eprintln!("carnage profile apply {}: {e}", toml_path.display());
-                                return ExitCode::from(1);
-                            }
-                        }
-                    }
-                }
-            }
-
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            } else {
-                print!("{}", profile::format_profile_card(&report));
-                // Also immediately show top hardware-floor AST findings for the >=5% hot modules.
-                let ws_canon = std::fs::canonicalize(&ws_dir).unwrap_or_else(|_| ws_dir.clone());
-                let mut inline_findings = Vec::new();
-                for hit in report.crates.iter().filter(|c| c.pct >= 5.0) {
-                    if let Some(info) = state.crates.get(&hit.crate_name) {
-                        let scope_meta = rules_tiered::CrateMeta {
-                            hot: hit.hot_modules.is_empty(),
-                            hot_modules: hit.hot_modules.clone(),
-                            ..Default::default()
-                        };
-                        for fp in &info.rs_files {
-                            let rel = fp
-                                .strip_prefix(&ws_canon)
-                                .or_else(|_| fp.strip_prefix(&ws_dir))
-                                .unwrap_or(fp)
-                                .display()
-                                .to_string();
-                            if !scope_meta.file_is_hot(&rel) {
-                                continue;
-                            }
-                            if let Ok(src) = std::fs::read_to_string(fp)
-                                && let Ok(parsed) = syn::parse_file(&src)
-                            {
-                                inline_findings.extend(rules_tiered::audit_hot_file(
-                                    &hit.crate_name,
-                                    &rel,
-                                    &parsed,
-                                ));
-                            }
-                        }
-                    }
-                }
-                if !inline_findings.is_empty() {
-                    println!("HOT_FINDINGS|count:{} (top 8):", inline_findings.len());
-                    for h in inline_findings.iter().take(8) {
-                        println!(
-                            "  HOT|L{}|{}|{}:{}|{} -> {}",
-                            h.layer, h.rule, h.file, h.line, h.item, h.suggestion
-                        );
-                    }
-                }
             }
             ExitCode::SUCCESS
         }
@@ -1169,37 +958,6 @@ pub fn run() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
-            }
-        }
-        Some(Subcommand::InternalBacktest) => {
-            let cfg = backtest::BacktestConfig {
-                max_commits,
-                seed_test,
-                live_check,
-                max_live_commits: 3,
-            };
-            match backtest::run_backtest(&ws_dir, &cfg) {
-                Ok(report) => {
-                    if json_out {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&report).unwrap_or_default()
-                        );
-                    } else {
-                        print!("{}", backtest::format_backtest_card(&report));
-                    }
-                    if report.errors.false_greens > 0
-                        || report.errors.seed_soundness_failures > 0
-                    {
-                        ExitCode::from(1)
-                    } else {
-                        ExitCode::SUCCESS
-                    }
-                }
-                Err(e) => {
-                    eprintln!("carnage _backtest error: {e}");
-                    ExitCode::from(1)
-                }
             }
         }
         None => {

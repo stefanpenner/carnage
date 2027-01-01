@@ -46,14 +46,12 @@ toml_edit = { version = "0.25", default-features = false, features = ["parse", "
 [package.metadata.carnage]
 allow_io = [
     "app",
-    "backtest",
     "bin::carnage_header",
     "bin::stress",
     "callgraph",
     "check",
     "ci",
     "ci::executor",
-    "compare",
     "daemon",
     "daemon::check",
     "daemon::scope",

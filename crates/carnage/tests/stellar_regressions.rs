@@ -246,37 +246,6 @@ fn out_dir_build_rs_workspace_stays_on_fast_path_and_fails_closed_on_spec_edit()
 }
 
 #[test]
-fn carnage_compare_fails_loud_when_workspace_fails_initial_check() {
-    let ws = TempWs::new("carnage_compare_fail_loud");
-    fs::create_dir_all(ws.root.join("src")).unwrap();
-    fs::write(
-        ws.root.join("Cargo.toml"),
-        "[package]\nname = \"broken_cmp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
-    fs::write(
-        ws.root.join("src/lib.rs"),
-        "pub fn broken() -> usize { \"not_usize\" }\n",
-    )
-    .unwrap();
-
-    let out = Command::new(carnage_bin())
-        .args(["compare", "-w"])
-        .arg(&ws.root)
-        .output()
-        .expect("carnage compare");
-    assert!(
-        !out.status.success(),
-        "carnage compare must exit non-zero on broken workspace"
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        !stdout.contains("MISSED"),
-        "carnage compare must never falsely print MISSED when warmup fails: {stdout}"
-    );
-}
-
-#[test]
 fn broken_spec_plus_unrelated_unused_pub_fn_never_false_greens() {
     let ws = TempWs::new("carnage_stellar_p0_cutoff");
     build_stellar_fixture(&ws.root);
