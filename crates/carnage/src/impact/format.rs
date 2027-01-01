@@ -1,10 +1,7 @@
 //! Colorized terminal cards, `--explain` witness trees, Markdown summaries, and `git-mq` JSON v1.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
-
-use serde::{Deserialize, Serialize};
 
 use super::{BoundaryKind, ImpactMode, ImpactReport};
 
@@ -207,87 +204,39 @@ pub fn format_impact_markdown(report: &ImpactReport) -> String {
     md
 }
 
-// --- Exact `git-mq` JSON v1 impact wire types (`git-mq/src/core/impact.rs` + `engine/impact.rs`) ---
+pub use carnage_core::scope::{
+    GitMqChange, GitMqFileChange, GitMqImpactRequest, GitMqImpactResponse, GitMqItemImpact,
+};
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct GitMqFileChange {
-    pub status: String,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct GitMqChange {
-    pub id: String,
-    #[serde(default)]
-    pub paths: Vec<String>,
-    #[serde(default)]
-    pub file_changes: Vec<GitMqFileChange>,
-    /// Optional commit SHA for symbol-level `gate.rs` + `callgraph` diff analysis in 1 call.
-    #[serde(default)]
-    pub head_sha: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct GitMqImpactRequest {
-    #[serde(default = "default_schema_version")]
-    pub schema_version: u32,
-    pub base_sha: String,
-    #[serde(default)]
-    pub changes: Vec<GitMqChange>,
-}
-
-fn default_schema_version() -> u32 {
-    1
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GitMqItemImpact {
-    pub mode: String,
-    pub barrier_class: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    pub affected: Vec<String>,
-    pub verify: Vec<String>,
-    pub fast_lane: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GitMqImpactResponse {
-    pub schema_version: u32,
-    pub results: BTreeMap<String, GitMqItemImpact>,
-}
-
-impl GitMqItemImpact {
-    pub fn from_report(rep: &ImpactReport) -> Self {
-        let is_barrier = rep.mode == ImpactMode::Full;
-        let barrier_class = if !is_barrier {
-            "none"
-        } else if let Some(b) = &rep.boundary_hit {
-            match b.boundary {
-                BoundaryKind::HiddenSyntax | BoundaryKind::NonTestTarget => "structural",
-                BoundaryKind::ImplicitDispatch | BoundaryKind::ImplicitEntry => "structural",
-            }
-        } else {
-            "structural"
-        };
-        let reason = rep
-            .boundary_hit
-            .as_ref()
-            .map(|b| format!("{}: {} ({}:{})", b.boundary.label(), b.detail, b.file, b.line))
-            .or_else(|| rep.reason.clone());
-        let verify = if is_barrier {
-            Vec::new()
-        } else {
-            rep.targets.clone()
-        };
-        Self {
-            mode: if is_barrier { "barrier" } else { "scoped" }.into(),
-            barrier_class: barrier_class.into(),
-            reason,
-            affected: rep.affected.clone(),
-            verify,
-            fast_lane: rep.fast_lane && !is_barrier,
+pub fn git_mq_item_from_report(rep: &ImpactReport) -> GitMqItemImpact {
+    let is_barrier = rep.mode == ImpactMode::Full;
+    let barrier_class = if !is_barrier {
+        "none"
+    } else if let Some(b) = &rep.boundary_hit {
+        match b.boundary {
+            BoundaryKind::HiddenSyntax | BoundaryKind::NonTestTarget => "structural",
+            BoundaryKind::ImplicitDispatch | BoundaryKind::ImplicitEntry => "structural",
         }
+    } else {
+        "structural"
+    };
+    let reason = rep
+        .boundary_hit
+        .as_ref()
+        .map(|b| format!("{}: {} ({}:{})", b.boundary.label(), b.detail, b.file, b.line))
+        .or_else(|| rep.reason.clone());
+    let verify = if is_barrier {
+        Vec::new()
+    } else {
+        rep.targets.clone()
+    };
+    GitMqItemImpact {
+        mode: if is_barrier { "barrier" } else { "scoped" }.into(),
+        barrier_class: barrier_class.into(),
+        reason,
+        affected: rep.affected.clone(),
+        verify,
+        fast_lane: rep.fast_lane && !is_barrier,
     }
 }
 
@@ -362,7 +311,7 @@ mod tests {
         assert!(text.contains("FAIL-CLOSED Boundary 2 (impl Trait dispatch)"));
         assert!(text.contains("src/fmt.rs:42"));
 
-        let mq = GitMqItemImpact::from_report(&rep);
+        let mq = git_mq_item_from_report(&rep);
         assert_eq!(mq.mode, "scoped");
         assert!(!mq.fast_lane);
         assert!(mq.reason.as_deref().unwrap_or("").contains("Boundary 2"));

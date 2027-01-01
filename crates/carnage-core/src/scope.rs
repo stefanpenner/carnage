@@ -4,14 +4,98 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+/// Pure cache-base resolution shared across workspace caches and CGR1.
+pub fn resolve_cache_base_dir(
+    carnage_cache_dir: Option<&str>,
+    xdg_cache_home: Option<&str>,
+    home: Option<&str>,
+    temp_dir: PathBuf,
+) -> PathBuf {
+    if let Some(v) = carnage_cache_dir
+        && !v.is_empty()
+    {
+        return PathBuf::from(v);
+    }
+    if let Some(v) = xdg_cache_home
+        && !v.is_empty()
+    {
+        return PathBuf::from(v).join("carnage");
+    }
+    if let Some(v) = home
+        && !v.is_empty()
+    {
+        return PathBuf::from(v).join(".cache").join("carnage");
+    }
+    temp_dir.join("carnage")
+}
 
 pub use crate::gate::{
     FileFingerprint, GateDecision, check_fn_isolation_eligibility,
     check_sig_and_body_eligibility, check_test_isolation_eligibility, crate_interface_svh_hex,
     evaluate_gate, fingerprint_source,
 };
+
+/// File metadata stamp shared across workspace caches and build-input trackers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+    pub len: u64,
+}
+
+// --- Exact `git-mq` JSON v1 impact wire types (`git-mq/src/core/impact.rs` + `engine/impact.rs`) ---
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitMqFileChange {
+    pub status: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitMqChange {
+    pub id: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub file_changes: Vec<GitMqFileChange>,
+    /// Optional commit SHA for symbol-level `gate.rs` + `callgraph` diff analysis in 1 call.
+    #[serde(default)]
+    pub head_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitMqImpactRequest {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub base_sha: String,
+    #[serde(default)]
+    pub changes: Vec<GitMqChange>,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitMqItemImpact {
+    pub mode: String,
+    pub barrier_class: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub affected: Vec<String>,
+    pub verify: Vec<String>,
+    pub fast_lane: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitMqImpactResponse {
+    pub schema_version: u32,
+    pub results: BTreeMap<String, GitMqItemImpact>,
+}
 
 /// Canonical fail-closed scope verdict shared across local checks, `carnage ci`, and `carnage impact`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

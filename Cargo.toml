@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/carnage", "crates/carnage-core", "crates/carnage-lint", "examples"]
+members = ["crates/carnage", "crates/carnage-cgr1", "crates/carnage-core", "crates/carnage-lint", "examples"]
 exclude = [
     "fixtures/bench-ws",
     "crates/carnage-driver",

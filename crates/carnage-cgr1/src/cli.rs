@@ -8,20 +8,20 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use crate::cgr1::eval::{
+use crate::eval::{
     Cgr1Decision, Cgr1DiffEntry, Cgr1EditSummary, Cgr1EvalRequest, Cgr1EvalResult, evaluate_cgr1,
 };
-use crate::cgr1::linker::{run_link_capture, run_rustc_wrapper};
-use crate::cgr1::oci::{
+use crate::linker::{run_link_capture, run_rustc_wrapper};
+use crate::oci::{
     ghcr_pull_cgr1, ghcr_push_cgr1, local_tree_cache_path, resolve_ghcr_repo, resolve_ghcr_token,
 };
-use crate::cgr1::producer::{
+use crate::producer::{
     Cgr1BuildOptions, build_cgr1_archive, compute_cgr1_build_digest,
     discover_cgr1_archive_for_tree, ensure_tree_sha,
 };
-use crate::cgr1::wire::{Cgr1Archive, Cgr1ByteSource};
-use crate::gate::{FileFingerprint, GateDecision, evaluate_gate, fingerprint_source};
-use crate::impact::format::{GitMqImpactRequest, GitMqImpactResponse, GitMqItemImpact};
+use crate::wire::{Cgr1Archive, Cgr1ByteSource};
+use carnage_core::gate::{FileFingerprint, GateDecision, evaluate_gate, fingerprint_source};
+use carnage_core::scope::{GitMqImpactRequest, GitMqImpactResponse, GitMqItemImpact};
 
 /// Single-fd seek-only byte source (`R: Read + Seek`) with atomic inode snapshot isolation
 /// and zero `std::fs::File` type references.
@@ -266,7 +266,7 @@ fn source_has_macro_call(src: &str, name: &str) -> bool {
             {
                 has_opaque_macro_edit = true;
             }
-            let owner_units: Vec<(crate::cgr1::Cgr1TargetKind, String, String)> = self
+            let owner_units: Vec<(crate::Cgr1TargetKind, String, String)> = self
                 .archive
                 .dir
                 .find_input_units(rel)
@@ -448,13 +448,13 @@ pub fn read_tree_diff_entries(
 
 fn qualified_symbol_for_unit_file(
     rel: &str,
-    tkind: crate::cgr1::Cgr1TargetKind,
+    tkind: crate::Cgr1TargetKind,
     crate_name: &str,
     target_name: &str,
     fn_name: &str,
 ) -> String {
     match tkind {
-        crate::cgr1::Cgr1TargetKind::Integration | crate::cgr1::Cgr1TargetKind::CustomHarness => {
+        crate::Cgr1TargetKind::Integration | crate::Cgr1TargetKind::CustomHarness => {
             let root_ident = target_name.replace('-', "_");
             let after_tests = rel
                 .split_once("/tests/")
@@ -471,7 +471,7 @@ fn qualified_symbol_for_unit_file(
             let inner = sub.strip_prefix(&dir_prefix).unwrap_or(sub);
             qualify_subpath(&root_ident, inner, fn_name, true)
         }
-        crate::cgr1::Cgr1TargetKind::Bin | crate::cgr1::Cgr1TargetKind::BinTest => {
+        crate::Cgr1TargetKind::Bin | crate::Cgr1TargetKind::BinTest => {
             let root_ident = target_name.replace('-', "_");
             let after_src = rel
                 .split_once("/src/")
@@ -488,7 +488,7 @@ fn qualified_symbol_for_unit_file(
             let inner = sub.strip_prefix(&bin_dir).unwrap_or(sub);
             qualify_subpath(&root_ident, inner, fn_name, true)
         }
-        crate::cgr1::Cgr1TargetKind::Lib | crate::cgr1::Cgr1TargetKind::LibRlib => {
+        crate::Cgr1TargetKind::Lib | crate::Cgr1TargetKind::LibRlib => {
             let crate_ident = crate_name.replace('-', "_");
             let after_src = rel
                 .split_once("/src/")
@@ -527,7 +527,7 @@ fn qualify_subpath(root_ident: &str, sub: &str, fn_name: &str, is_main_root: boo
 /// Opt-in `git-mq` JSON v1 batch fast path (`CARNAGE_CGR1_GIT_MQ=1`).
 /// Shares one `Cgr1QuerySession` (one fd, one `build_digest`, one drift diff, cached blobs/shards)
 /// across all queued commits with zero `cargo metadata` and zero untouched-file parsing.
-pub(crate) fn try_git_mq_batch_via_cgr1(
+pub fn try_git_mq_batch_via_cgr1(
     root: &Path,
     req: &GitMqImpactRequest,
 ) -> Option<GitMqImpactResponse> {
@@ -580,19 +580,19 @@ pub(crate) fn try_git_mq_batch_via_cgr1(
             continue;
         }
         let any_unresolved_data_unit = session.archive.dir.units.iter().any(|u| {
-            (u.flags & crate::cgr1::UNIT_FLAG_HAS_DATA_INCLUDE) != 0
-                && (u.flags & crate::cgr1::UNIT_FLAG_INCOMPLETE) != 0
+            (u.flags & crate::UNIT_FLAG_HAS_DATA_INCLUDE) != 0
+                && (u.flags & crate::UNIT_FLAG_INCOMPLETE) != 0
         });
         if !any_unresolved_data_unit
             && entries.iter().all(|(_, p)| {
-                crate::ci::scope::is_non_code_path(p)
+                crate::workspace_graph::is_non_code_path(p)
                     && session.archive.dir.find_input_units(p).is_none()
             })
         {
-            let has_ratchet = entries.iter().any(|(_, p)| crate::ci::scope::is_ratchet_path(p));
+            let has_ratchet = entries.iter().any(|(_, p)| crate::workspace_graph::is_ratchet_path(p));
             let ratchet_unsafe = has_ratchet
                 && entries.iter().any(|(st, p)| {
-                    if !crate::ci::scope::is_ratchet_path(p) {
+                    if !crate::workspace_graph::is_ratchet_path(p) {
                         return false;
                     }
                     let abs = root.join(p);
@@ -1034,7 +1034,7 @@ fn run_cgr1_inspect_cli(args: &[String]) -> ExitCode {
                 has_opaque_macro_edit: false,
             },
         };
-        let res = crate::cgr1::evaluate_cgr1(&mut archive, &req);
+        let res = crate::evaluate_cgr1(&mut archive, &req);
         println!("eval({f}::{sym}): {:#?}", res.decision);
     }
     ExitCode::SUCCESS

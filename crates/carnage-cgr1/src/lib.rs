@@ -1,30 +1,29 @@
-//! `CGR1` — Lazy-Sharded Call Graph Reverse Index v1 (`#![forbid(unsafe_code)]`).
-//!
-//! Pure TCB modules (`wire`, `obj_reloc`, `eval`) perform zero I/O and verify every byte,
-//! offset, CRC32, BLAKE3 digest, CSR bound, and sorted UTF-8 key before admitting an index.
-//! I/O, Cargo/linker capture, atomic publication, and CLI live in `producer`.
+//! `CGR1` — Lazy-Sharded Call Graph Reverse Index v1, workspace dependency graph, and
+//! build-input tracking (`#![forbid(unsafe_code)]`).
 #![forbid(unsafe_code)]
 
+pub mod build_inputs;
 pub mod cli;
 pub mod contract;
-pub mod demangle;
+pub(crate) mod demangle;
 pub mod eval;
-pub mod linker;
+pub(crate) mod linker;
 pub mod obj_reloc;
 pub mod oci;
 pub mod producer;
 pub(crate) mod scan;
 pub mod wire;
+pub mod workspace_graph;
 
 pub use cli::{Cgr1QuerySession, open_cgr1_file};
-pub use contract::{contract_single_shard, contract_workspace_shards};
+pub use contract::contract_workspace_shards;
 
 pub use eval::{
     Cgr1Decision, Cgr1DiffEntry, Cgr1EditSummary, Cgr1EvalRequest, Cgr1EvalResult,
     Cgr1ShadowReport, compare_shadow_prediction, evaluate_cgr1,
 };
 pub use obj_reloc::{
-    ObjParseOutcome, ObjRelocGraph, demangle_rust_path, parse_archive_relocs,
+    ObjParseOutcome, ObjRelocGraph, demangle_rust_path,
     parse_object_or_archive,
 };
 pub use wire::{

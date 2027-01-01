@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 pub const CGR1_MAGIC: &[u8; 4] = b"CGR1";
 pub const CGR1_VERSION: u32 = 1;
-pub const MAX_SHARD_BYTES: u32 = 64 * 1024 * 1024;
-pub const MAX_DIR_BYTES: u32 = 64 * 1024 * 1024;
-pub const MAX_DECODED_SHARD_STRING_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_SHARD_BYTES: u32 = 64 * 1024 * 1024;
+pub(crate) const MAX_DIR_BYTES: u32 = 64 * 1024 * 1024;
+pub(crate) const MAX_DECODED_SHARD_STRING_BYTES: usize = 64 * 1024 * 1024;
 
 // Unit-level flags in Cgr1UnitDir::flags.
 pub const UNIT_FLAG_INCOMPLETE: u32 = 1 << 0;
@@ -15,7 +15,7 @@ pub const UNIT_FLAG_SHARED_SECTION: u32 = 1 << 1;
 pub const UNIT_FLAG_BOUNDARY: u32 = 1 << 2;
 pub const UNIT_FLAG_HAS_BIN_EXE: u32 = 1 << 3;
 pub const UNIT_FLAG_HAS_DATA_INCLUDE: u32 = 1 << 4;
-pub const UNIT_KNOWN_FLAGS: u32 = UNIT_FLAG_INCOMPLETE
+pub(crate) const UNIT_KNOWN_FLAGS: u32 = UNIT_FLAG_INCOMPLETE
     | UNIT_FLAG_SHARED_SECTION
     | UNIT_FLAG_BOUNDARY
     | UNIT_FLAG_HAS_BIN_EXE
@@ -27,7 +27,7 @@ pub const NODE_FLAG_BOUNDARY: u32 = 1 << 1;
 pub const NODE_FLAG_COLLAPSED_SECTION: u32 = 1 << 2;
 pub const NODE_FLAG_INIT_ROOT: u32 = 1 << 3;
 pub const NODE_FLAG_VTABLE_DATA: u32 = 1 << 4;
-pub const NODE_KNOWN_FLAGS: u32 = NODE_FLAG_TEST
+pub(crate) const NODE_KNOWN_FLAGS: u32 = NODE_FLAG_TEST
     | NODE_FLAG_BOUNDARY
     | NODE_FLAG_COLLAPSED_SECTION
     | NODE_FLAG_INIT_ROOT
@@ -545,7 +545,7 @@ fn validate_strictly_sorted_keys(name: &str, keys: &[String]) -> Result<(), Stri
     Ok(())
 }
 
-pub fn encode_shard(shard: &Cgr1Shard) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_shard(shard: &Cgr1Shard) -> Result<Vec<u8>, String> {
     shard.rev_edges.validate("shard.rev_edges", shard.nodes.len(), shard.nodes.len())?;
     validate_strictly_sorted_keys("listed_tests", &shard.listed_tests)?;
     let mut out = Vec::with_capacity(256 + shard.nodes.len() * 20);

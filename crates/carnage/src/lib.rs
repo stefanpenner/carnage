@@ -1,9 +1,9 @@
 pub mod analyze;
 pub mod app;
 pub mod backtest;
-pub mod build_inputs;
+pub use carnage_cgr1 as cgr1;
+pub use carnage_cgr1::build_inputs;
 pub mod callgraph;
-pub mod cgr1;
 pub mod check;
 pub mod ci;
 pub mod cli;

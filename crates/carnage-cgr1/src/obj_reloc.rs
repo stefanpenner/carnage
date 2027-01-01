@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cgr1::wire::{
+use crate::wire::{
     NODE_FLAG_COLLAPSED_SECTION, NODE_FLAG_INIT_ROOT, NODE_FLAG_VTABLE_DATA,
 };
 
@@ -291,7 +291,7 @@ pub fn parse_object_or_archive(bytes: &[u8]) -> ObjParseOutcome {
 }
 
 /// Parses every `.o` member inside a Unix/BSD/GNU `ar` archive (`.rlib`).
-pub fn parse_archive_relocs(bytes: &[u8]) -> ObjParseOutcome {
+pub(crate) fn parse_archive_relocs(bytes: &[u8]) -> ObjParseOutcome {
     if !bytes.starts_with(b"!<arch>\n") {
         return ObjParseOutcome::Incomplete("not an ar archive".into());
     }

@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cgr1::wire::{
+use crate::wire::{
     Cgr1Node, Cgr1Shard, Csr, NODE_FLAG_BOUNDARY, NODE_FLAG_COLLAPSED_SECTION,
     NODE_FLAG_INIT_ROOT, NODE_FLAG_TEST, blake3_bridge_id,
 };
@@ -61,7 +61,7 @@ fn contains_segment_for_crate(demangled: &str, crate_ident: &str) -> bool {
 }
 
 /// Returns true iff `node` must remain pinned in the contracted shard.
-pub fn is_pinned_node(
+pub(crate) fn is_pinned_node(
     node: &Cgr1Node,
     ws_crate_idents: &BTreeSet<String>,
     cross_unit_syms: &BTreeSet<String>,
@@ -92,7 +92,7 @@ pub fn is_pinned_node(
 }
 
 /// Computes the set of raw `sym_key`s appearing in 2 or more shards across the workspace.
-pub fn compute_cross_unit_symbols(shards: &[Cgr1Shard]) -> BTreeSet<String> {
+pub(crate) fn compute_cross_unit_symbols(shards: &[Cgr1Shard]) -> BTreeSet<String> {
     let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
     for shard in shards {
         let mut seen_in_shard: BTreeSet<&str> = BTreeSet::new();
@@ -190,15 +190,7 @@ fn eliminate_vertices(
 /// Contracts a single shard while preserving 100% reachability between all pinned nodes.
 /// Stamps `bridge_id` on every pinned linkable symbol before clearing `sym_key` so shards remain
 /// algebraically composable under partial PR splicing.
-pub fn contract_single_shard(
-    shard: Cgr1Shard,
-    ws_crate_idents: &BTreeSet<String>,
-    cross_unit_syms: &BTreeSet<String>,
-) -> Cgr1Shard {
-    contract_single_shard_with_bridges(shard, ws_crate_idents, cross_unit_syms, &BTreeSet::new())
-}
-
-pub fn contract_single_shard_with_bridges(
+pub(crate) fn contract_single_shard_with_bridges(
     shard: Cgr1Shard,
     ws_crate_idents: &BTreeSet<String>,
     cross_unit_syms: &BTreeSet<String>,

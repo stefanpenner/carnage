@@ -1,0 +1,21 @@
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "carnage_cgr1",
+    crate_name = "carnage_cgr1",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "//crates/carnage-core:carnage_core",
+        "@carnage_crates//:blake3",
+        "@carnage_crates//:proc-macro2",
+        "@carnage_crates//:serde",
+        "@carnage_crates//:serde_json",
+        "@carnage_crates//:syn",
+    ],
+)

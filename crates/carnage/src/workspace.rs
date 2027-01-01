@@ -27,12 +27,7 @@ pub use out_dir::{
 };
 use out_dir::{OutDirContext, file_shadows_out_dir_macros};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileStamp {
-    pub mtime_secs: u64,
-    pub mtime_nanos: u32,
-    pub len: u64,
-}
+pub use carnage_core::scope::FileStamp;
 
 pub fn read_file_stamp(p: &Path) -> Option<FileStamp> {
     let m = fs::metadata(p).ok()?;
@@ -392,29 +387,7 @@ pub struct WorkspaceState {
 
 const CACHEDIR_TAG_CONTENT: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by carnage.\n";
 
-fn resolve_cache_base_dir(
-    carnage_cache_dir: Option<&str>,
-    xdg_cache_home: Option<&str>,
-    home: Option<&str>,
-    temp_dir: PathBuf,
-) -> PathBuf {
-    if let Some(v) = carnage_cache_dir
-        && !v.is_empty()
-    {
-        return PathBuf::from(v);
-    }
-    if let Some(v) = xdg_cache_home
-        && !v.is_empty()
-    {
-        return PathBuf::from(v).join("carnage");
-    }
-    if let Some(v) = home
-        && !v.is_empty()
-    {
-        return PathBuf::from(v).join(".cache").join("carnage");
-    }
-    temp_dir.join("carnage")
-}
+use carnage_core::scope::resolve_cache_base_dir;
 
 /// Base directory for all ephemeral carnage caches (`$CARNAGE_CACHE_DIR`,
 /// `$XDG_CACHE_HOME/carnage`, `$HOME/.cache/carnage`, or `<temp_dir>/carnage`).
