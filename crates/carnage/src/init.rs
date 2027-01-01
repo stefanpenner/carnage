@@ -104,7 +104,7 @@ strip = false
 packs = [\"fast\", \"safe\", \"live\", \"verify\"]
 ```
 
-Blood treats libraries as core by default under `safe`.
+Carnage treats libraries as core by default under `safe`.
 Grant only the capabilities a member needs in its `Cargo.toml`.
 
 ```toml
@@ -117,8 +117,14 @@ allow_ffi = [\"bindings\"]
 - `carnage daemon -w . &` — start the resident worker
 - `carnage check -w .` — run warm function-body type/borrow check
 - `carnage test -w .` — run Cranelift hot-patched, scoped tests
+- `carnage ratchet -w . --check` — verify `.carnage/ratchet.txt` allowlist
 - `carnage status -w .` — inspect cache hits and driver status (`driver=ready`)
 - `carnage stop -w .` — stop the resident worker
+
+## Bazel, CI, and Merge Queue Wiring
+- **Bazel Turbine:** Pin `@carnage` in `MODULE.bazel`, add `carnage_svh_driver`, and enable `--config=carnage-turbine` on both developer (`remote-exec`, `cross-rbe`) and verify (`rbe-verify`, `remote-exec-windows`) configs in `.bazelrc`.
+- **CI:** Run `carnage ratchet -w . --check` (or `stefanpenner/carnage`) in `.github/workflows/ci.yml`.
+- **Merge queue (`git-mq`):** Enforce `carnage ratchet -w . --check` in `pre_submit` / `.mq.toml` and wire `carnage classify-diff --json` in `[impact]`.
 
 ## Code Layout Rules
 - Put hot logic in concrete functions (non-generic, non-`#[inline]`, non-`const`, non-`async`, non-`impl Trait`).
