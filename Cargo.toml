@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/carnage", "crates/carnage-lint", "examples"]
+members = ["crates/carnage", "crates/carnage-core", "crates/carnage-lint", "examples"]
 exclude = [
     "fixtures/bench-ws",
     "crates/carnage-driver",
@@ -36,7 +36,7 @@ enable = ["test_impure"]
 [workspace.metadata.carnage.paths."crates/carnage/src/cli.rs"]
 enable = ["test_impure"]
 
-[workspace.metadata.carnage.paths."crates/carnage/src/gate.rs"]
+[workspace.metadata.carnage.paths."crates/carnage-core/src/gate/**"]
 enable = ["test_impure"]
 
 [workspace.metadata.carnage.paths."crates/carnage/src/cranelift_cache.rs"]

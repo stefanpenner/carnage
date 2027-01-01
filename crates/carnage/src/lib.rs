@@ -11,8 +11,7 @@ pub mod compare;
 pub mod cranelift_cache;
 pub mod daemon;
 pub mod driver_client;
-pub mod gate;
-pub mod header;
+pub use carnage_core::{gate, header, scope};
 pub mod hot_runner;
 pub mod impact;
 pub mod init;
@@ -25,7 +24,6 @@ pub use carnage_lint::ratchet::{
 };
 pub use carnage_lint::{os_seam, profile, promises, proven, ratchet, tcb};
 pub mod rules_tiered;
-pub mod scope;
 pub mod seed;
 pub mod test_purity;
 pub mod workspace;

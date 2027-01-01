@@ -7,28 +7,18 @@ exports_files(["Cargo.toml"])
 
 # Lightweight pure-Rust `carnage-header` ("Bazel Turbine for Rust") binary.
 # Builds natively for any Bazel exec platform (macOS arm64, Linux x86_64 RBE)
-# with zero Cranelift or C dependencies.
+# with zero Cranelift or C dependencies by linking only `//crates/carnage-core`.
 rust_binary(
     name = "carnage_header",
-    srcs = [
-        "src/bin/carnage_header.rs",
-        "src/gate.rs",
-        "src/header.rs",
-    ],
+    srcs = ["src/bin/carnage_header.rs"],
     crate_root = "src/bin/carnage_header.rs",
     edition = "2024",
-    deps = [
-        "@carnage_crates//:blake3",
-        "@carnage_crates//:proc-macro2",
-        "@carnage_crates//:quote",
-        "@carnage_crates//:serde",
-        "@carnage_crates//:syn",
-    ],
+    deps = ["//crates/carnage-core:carnage_core"],
 )
 
 rust_test(
     name = "carnage_header_test",
-    crate = ":carnage_header",
+    crate = "//crates/carnage-core:carnage_core",
     data = ["@rules_rust//rust/toolchain:current_rust_toolchain"],
     env = {
         "RUSTC": "$(RUSTC)",
@@ -48,7 +38,10 @@ rust_library(
     ),
     crate_root = "src/lib.rs",
     edition = "2024",
-    deps = ["//crates/carnage-lint:carnage_lint"] + all_crate_deps(normal = True),
+    deps = [
+        "//crates/carnage-core:carnage_core",
+        "//crates/carnage-lint:carnage_lint",
+    ] + all_crate_deps(normal = True),
 )
 
 rust_binary(

@@ -1,0 +1,30 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "carnage_core",
+    crate_name = "carnage_core",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "@carnage_crates//:blake3",
+        "@carnage_crates//:proc-macro2",
+        "@carnage_crates//:quote",
+        "@carnage_crates//:serde",
+        "@carnage_crates//:syn",
+    ],
+)
+
+rust_test(
+    name = "carnage_core_test",
+    crate = ":carnage_core",
+    data = ["@rules_rust//rust/toolchain:current_rust_toolchain"],
+    env = {
+        "RUSTC": "$(RUSTC)",
+    },
+    toolchains = ["@rules_rust//rust/toolchain:current_rust_toolchain"],
+)
