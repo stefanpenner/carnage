@@ -43,17 +43,22 @@ carnage status  -w /path/to/workspace          # confirm driver status and cache
 
 carnage check   -w /path/to/workspace          # fast concrete-body check
 carnage test    -w /path/to/workspace          # hot-patched, scoped tests (auto-starts daemon)
-carnage compare -w /path/to/workspace          # side-by-side cargo vs carnage benchmark
 carnage ratchet -w /path/to/workspace --init   # lock velocity, build.rs, and sans-IO ratchets in CI
+carnage classify-diff --base main --head HEAD --json # blast-radius check for merge queues
 ```
 
 When the nightly driver ABI differs from the workspace toolchain, the daemon reverts to one-shot isolated `rustc` ([fallback measurements](docs/benchmarks.md#1-local-v020-verification-and-driver-abi-fallback)). For `--release` builds after splitting crates or removing `#[inline]`, add `lto = "thin"` under `[profile.release]` to recover cross-crate inlining.
 
 **Bazel (Bzlmod):**
 ```starlark
-bazel_dep(name = "carnage", version = "0.2.0")
-git_override(module_name = "carnage", remote = "https://github.com/stefanpenner/carnage.git", commit = "8207be1f7b45e2743bd27f6e0025cc847ce4974f")
+bazel_dep(name = "carnage", version = "0.1.0")
+archive_override(
+    module_name = "carnage",
+    strip_prefix = "carnage-4fcbf58bfdde2123d00cd00d0d7bf4df779e9be8",
+    urls = ["https://github.com/stefanpenner/carnage/archive/4fcbf58bfdde2123d00cd00d0d7bf4df779e9be8.tar.gz"],
+)
 ```
+Enable `--config=carnage-turbine` on both developer (`remote-exec`, `cross-rbe`) and verify (`rbe-verify`, `remote-exec-windows`) configs in `.bazelrc`, and enforce `carnage ratchet -w . --check` in CI and `git-mq`.
 
 ## Summary of Measured Results
 

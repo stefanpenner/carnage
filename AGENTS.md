@@ -35,6 +35,16 @@ When improving `carnage`, rerun `bench` and `oss_bench` and update `README.md` +
 - **Hardware floor:** Use `memchr` for byte scans, private-column `with_capacity` SoA (`macro_rules!` or `soa_derive`), and `deranged` / `NonZero*` newtypes for refinements.
 - **Deterministic tests:** Use `proptest` (commit `proptest-regressions/`), `stateright`, and `turmoil`/`loom` instead of sleeps.
 
+## Adopting `carnage` in Any Rust Workspace (Full Checklist)
+Wire all four surfaces when onboarding a repo so developers, agents, CI, and merge queues all share the same fast path:
+1. **Cargo inner loop:** Run `carnage init -w <ws>` and `carnage ratchet -w <ws> --init`. Document `carnage check`, `carnage test`, and `carnage ratchet --check` in the repo's `AGENTS.md`.
+2. **Bazel Turbine (every Bazel workspace):**
+   - Pin `@carnage` via `archive_override` in `MODULE.bazel` (no inline patches) and patch `rules_rust` with the `metadata_wrapper` / `svh_driver` / `turbine_svh` flags.
+   - Add `carnage_svh_driver` targeting the workspace's hermetic `rustc-dev` archive.
+   - Enable `--config=carnage-turbine` in `.bazelrc` on **developer RBE configs (`remote-exec`, `cross-rbe`) AND verify configs (`rbe-verify`, `remote-exec-windows`)**, not only verify legs. Document `--config=carnage-turbine` and `--config=carnage-check` in the repo's `AGENTS.md`.
+3. **CI ratchet:** Run `carnage ratchet -w . --check` in GitHub Actions (`.github/workflows/ci.yml`) or use `stefanpenner/carnage@v0.4.10` for Cargo CI.
+4. **Merge queue (`git-mq`):** Run `carnage ratchet -w . --check` in `pre_submit` or `.mq.toml` gates, and use `carnage classify-diff --base <base> --head <head> --json` in `[impact]` for `fast_lane` isolated edits.
+
 ## Refactoring Existing Workspaces
 1. Run `carnage init -w <ws>` and `carnage daemon -w <ws> &`.
 2. Extract bodies of frequently edited generic, `#[inline]`, `const`, or `async` functions into concrete `*_inner` helpers.
