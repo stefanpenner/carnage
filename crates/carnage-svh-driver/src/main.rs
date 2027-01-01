@@ -185,6 +185,10 @@ impl Callbacks for SvhCallbacks {
                     // so `{ loop {} }` header stubs can never be inlined into downstream crates.
                     config.opts.unstable_opts.cross_crate_inline_threshold =
                         rustc_session::config::InliningThreshold::Never;
+                    // Disable `-Z share-generics` so stripped `.rmeta` bodies never advertise
+                    // body-dependent `exported_generic_symbols` that the unstripped `.rlib`
+                    // does not emit (which causes undefined Drop/generic linker errors).
+                    config.opts.unstable_opts.share_generics = Some(false);
                     config.override_queries = Some(|_sess, providers| {
                         providers.queries.crate_hash = custom_crate_hash;
                     });
