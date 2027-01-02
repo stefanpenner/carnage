@@ -28,7 +28,6 @@ use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::svh::Svh;
 use rustc_driver::Callbacks;
 use rustc_interface::interface;
-use rustc_middle::middle::exported_symbols::{ExportedSymbol, SymbolExportInfo};
 use rustc_middle::query::LocalCrate;
 use rustc_middle::ty::TyCtxt;
 
@@ -37,13 +36,6 @@ static OVERRIDE_SVH: AtomicU64 = AtomicU64::new(0);
 fn custom_crate_hash(_tcx: TyCtxt<'_>, _cnum: LocalCrate) -> Svh {
     let v = OVERRIDE_SVH.load(Ordering::Relaxed);
     Svh::new(Fingerprint::new(v, v))
-}
-
-fn empty_exported_generic_symbols<'tcx>(
-    _tcx: TyCtxt<'tcx>,
-    _cnum: LocalCrate,
-) -> &'tcx [(ExportedSymbol<'tcx>, SymbolExportInfo)] {
-    &[]
 }
 
 fn has_cranelift_backend(sysroot: &Path) -> bool {
@@ -217,11 +209,16 @@ impl Callbacks for SvhCallbacks {
                     rustc_session::config::InliningThreshold::Never;
                 config.override_queries = Some(|_sess, providers| {
                     providers.queries.crate_hash = custom_crate_hash;
-                    providers.queries.exported_generic_symbols = empty_exported_generic_symbols;
+                    providers.queries.exported_generic_symbols = |_tcx, _cnum| &[];
+                    // Never deduce `read_only` param attrs from `{ loop {} }` header stubs:
+                    // otherwise downstream callers skip copying by-value `Indirect` arguments
+                    // (e.g. `[i32; 4]`) and the unstripped `.rlib` callee clobbers caller state.
+                    providers.queries.deduced_param_attrs = |_tcx, _def_id| &[];
                 });
             } else {
                 config.override_queries = Some(|_sess, providers| {
-                    providers.queries.exported_generic_symbols = empty_exported_generic_symbols;
+                    providers.queries.exported_generic_symbols = |_tcx, _cnum| &[];
+                    providers.queries.deduced_param_attrs = |_tcx, _def_id| &[];
                 });
             }
         }
