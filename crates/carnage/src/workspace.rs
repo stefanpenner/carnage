@@ -9,6 +9,11 @@ use syn::visit::Visit;
 use crate::build_inputs::BuildInputSnapshot;
 use crate::gate::{FileFingerprint, fingerprint_source};
 
+mod cache_prune;
+pub use cache_prune::prune_stale_cache_dirs_in_base;
+#[cfg(test)]
+use cache_prune::{DEFAULT_CACHE_TTL_SECS, LAST_PRUNE_FILE, LAST_USED_FILE, WS_ROOT_FILE, path_mtime_secs};
+
 mod dep_info;
 pub use dep_info::{
     collect_build_inputs, merge_dep_info_into_build_inputs,
@@ -438,7 +443,8 @@ pub fn daemon_log_path(ws_root: &Path) -> PathBuf {
 }
 
 fn ensure_cache_dir_in_base(base: &Path, ws_root: &Path) -> Result<PathBuf, String> {
-    let dir = base.join(workspace_hash(ws_root));
+    let hash = workspace_hash(ws_root);
+    let dir = base.join(&hash);
     fs::create_dir_all(&dir).map_err(|e| format!("create cache dir {}: {e}", dir.display()))?;
 
     let tag_path = base.join("CACHEDIR.TAG");
@@ -449,6 +455,8 @@ fn ensure_cache_dir_in_base(base: &Path, ws_root: &Path) -> Result<PathBuf, Stri
     if !no_index.exists() {
         let _ = fs::write(&no_index, b"");
     }
+
+    cache_prune::record_and_maybe_prune(base, &dir, ws_root, &hash);
 
     Ok(dir)
 }
