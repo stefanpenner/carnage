@@ -939,13 +939,53 @@ fn turbine_svh_enabled() -> bool {
     std::env::var("CARNAGE_TURBINE_SVH").ok().as_deref() == Some("1")
 }
 
+/// Returns `true` when the final effective `opt-level` in `rustc_args` (including expanded
+/// `@paramfile`s) is an optimized release level (`2`, `3`, `s`, or `z`, or `-O`).
+///
+/// Optimized builds enable MIR inlining (`-Z inline-mir=yes`), which can copy upstream
+/// `.rmeta` HIR `SyntaxContext` IDs (shifted by stripped `for`/`while`/`?`/`..` bodies) into
+/// downstream `optimized_mir` and trigger `decode_syntax_context` ICEs — and release builds
+/// also want full cross-crate inlining rather than Turbine's `InliningThreshold::Never`.
+fn has_optimized_opt_level(rustc_args: &[String]) -> bool {
+    let expanded = expand_paramfiles(rustc_args);
+    let mut last_level: Option<&str> = None;
+    let mut i = 0;
+    while i < expanded.len() {
+        let a = expanded[i].as_str();
+        if a == "-O" {
+            last_level = Some("2");
+        } else if a == "-C" || a == "--codegen" {
+            if let Some(next) = expanded.get(i + 1) {
+                if let Some(val) = next
+                    .strip_prefix("opt-level=")
+                    .or_else(|| next.strip_prefix("opt_level="))
+                {
+                    last_level = Some(val.trim());
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = a
+            .strip_prefix("-C")
+            .or_else(|| a.strip_prefix("--codegen="))
+            && let Some(val) = rest
+                .strip_prefix("opt-level=")
+                .or_else(|| rest.strip_prefix("opt_level="))
+        {
+            last_level = Some(val.trim());
+        }
+        i += 1;
+    }
+    matches!(last_level, Some("2" | "3" | "s" | "z"))
+}
+
 fn resolve_turbine_plan(
     orig_dir: &Path,
     pw_args: &[String],
     rustc_args: &[String],
     enabled: bool,
 ) -> Option<TreeSvhPlan> {
-    if !enabled {
+    if !enabled || has_optimized_opt_level(rustc_args) {
         return None;
     }
     if std::env::var("CARNAGE_SVH_PINNED").ok().as_deref() == Some("1") {
