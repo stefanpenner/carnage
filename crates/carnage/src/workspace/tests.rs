@@ -271,8 +271,84 @@ fn ensure_cache_dir_creates_markers_and_matches_socket_hash() {
         );
     }
     assert!(!ws.join(".carnage").exists());
+    assert!(ws_cache.join(WS_ROOT_FILE).is_file());
+    assert!(ws_cache.join(LAST_USED_FILE).is_file());
+    assert!(base.join(LAST_PRUNE_FILE).is_file());
 
     let _ = fs::remove_dir_all(&real_ws_cache);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn prune_stale_cache_dirs_removes_expired_and_deleted_worktrees_only() {
+    let root = tmp_dir("cache-prune-test");
+    let base = root.join("cache-base");
+    let active_ws = root.join("active-ws");
+    let live_ws = root.join("live-ws");
+    let gone_ws = root.join("gone-ws");
+    fs::create_dir_all(&base).unwrap();
+    fs::create_dir_all(&active_ws).unwrap();
+    fs::create_dir_all(&live_ws).unwrap();
+
+    // Non-hash sibling dirs and markers must never be removed.
+    let named_cgr1 = base.join("cgr1");
+    let named_oss = base.join("oss");
+    fs::create_dir_all(&named_cgr1).unwrap();
+    fs::create_dir_all(&named_oss).unwrap();
+    fs::write(base.join("CACHEDIR.TAG"), CACHEDIR_TAG_CONTENT).unwrap();
+
+    // 1. Active workspace hash dir (must survive even if now_secs >> mtime).
+    let active_hash = workspace_hash(&active_ws);
+    let active_dir = base.join(&active_hash);
+    fs::create_dir_all(&active_dir).unwrap();
+
+    // 2. Live worktree hash dir (fresh: must survive when within TTL).
+    let live_hash = workspace_hash(&live_ws);
+    let live_dir = base.join(&live_hash);
+    fs::create_dir_all(&live_dir).unwrap();
+    fs::write(live_dir.join(WS_ROOT_FILE), live_ws.to_string_lossy().as_bytes()).unwrap();
+
+    // 3. Deleted worktree hash dir (must be pruned immediately even when within TTL).
+    let gone_hash = workspace_hash(&gone_ws);
+    let gone_dir = base.join(&gone_hash);
+    fs::create_dir_all(&gone_dir).unwrap();
+    fs::write(gone_dir.join(WS_ROOT_FILE), gone_ws.to_string_lossy().as_bytes()).unwrap();
+
+    // 4. Legacy hash dir without `.ws_root` (pruned once TTL elapses).
+    let legacy_dir = base.join("0123456789abcdef");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    fs::write(legacy_dir.join("analyze_ast_v1.json"), b"{}").unwrap();
+
+    let now = now_unix_secs();
+    // TTL disabled (0) must remove nothing.
+    assert_eq!(prune_stale_cache_dirs_in_base(&base, &active_hash, now + 999_999, 0, 64), 0);
+    assert!(gone_dir.is_dir());
+    assert!(legacy_dir.is_dir());
+
+    // Fresh sweep (within TTL): deletes only `gone_dir`, preserves live/legacy/active/named.
+    let removed_fresh = prune_stale_cache_dirs_in_base(&base, &active_hash, now, 3600, 64);
+    assert_eq!(removed_fresh, 1);
+    assert!(!gone_dir.exists(), "deleted worktree cache must be pruned immediately");
+    assert!(live_dir.is_dir(), "live worktree within TTL must stay");
+    assert!(legacy_dir.is_dir(), "legacy dir within TTL must stay");
+    assert!(active_dir.is_dir());
+    assert!(named_cgr1.is_dir());
+    assert!(named_oss.is_dir());
+
+    // Expired sweep (now + 8 days > 7 day TTL): prunes `live_dir` and `legacy_dir`,
+    // preserves `active_dir` and all non-hash dirs/files.
+    let future = now + DEFAULT_CACHE_TTL_SECS + 60;
+    let removed_capped = prune_stale_cache_dirs_in_base(&base, &active_hash, future, DEFAULT_CACHE_TTL_SECS, 1);
+    assert_eq!(removed_capped, 1, "max_removals cap must bound work per sweep");
+    let removed_rest = prune_stale_cache_dirs_in_base(&base, &active_hash, future, DEFAULT_CACHE_TTL_SECS, 64);
+    assert_eq!(removed_rest, 1);
+    assert!(!live_dir.exists());
+    assert!(!legacy_dir.exists());
+    assert!(active_dir.is_dir(), "active workspace cache must never be pruned");
+    assert!(named_cgr1.is_dir(), "named cgr1 cache must never be pruned");
+    assert!(named_oss.is_dir(), "named oss cache must never be pruned");
+    assert!(base.join("CACHEDIR.TAG").is_file());
+
     let _ = fs::remove_dir_all(&root);
 }
 
