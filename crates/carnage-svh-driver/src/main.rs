@@ -28,6 +28,7 @@ use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::svh::Svh;
 use rustc_driver::Callbacks;
 use rustc_interface::interface;
+use rustc_middle::middle::exported_symbols::{ExportedSymbol, SymbolExportInfo};
 use rustc_middle::query::LocalCrate;
 use rustc_middle::ty::TyCtxt;
 
@@ -36,6 +37,13 @@ static OVERRIDE_SVH: AtomicU64 = AtomicU64::new(0);
 fn custom_crate_hash(_tcx: TyCtxt<'_>, _cnum: LocalCrate) -> Svh {
     let v = OVERRIDE_SVH.load(Ordering::Relaxed);
     Svh::new(Fingerprint::new(v, v))
+}
+
+fn empty_exported_generic_symbols<'tcx>(
+    _tcx: TyCtxt<'tcx>,
+    _cnum: LocalCrate,
+) -> &'tcx [(ExportedSymbol<'tcx>, SymbolExportInfo)] {
+    &[]
 }
 
 fn has_cranelift_backend(sysroot: &Path) -> bool {
@@ -177,23 +185,31 @@ struct SvhCallbacks;
 
 impl Callbacks for SvhCallbacks {
     fn config(&mut self, config: &mut interface::Config) {
-        if let Ok(hex) = env::var("CARNAGE_SVH_HEX") {
-            if let Ok(v) = u64::from_str_radix(hex.trim(), 16) {
-                if v != 0 {
-                    OVERRIDE_SVH.store(v, Ordering::Relaxed);
-                    // Prevent inferred cross-crate inlining of small non-#[inline] functions
-                    // so `{ loop {} }` header stubs can never be inlined into downstream crates.
-                    config.opts.unstable_opts.cross_crate_inline_threshold =
-                        rustc_session::config::InliningThreshold::Never;
-                    // Disable `-Z share-generics` so stripped `.rmeta` bodies never advertise
-                    // body-dependent `exported_generic_symbols` that the unstripped `.rlib`
-                    // does not emit (which causes undefined Drop/generic linker errors).
-                    config.opts.unstable_opts.share_generics = Some(false);
-                    config.override_queries = Some(|_sess, providers| {
-                        providers.queries.crate_hash = custom_crate_hash;
-                    });
-                }
-            }
+        // Never export monomorphized generic symbols across crates in Turbine builds.
+        // `-Z share-generics=no` alone still exports `#[inline(never)]` generics such as
+        // `hashbrown::raw::RawTable::reserve_rehash`; overriding `exported_generic_symbols`
+        // unconditionally (for both SVH-overridden and passthrough rlibs) ensures stripped
+        // `.rmeta` and unstripped `.rlib` can never disagree on which crate owns a generic
+        // instantiation.
+        config.opts.unstable_opts.share_generics = Some(false);
+        let svh_val = env::var("CARNAGE_SVH_HEX")
+            .ok()
+            .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+            .filter(|&v| v != 0);
+        if let Some(v) = svh_val {
+            OVERRIDE_SVH.store(v, Ordering::Relaxed);
+            // Prevent inferred cross-crate inlining of small non-#[inline] functions
+            // so `{ loop {} }` header stubs can never be inlined into downstream crates.
+            config.opts.unstable_opts.cross_crate_inline_threshold =
+                rustc_session::config::InliningThreshold::Never;
+            config.override_queries = Some(|_sess, providers| {
+                providers.queries.crate_hash = custom_crate_hash;
+                providers.queries.exported_generic_symbols = empty_exported_generic_symbols;
+            });
+        } else {
+            config.override_queries = Some(|_sess, providers| {
+                providers.queries.exported_generic_symbols = empty_exported_generic_symbols;
+            });
         }
 
         // Skip LLVM bitcode embedding on non-LTO opt-level=0 dev builds (~41% smaller .rlibs,
