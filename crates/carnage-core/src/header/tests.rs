@@ -601,7 +601,7 @@ fn action_a_and_action_b_paramfiles_compute_identical_carnage_svh_hex() {
     fs::write(
         &pf_b,
         format!(
-            "--crate-name\ndemo\n--edition=2021\n--crate-type=lib\n-Copt-level=3\n-Ccodegen-units=16\n-Cdebuginfo=2\n-Clto=thin\n--emit=dep-info,link\n{}\n",
+            "--crate-name\ndemo\n--edition=2021\n--crate-type=lib\n-Copt-level=1\n-Ccodegen-units=16\n-Cdebuginfo=2\n-Clto=thin\n--emit=dep-info,link\n{}\n",
             lib_rs.display()
         ),
     )
@@ -1230,4 +1230,48 @@ pub fn compute(v: &[u64]) -> Vec<u64> {{
     assert_ne!(svh4, svh5, "include! fragment edit must invalidate SVH");
 
     let _ = fs::remove_dir_all(&rel_base);
+}
+
+#[test]
+fn optimized_opt_levels_bypass_turbine_and_respect_last_flag_precedence() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    assert!(!has_optimized_opt_level(&s(&["--crate-type=rlib"])));
+    assert!(!has_optimized_opt_level(&s(&["-Copt-level=0"])));
+    assert!(!has_optimized_opt_level(&s(&["--codegen=opt-level=1"])));
+    assert!(has_optimized_opt_level(&s(&["-O"])));
+    assert!(has_optimized_opt_level(&s(&["-C", "opt-level=2"])));
+    assert!(has_optimized_opt_level(&s(&["--codegen=opt-level=3"])));
+    assert!(has_optimized_opt_level(&s(&["-Copt-level=s"])));
+    assert!(has_optimized_opt_level(&s(&["-Copt-level=z"])));
+    // Last flag wins, matching rustc CLI precedence (e.g. wasm32 -Copt-level=z after fastbuild -Copt-level=1).
+    assert!(has_optimized_opt_level(&s(&[
+        "--codegen=opt-level=1",
+        "-Copt-level=z"
+    ])));
+    assert!(!has_optimized_opt_level(&s(&[
+        "--codegen=opt-level=3",
+        "-Copt-level=1"
+    ])));
+
+    // Paramfile support: resolve_turbine_plan must return None when @params has opt-level=3.
+    let dir = std::env::temp_dir().join(format!(
+        "carnage_opt_bypass_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+    let pf = dir.join("args.params");
+    fs::write(&pf, "--crate-name=demo\n--codegen=opt-level=3\n").unwrap();
+    let pf_arg = format!("@{}", pf.display());
+    assert!(
+        resolve_turbine_plan(&dir, &[], std::slice::from_ref(&pf_arg), true).is_none(),
+        "opt-level=3 in @paramfile must bypass Turbine"
+    );
+    fs::write(&pf, "--crate-name=demo\n--codegen=opt-level=1\n").unwrap();
+    assert!(
+        resolve_turbine_plan(&dir, &[], &[pf_arg], true).is_some(),
+        "opt-level=1 in @paramfile must keep Turbine active"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

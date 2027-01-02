@@ -185,31 +185,45 @@ struct SvhCallbacks;
 
 impl Callbacks for SvhCallbacks {
     fn config(&mut self, config: &mut interface::Config) {
-        // Never export monomorphized generic symbols across crates in Turbine builds.
-        // `-Z share-generics=no` alone still exports `#[inline(never)]` generics such as
-        // `hashbrown::raw::RawTable::reserve_rehash`; overriding `exported_generic_symbols`
-        // unconditionally (for both SVH-overridden and passthrough rlibs) ensures stripped
-        // `.rmeta` and unstripped `.rlib` can never disagree on which crate owns a generic
-        // instantiation.
-        config.opts.unstable_opts.share_generics = Some(false);
-        let svh_val = env::var("CARNAGE_SVH_HEX")
-            .ok()
-            .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
-            .filter(|&v| v != 0);
-        if let Some(v) = svh_val {
-            OVERRIDE_SVH.store(v, Ordering::Relaxed);
-            // Prevent inferred cross-crate inlining of small non-#[inline] functions
-            // so `{ loop {} }` header stubs can never be inlined into downstream crates.
-            config.opts.unstable_opts.cross_crate_inline_threshold =
-                rustc_session::config::InliningThreshold::Never;
-            config.override_queries = Some(|_sess, providers| {
-                providers.queries.crate_hash = custom_crate_hash;
-                providers.queries.exported_generic_symbols = empty_exported_generic_symbols;
-            });
-        } else {
-            config.override_queries = Some(|_sess, providers| {
-                providers.queries.exported_generic_symbols = empty_exported_generic_symbols;
-            });
+        // Only apply Turbine SVH/generic/MIR-inlining guards on dev/fastbuild opt levels
+        // (`opt-level=0` / `opt-level=1`). Optimized release builds (`opt-level=2/3/s/z`,
+        // such as `-c opt` and `wasm32_unknown-opt`) bypass Turbine in `carnage_header`
+        // and keep full native `rustc` release optimization and cross-crate inlining.
+        let is_dev_opt = matches!(
+            config.opts.optimize,
+            rustc_session::config::OptLevel::No | rustc_session::config::OptLevel::Less
+        );
+        if is_dev_opt {
+            // Never export monomorphized generic symbols across crates in Turbine builds.
+            // `-Z share-generics=no` alone still exports `#[inline(never)]` generics such as
+            // `hashbrown::raw::RawTable::reserve_rehash`; overriding `exported_generic_symbols`
+            // unconditionally (for both SVH-overridden and passthrough rlibs) ensures stripped
+            // `.rmeta` and unstripped `.rlib` can never disagree on which crate owns a generic
+            // instantiation.
+            config.opts.unstable_opts.share_generics = Some(false);
+            // Lock MIR inlining off on dev Turbine builds so upstream `.rmeta` HIR
+            // `SyntaxContext` IDs (shifted by stripped `for`/`while`/`?`/`..` bodies) can
+            // never be copied into downstream `optimized_mir`.
+            config.opts.unstable_opts.inline_mir = Some(false);
+            let svh_val = env::var("CARNAGE_SVH_HEX")
+                .ok()
+                .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+                .filter(|&v| v != 0);
+            if let Some(v) = svh_val {
+                OVERRIDE_SVH.store(v, Ordering::Relaxed);
+                // Prevent inferred cross-crate inlining of small non-#[inline] functions
+                // so `{ loop {} }` header stubs can never be inlined into downstream crates.
+                config.opts.unstable_opts.cross_crate_inline_threshold =
+                    rustc_session::config::InliningThreshold::Never;
+                config.override_queries = Some(|_sess, providers| {
+                    providers.queries.crate_hash = custom_crate_hash;
+                    providers.queries.exported_generic_symbols = empty_exported_generic_symbols;
+                });
+            } else {
+                config.override_queries = Some(|_sess, providers| {
+                    providers.queries.exported_generic_symbols = empty_exported_generic_symbols;
+                });
+            }
         }
 
         // Skip LLVM bitcode embedding on non-LTO opt-level=0 dev builds (~41% smaller .rlibs,
