@@ -9,6 +9,11 @@ use syn::visit::Visit;
 use crate::build_inputs::BuildInputSnapshot;
 use crate::gate::{FileFingerprint, fingerprint_source};
 
+mod cache_prune;
+pub use cache_prune::prune_stale_cache_dirs_in_base;
+#[cfg(test)]
+use cache_prune::{DEFAULT_CACHE_TTL_SECS, LAST_PRUNE_FILE, LAST_USED_FILE, WS_ROOT_FILE, path_mtime_secs};
+
 mod dep_info;
 pub use dep_info::{
     collect_build_inputs, merge_dep_info_into_build_inputs,
@@ -437,128 +442,6 @@ pub fn daemon_log_path(ws_root: &Path) -> PathBuf {
     cache_dir(ws_root).join("daemon.log")
 }
 
-const DEFAULT_CACHE_TTL_SECS: u64 = 7 * 24 * 3600;
-const CACHE_PRUNE_INTERVAL_SECS: u64 = 3600;
-const MAX_CACHE_PRUNE_PER_SWEEP: usize = 256;
-const WS_ROOT_FILE: &str = ".ws_root";
-const LAST_USED_FILE: &str = ".last_used";
-const LAST_PRUNE_FILE: &str = ".last_prune";
-
-#[allow(clippy::disallowed_types)]
-fn now_unix_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn path_mtime_secs(path: &Path) -> Option<u64> {
-    fs::metadata(path)
-        .ok()?
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_secs())
-}
-
-fn is_workspace_hash_dir_name(name: &str) -> bool {
-    name.len() == 16
-        && name
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn dir_last_active_secs(dir: &Path) -> Option<u64> {
-    let mut latest = path_mtime_secs(dir);
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if let Some(ts) = path_mtime_secs(&entry.path()) {
-                latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
-            }
-        }
-    }
-    latest
-}
-
-fn recorded_ws_root_is_gone(dir: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(dir.join(WS_ROOT_FILE)) else {
-        return false;
-    };
-    let recorded = raw.trim();
-    !recorded.is_empty() && !Path::new(recorded).exists()
-}
-
-/// Prunes stale or deleted-worktree 16-hex workspace cache directories under `base`.
-/// Never removes `active_hash` or non-hash entries (`cgr1`, `oss`, `CACHEDIR.TAG`, etc.).
-/// Passing `ttl_secs == 0` disables pruning.
-pub fn prune_stale_cache_dirs_in_base(
-    base: &Path,
-    active_hash: &str,
-    now_secs: u64,
-    ttl_secs: u64,
-    max_removals: usize,
-) -> usize {
-    if ttl_secs == 0 || max_removals == 0 {
-        return 0;
-    }
-    let Ok(entries) = fs::read_dir(base) else {
-        return 0;
-    };
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        if removed >= max_removals {
-            break;
-        }
-        let name_os = entry.file_name();
-        let Some(name) = name_os.to_str() else {
-            continue;
-        };
-        if name == active_hash || !is_workspace_hash_dir_name(name) {
-            continue;
-        }
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let expired = dir_last_active_secs(&path)
-            .is_some_and(|last| now_secs.saturating_sub(last) >= ttl_secs);
-        if (expired || recorded_ws_root_is_gone(&path)) && fs::remove_dir_all(&path).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
-}
-
-fn configured_cache_ttl_secs() -> u64 {
-    std::env::var("CARNAGE_CACHE_TTL_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_CACHE_TTL_SECS)
-}
-
-fn maybe_prune_cache_base(base: &Path, active_hash: &str) {
-    let ttl_secs = configured_cache_ttl_secs();
-    if ttl_secs == 0 {
-        return;
-    }
-    let now_secs = now_unix_secs();
-    let stamp = base.join(LAST_PRUNE_FILE);
-    if path_mtime_secs(&stamp)
-        .is_some_and(|last| now_secs.saturating_sub(last) < CACHE_PRUNE_INTERVAL_SECS)
-    {
-        return;
-    }
-    let _ = fs::write(&stamp, b"");
-    let _ = prune_stale_cache_dirs_in_base(
-        base,
-        active_hash,
-        now_secs,
-        ttl_secs,
-        MAX_CACHE_PRUNE_PER_SWEEP,
-    );
-}
-
 fn ensure_cache_dir_in_base(base: &Path, ws_root: &Path) -> Result<PathBuf, String> {
     let hash = workspace_hash(ws_root);
     let dir = base.join(&hash);
@@ -573,20 +456,7 @@ fn ensure_cache_dir_in_base(base: &Path, ws_root: &Path) -> Result<PathBuf, Stri
         let _ = fs::write(&no_index, b"");
     }
 
-    let ws_root_file = dir.join(WS_ROOT_FILE);
-    if !ws_root_file.exists() {
-        let canon = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
-        let _ = fs::write(&ws_root_file, canon.to_string_lossy().as_bytes());
-    }
-    let last_used = dir.join(LAST_USED_FILE);
-    let now_secs = now_unix_secs();
-    if path_mtime_secs(&last_used)
-        .is_none_or(|last| now_secs.saturating_sub(last) >= CACHE_PRUNE_INTERVAL_SECS)
-    {
-        let _ = fs::write(&last_used, b"");
-    }
-
-    maybe_prune_cache_base(base, &hash);
+    cache_prune::record_and_maybe_prune(base, &dir, ws_root, &hash);
 
     Ok(dir)
 }

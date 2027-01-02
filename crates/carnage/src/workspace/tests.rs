@@ -319,7 +319,7 @@ fn prune_stale_cache_dirs_removes_expired_and_deleted_worktrees_only() {
     fs::create_dir_all(&legacy_dir).unwrap();
     fs::write(legacy_dir.join("analyze_ast_v1.json"), b"{}").unwrap();
 
-    let now = now_unix_secs();
+    let now = path_mtime_secs(&active_dir).unwrap();
     // TTL disabled (0) must remove nothing.
     assert_eq!(prune_stale_cache_dirs_in_base(&base, &active_hash, now + 999_999, 0, 64), 0);
     assert!(gone_dir.is_dir());
